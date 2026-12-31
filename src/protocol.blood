@@ -485,34 +485,6 @@ priv fn decode_wire_payload(c: std.json.Cursor, what: str) -> Result<WireValue, 
     .Ok(WireValue { tree, root })
 }
 
-priv fn push_wire_int(mut out: std.bytes.Bytes, value: i64) {
-    if value >= -9007199254740991 && value <= 9007199254740991 {
-        out.push_i64(value)
-    } else {
-        out.push_str("{\"$$int\":\"")
-        out.push_i64(value)
-        out.push_str("\"}")
-    }
-}
-
-priv fn push_wire_float(mut out: std.bytes.Bytes, x: f64) {
-    if std.f64.is_nan(x) {
-        out.push_str("{\"$$float\":\"NaN\"}")
-    } else if std.f64.is_infinite(x) {
-        if x > 0.0 {
-            out.push_str("{\"$$float\":\"Infinity\"}")
-        } else {
-            out.push_str("{\"$$float\":\"-Infinity\"}")
-        }
-    } else if x == 0.0 && std.f64.to_bits(x) == 9223372036854775808u64 {
-        out.push_str("{\"$$float\":\"-0\"}")
-    } else {
-        let text = std.text.with_capacity(32)
-        text.push_f64_shortest_compact(x)
-        out.push_str(text)
-    }
-}
-
 priv fn unwrap_error(vm: Vm, v: Value) -> Value {
     loop (cur: Value = v, depth: u64 = 0) {
         if depth > 16 {
@@ -542,22 +514,74 @@ priv struct WireBudget {
     max_bytes: u64
 }
 
-priv fn wire_budget_for(vm: Vm, out: std.bytes.Bytes) -> WireBudget {
+/// Hard ceiling for serialized JSON responses. Keeps every host-facing
+/// response (values, error payloads, tool batches, logs, diagnostics) bounded
+/// well below the 16 MiB VM memory ceiling on wasm32.
+priv fn max_response_bytes() -> u64 {
+    4_194_304
+}
+
+priv fn wire_budget() -> WireBudget {
+    WireBudget { nodes_left: 100_000, max_bytes: max_response_bytes() }
+}
+
+priv fn wire_budget_for(vm: Vm) -> WireBudget {
     let floor_mem: u64 = 1_048_576
-    let wire_cap: u64 = 16_777_216
     let lower = if vm.limits.max_memory_bytes > floor_mem {
         vm.limits.max_memory_bytes
     } else {
         floor_mem
     }
-    let max_wire = if lower < wire_cap { lower } else { wire_cap }
-    let base = out.len()
-    let max_bytes = if base > std.u64.MAX - max_wire {
-        std.u64.MAX
-    } else {
-        base + max_wire
+    let cap = if lower < max_response_bytes() { lower } else { max_response_bytes() }
+    WireBudget { nodes_left: 100_000, max_bytes: cap }
+}
+
+priv fn wire_has_room(out: std.bytes.Bytes, budget: WireBudget, need: u64) -> bool {
+    let len = out.len()
+    if len > budget.max_bytes {
+        return false
     }
-    WireBudget { nodes_left: 100_000, max_bytes }
+    budget.max_bytes - len >= need
+}
+
+priv fn wire_int_text(value: i64) -> str {
+    let text = std.text.with_capacity(32)
+    if value >= -9007199254740991 && value <= 9007199254740991 {
+        text.push_i64(value)
+    } else {
+        text.push("{\"$$int\":\"")
+        text.push_i64(value)
+        text.push("\"}")
+    }
+    text
+}
+
+priv fn wire_float_text(x: f64) -> str {
+    if std.f64.is_nan(x) {
+        "{\"$$float\":\"NaN\"}"
+    } else if std.f64.is_infinite(x) {
+        if x > 0.0 {
+            "{\"$$float\":\"Infinity\"}"
+        } else {
+            "{\"$$float\":\"-Infinity\"}"
+        }
+    } else if x == 0.0 && std.f64.to_bits(x) == 9223372036854775808u64 {
+        "{\"$$float\":\"-0\"}"
+    } else {
+        let text = std.text.with_capacity(32)
+        text.push_f64_shortest_compact(x)
+        text
+    }
+}
+
+priv fn u64_decimal_len(value: u64) -> u64 {
+    let n: u64 = 1
+    let x = value
+    while x >= 10 {
+        x = x / 10
+        n += 1
+    }
+    n
 }
 
 priv fn wire_put_str(
@@ -565,26 +589,79 @@ priv fn wire_put_str(
     budget: WireBudget,
     s: str,
 ) -> Result<(), WireError> {
-    if s.len() > budget.max_bytes || out.len() > budget.max_bytes - s.len() {
+    if !wire_has_room(out, budget, s.len()) {
         return .Err(.Memory)
     }
     out.push_str(s)
     .Ok(())
 }
 
+/// Bounded JSON string writer: checks room before every byte or escape is
+/// appended, so control-heavy strings cannot expand past the response cap.
 priv fn wire_put_json_str(
     mut out: std.bytes.Bytes,
     budget: WireBudget,
     s: str,
 ) -> Result<(), WireError> {
-    if s.len() > budget.max_bytes || out.len() > budget.max_bytes - s.len() {
-        return .Err(.Memory)
+    wire_put_str(mut out, budget, "\"")?
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' {
+            wire_put_str(mut out, budget, "\\\"")?
+        } else if b == '\\' {
+            wire_put_str(mut out, budget, "\\\\")?
+        } else if b == 8 {
+            wire_put_str(mut out, budget, "\\b")?
+        } else if b == 9 {
+            wire_put_str(mut out, budget, "\\t")?
+        } else if b == 10 {
+            wire_put_str(mut out, budget, "\\n")?
+        } else if b == 12 {
+            wire_put_str(mut out, budget, "\\f")?
+        } else if b == 13 {
+            wire_put_str(mut out, budget, "\\r")?
+        } else if b < 32 {
+            if !wire_has_room(out, budget, 6) {
+                return .Err(.Memory)
+            }
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(b / 16))
+            out.push_byte(hex_digit(b % 16))
+        } else {
+            if !wire_has_room(out, budget, 1) {
+                return .Err(.Memory)
+            }
+            out.push_byte(b)
+        }
+        i += 1
     }
-    push_json_string(mut out, s)
-    if out.len() > budget.max_bytes {
-        return .Err(.Memory)
+    wire_put_str(mut out, budget, "\"")
+}
+
+/// Exact escaped JSON byte length of `s` (including quotes), saturating at
+/// `u64.MAX` so callers can safely sum without overflow.
+priv fn json_escaped_len(s: str) -> u64 {
+    let total: u64 = 2
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        let add: u64 = if b == '"' || b == '\\' || b == 8 || b == 9 || b == 10 || b == 12 || b == 13 {
+            2
+        } else if b < 32 {
+            6
+        } else {
+            1
+        }
+        if total > std.u64.MAX - add {
+            return std.u64.MAX
+        }
+        total += add
+        i += 1
     }
-    .Ok(())
+    total
 }
 
 priv fn wire_put_int(
@@ -592,14 +669,7 @@ priv fn wire_put_int(
     budget: WireBudget,
     value: i64,
 ) -> Result<(), WireError> {
-    if out.len() >= budget.max_bytes {
-        return .Err(.Memory)
-    }
-    push_wire_int(mut out, value)
-    if out.len() > budget.max_bytes {
-        return .Err(.Memory)
-    }
-    .Ok(())
+    wire_put_str(mut out, budget, wire_int_text(value))
 }
 
 priv fn wire_put_float(
@@ -607,14 +677,7 @@ priv fn wire_put_float(
     budget: WireBudget,
     x: f64,
 ) -> Result<(), WireError> {
-    if out.len() >= budget.max_bytes {
-        return .Err(.Memory)
-    }
-    push_wire_float(mut out, x)
-    if out.len() > budget.max_bytes {
-        return .Err(.Memory)
-    }
-    .Ok(())
+    wire_put_str(mut out, budget, wire_float_text(x))
 }
 
 priv fn wire_put_u64(
@@ -622,14 +685,37 @@ priv fn wire_put_u64(
     budget: WireBudget,
     value: u64,
 ) -> Result<(), WireError> {
-    if out.len() >= budget.max_bytes {
+    if !wire_has_room(out, budget, u64_decimal_len(value)) {
         return .Err(.Memory)
     }
     out.push_u64(value)
-    if out.len() > budget.max_bytes {
-        return .Err(.Memory)
-    }
     .Ok(())
+}
+
+priv fn wire_put_diagnostic(
+    mut out: std.bytes.Bytes,
+    budget: WireBudget,
+    d: Diagnostic,
+) -> Result<(), WireError> {
+    wire_put_str(mut out, budget, "{\"code\":")?
+    wire_put_json_str(mut out, budget, d.code.as_str())?
+    wire_put_str(mut out, budget, ",\"message\":")?
+    wire_put_json_str(mut out, budget, d.message)?
+    wire_put_str(mut out, budget, ",\"hint\":")?
+    wire_put_json_str(mut out, budget, d.hint)?
+    wire_put_str(mut out, budget, ",\"span\":{\"start_line\":")?
+    wire_put_u64(mut out, budget, d.span.start_line)?
+    wire_put_str(mut out, budget, ",\"start_col\":")?
+    wire_put_u64(mut out, budget, d.span.start_col)?
+    wire_put_str(mut out, budget, ",\"end_line\":")?
+    wire_put_u64(mut out, budget, d.span.end_line)?
+    wire_put_str(mut out, budget, ",\"end_col\":")?
+    wire_put_u64(mut out, budget, d.span.end_col)?
+    wire_put_str(mut out, budget, ",\"byte_start\":")?
+    wire_put_u64(mut out, budget, d.span.byte_start)?
+    wire_put_str(mut out, budget, ",\"byte_end\":")?
+    wire_put_u64(mut out, budget, d.span.byte_end)?
+    wire_put_str(mut out, budget, "}}")
 }
 
 priv fn push_wire_value_depth(
@@ -745,8 +831,8 @@ priv fn push_wire_value(
     vm: Vm,
     v: Value,
     mut out: std.bytes.Bytes,
+    mut budget: WireBudget,
 ) -> Result<(), WireError> {
-    let budget = wire_budget_for(vm, out)
     push_wire_value_depth(vm, v, mut out, 0, mut budget)
 }
 
@@ -762,32 +848,64 @@ priv fn copy_logs(logs: Vec<str>, mut dst: Vec<str>) {
     }
 }
 
-priv fn push_logs(mut out: std.bytes.Bytes, logs: Vec<str>) {
+priv fn push_logs(
+    mut out: std.bytes.Bytes,
+    budget: WireBudget,
+    logs: Vec<str>,
+) -> Result<(), WireError> {
     let n = logs.len()
     if n == 0 {
-        return
+        return .Ok(())
     }
-    out.push_str(",\"logs\":[")
+    wire_put_str(mut out, budget, ",\"logs\":[")?
     let i: u64 = 0
     while i < n {
         if i > 0 {
-            out.push_str(",")
+            wire_put_str(mut out, budget, ",")?
         }
         match logs.get_view(i) {
-            .Some(s) => push_json_string(mut out, s)
-            .None => out.push_str("null")
+            .Some(s) => wire_put_json_str(mut out, budget, s)?
+            .None => wire_put_str(mut out, budget, "null")?
         }
         i += 1
     }
-    out.push_str("]")
+    wire_put_str(mut out, budget, "]")
+}
+
+/// Serialized byte length of the optional `,"logs":[...]` suffix, saturating
+/// at `u64.MAX`. Used to fit logs into bounded fallback responses.
+priv fn logs_json_len(logs: Vec<str>) -> u64 {
+    let n = logs.len()
+    if n == 0 {
+        return 0
+    }
+    let total: u64 = 10
+    let i: u64 = 0
+    while i < n {
+        let sep: u64 = if i > 0 { 1 } else { 0 }
+        if total > std.u64.MAX - sep {
+            return std.u64.MAX
+        }
+        total += sep
+        let item = match logs.get_view(i) {
+            .Some(s) => json_escaped_len(s)
+            .None => 4u64
+        }
+        if total > std.u64.MAX - item {
+            return std.u64.MAX
+        }
+        total += item
+        i += 1
+    }
+    total
 }
 
 priv fn push_batch(
     mut out: std.bytes.Bytes,
     vm: Vm,
     batch: Vec<ToolRequest>,
+    mut budget: WireBudget,
 ) -> Result<(), WireError> {
-    let budget = wire_budget_for(vm, out)
     wire_put_str(mut out, budget, "[")?
     let i: u64 = 0
     let n = batch.len()
@@ -814,51 +932,116 @@ priv fn push_batch(
     wire_put_str(mut out, budget, "]")
 }
 
+/// Appends `logs` only when the complete suffix fits within `budget`,
+/// including the closing `}`. Logs are written into a bounded scratch buffer
+/// first so a failed fit never leaves a partial suffix in `out`.
+priv fn append_logs_if_fit(
+    mut out: std.bytes.Bytes,
+    budget: WireBudget,
+    logs: Vec<str>,
+) {
+    let need = logs_json_len(logs)
+    if need == 0 {
+        return
+    }
+    if out.len() >= budget.max_bytes {
+        return
+    }
+    let room = budget.max_bytes - out.len()
+    if need >= room {
+        return
+    }
+    let tmp = std.bytes.Bytes.with_capacity(need)
+    let tmp_budget = WireBudget { nodes_left: 1, max_bytes: need }
+    match push_logs(mut tmp, tmp_budget, logs) {
+        .Ok(_) => out.push_bytes(tmp.view_of())
+        .Err(_) => {}
+    }
+}
+
+priv fn write_limit_exceeded_fallback(
+    mut out: std.bytes.Bytes,
+    budget: WireBudget,
+    logs: Vec<str>,
+) {
+    out.clear()
+    out.push_str("{\"v\":1,\"status\":\"limit_exceeded\",\"limit\":\"memory\"")
+    append_logs_if_fit(mut out, budget, logs)
+    out.push_str("}")
+}
+
+priv fn write_small_diagnostic(mut out: std.bytes.Bytes, code: DiagCode) {
+    out.push_str("{\"code\":")
+    push_json_string(mut out, code.as_str())
+    out.push_str(",\"message\":\"response exceeds serialized byte cap\",\"hint\":\"shorten the request or source input\",\"span\":{\"start_line\":0,\"start_col\":0,\"end_line\":0,\"end_col\":0,\"byte_start\":0,\"byte_end\":0}}")
+}
+
+priv fn write_rejected_prefix(
+    mut out: std.bytes.Bytes,
+    budget: WireBudget,
+    d: Diagnostic,
+) -> Result<(), WireError> {
+    wire_put_str(mut out, budget, "{\"v\":1,\"status\":\"rejected\",\"error\":")?
+    wire_put_diagnostic(mut out, budget, d)?
+    wire_put_str(mut out, budget, "}")
+}
+
+priv fn write_compile_error_prefix(
+    mut out: std.bytes.Bytes,
+    budget: WireBudget,
+    d: Diagnostic,
+) -> Result<(), WireError> {
+    wire_put_str(mut out, budget, "{\"v\":1,\"ok\":false,\"error\":")?
+    wire_put_diagnostic(mut out, budget, d)?
+    wire_put_str(mut out, budget, "}")
+}
+
 priv fn write_status_body(
     mut out: std.bytes.Bytes,
     vm: Vm,
     status: VmStatus,
     mut logs_capture: Vec<str>,
+    mut budget: WireBudget,
 ) -> Result<(), WireError> {
     match status {
         .Done { value, logs } => {
             copy_logs(logs, mut logs_capture)
-            out.push_str("{\"v\":1,\"status\":\"done\",\"value\":")
-            push_wire_value(vm, value, mut out)?
-            push_logs(mut out, logs)
-            out.push_str("}")
+            wire_put_str(mut out, budget, "{\"v\":1,\"status\":\"done\",\"value\":")?
+            push_wire_value(vm, value, mut out, mut budget)?
+            push_logs(mut out, budget, logs)?
+            wire_put_str(mut out, budget, "}")?
             .Ok(())
         }
         .Failed { error, logs } => {
             copy_logs(logs, mut logs_capture)
-            out.push_str("{\"v\":1,\"status\":\"failed\",\"error\":")
-            push_wire_value(vm, unwrap_error(vm, error), mut out)?
-            push_logs(mut out, logs)
-            out.push_str("}")
+            wire_put_str(mut out, budget, "{\"v\":1,\"status\":\"failed\",\"error\":")?
+            push_wire_value(vm, unwrap_error(vm, error), mut out, mut budget)?
+            push_logs(mut out, budget, logs)?
+            wire_put_str(mut out, budget, "}")?
             .Ok(())
         }
         .Rejected { error, logs } => {
             copy_logs(logs, mut logs_capture)
-            out.push_str("{\"v\":1,\"status\":\"rejected\",\"error\":")
-            out.push_str(format_diagnostic_json(error))
-            push_logs(mut out, logs)
-            out.push_str("}")
+            wire_put_str(mut out, budget, "{\"v\":1,\"status\":\"rejected\",\"error\":")?
+            wire_put_diagnostic(mut out, budget, error)?
+            push_logs(mut out, budget, logs)?
+            wire_put_str(mut out, budget, "}")?
             .Ok(())
         }
         .LimitExceeded { limit, logs } => {
             copy_logs(logs, mut logs_capture)
-            out.push_str("{\"v\":1,\"status\":\"limit_exceeded\",\"limit\":")
-            push_json_string(mut out, limit.as_str())
-            push_logs(mut out, logs)
-            out.push_str("}")
+            wire_put_str(mut out, budget, "{\"v\":1,\"status\":\"limit_exceeded\",\"limit\":")?
+            wire_put_json_str(mut out, budget, limit.as_str())?
+            push_logs(mut out, budget, logs)?
+            wire_put_str(mut out, budget, "}")?
             .Ok(())
         }
         .NeedTools { batch, logs } => {
             copy_logs(logs, mut logs_capture)
-            out.push_str("{\"v\":1,\"status\":\"need_tools\",\"batch\":")
-            push_batch(mut out, vm, batch)?
-            push_logs(mut out, logs)
-            out.push_str("}")
+            wire_put_str(mut out, budget, "{\"v\":1,\"status\":\"need_tools\",\"batch\":")?
+            push_batch(mut out, vm, batch, mut budget)?
+            push_logs(mut out, budget, logs)?
+            wire_put_str(mut out, budget, "}")?
             .Ok(())
         }
     }
@@ -866,9 +1049,11 @@ priv fn write_status_body(
 
 priv fn write_status(mut out: std.bytes.Bytes, mut vm: Vm, status: VmStatus) {
     let logs_capture: Vec<str> = Vec.new()
-    match write_status_body(mut out, vm, status, mut logs_capture) {
+    let budget = wire_budget_for(vm)
+    match write_status_body(mut out, vm, status, mut logs_capture, mut budget) {
         .Ok(_) => {}
         .Err(err) => {
+            let fallback_budget = wire_budget_for(vm)
             out.clear()
             match err {
                 .Depth => {
@@ -881,22 +1066,20 @@ priv fn write_status(mut out: std.bytes.Bytes, mut vm: Vm, status: VmStatus) {
                         "return a value nested at most 64 levels deep",
                         zero_span(),
                     )))
-                    push_logs(mut out, logs_capture)
+                    append_logs_if_fit(mut out, fallback_budget, logs_capture)
                     out.push_str("}")
                 }
                 .Memory => {
                     vm.state = VmState.LimitExceeded
                     vm.clear_pending_calls()
-                    out.push_str("{\"v\":1,\"status\":\"limit_exceeded\",\"limit\":\"memory\"")
-                    push_logs(mut out, logs_capture)
-                    out.push_str("}")
+                    write_limit_exceeded_fallback(mut out, fallback_budget, logs_capture)
                 }
                 .InternalHandle => {
                     vm.state = VmState.Failed
                     vm.clear_pending_calls()
                     out.push_str("{\"v\":1,\"status\":\"failed\",\"error\":")
                     push_json_string(mut out, "TypeError: Ref and Fiber values cannot cross the host boundary")
-                    push_logs(mut out, logs_capture)
+                    append_logs_if_fit(mut out, fallback_budget, logs_capture)
                     out.push_str("}")
                 }
             }
@@ -905,15 +1088,29 @@ priv fn write_status(mut out: std.bytes.Bytes, mut vm: Vm, status: VmStatus) {
 }
 
 priv fn write_rejected(mut out: std.bytes.Bytes, d: Diagnostic) {
-    out.push_str("{\"v\":1,\"status\":\"rejected\",\"error\":")
-    out.push_str(format_diagnostic_json(d))
-    out.push_str("}")
+    let budget = wire_budget()
+    match write_rejected_prefix(mut out, budget, d) {
+        .Ok(_) => {}
+        .Err(_) => {
+            out.clear()
+            out.push_str("{\"v\":1,\"status\":\"rejected\",\"error\":")
+            write_small_diagnostic(mut out, d.code)
+            out.push_str("}")
+        }
+    }
 }
 
 priv fn write_compile_error(mut out: std.bytes.Bytes, d: Diagnostic) {
-    out.push_str("{\"v\":1,\"ok\":false,\"error\":")
-    out.push_str(format_diagnostic_json(d))
-    out.push_str("}")
+    let budget = wire_budget()
+    match write_compile_error_prefix(mut out, budget, d) {
+        .Ok(_) => {}
+        .Err(_) => {
+            out.clear()
+            out.push_str("{\"v\":1,\"ok\":false,\"error\":")
+            write_small_diagnostic(mut out, d.code)
+            out.push_str("}")
+        }
+    }
 }
 
 priv fn decode_version_and_op(root: std.json.Cursor) -> Result<str, Diagnostic> {
@@ -1745,27 +1942,13 @@ test "protocol rejects malformed frames, limits and handles" {
 }
 
 test "wire value escapes encode and round-trip through tool results" {
-    let out = std.bytes.Bytes.new()
-    push_wire_int(mut out, 42)
-    assert std.text.from_utf8_lossy(out.view_of()) == "42"
-    out.clear()
-    push_wire_int(mut out, -9007199254740992)
-    assert std.text.from_utf8_lossy(out.view_of()) == "{\"$$int\":\"-9007199254740992\"}"
-    out.clear()
-    push_wire_float(mut out, std.f64.NAN)
-    assert std.text.from_utf8_lossy(out.view_of()) == "{\"$$float\":\"NaN\"}"
-    out.clear()
-    push_wire_float(mut out, std.f64.INFINITY)
-    assert std.text.from_utf8_lossy(out.view_of()) == "{\"$$float\":\"Infinity\"}"
-    out.clear()
-    push_wire_float(mut out, std.f64.NEG_INFINITY)
-    assert std.text.from_utf8_lossy(out.view_of()) == "{\"$$float\":\"-Infinity\"}"
-    out.clear()
-    push_wire_float(mut out, std.f64.from_bits(9223372036854775808u64))
-    assert std.text.from_utf8_lossy(out.view_of()) == "{\"$$float\":\"-0\"}"
-    out.clear()
-    push_wire_float(mut out, 1.5)
-    assert std.text.from_utf8_lossy(out.view_of()) == "1.5"
+    assert wire_int_text(42) == "42"
+    assert wire_int_text(-9007199254740992) == "{\"$$int\":\"-9007199254740992\"}"
+    assert wire_float_text(std.f64.NAN) == "{\"$$float\":\"NaN\"}"
+    assert wire_float_text(std.f64.INFINITY) == "{\"$$float\":\"Infinity\"}"
+    assert wire_float_text(std.f64.NEG_INFINITY) == "{\"$$float\":\"-Infinity\"}"
+    assert wire_float_text(std.f64.from_bits(9223372036854775808u64)) == "{\"$$float\":\"-0\"}"
+    assert wire_float_text(1.5) == "1.5"
 
     let compile_req = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nimport { search } from \"tools\"\nEffect.gen(function* () {\n    yield* search(\"x\")\n    return 7\n})","registry":{"services":[],"tools":[{"name":"search"}]}}"#
     let cases: Vec<str> = Vec.new()
@@ -2183,4 +2366,473 @@ test "multi-fiber need_tools batch shares wire budget and preserves logs" {
     drop_req.push_u64(handle)
     drop_req.push("}")
     assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_req)).view_of()).contains("\"ok\":true")
+}
+
+test "response cap enforces exact byte ceiling for done strings" {
+    let response_cap = max_response_bytes()
+    let chunk = std.text.with_capacity(256)
+    let ci: u64 = 0
+    while ci < 256 {
+        chunk.push("a")
+        ci += 1
+    }
+    assert chunk.len() == 256
+    let tool_compile = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nimport { take } from \"tools\"\nEffect.gen(function* () {\n    const r = yield* take(\"x\")\n    return r\n})","registry":{"services":[],"tools":[{"name":"take"}]}}"#
+
+    let near_compile_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_compile)).view_of())
+    let near_handle: u64 = 0
+    match try { near_compile_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < near_compile_resp.len() - 1 {
+                near_handle = near_handle * 10u64 + (near_compile_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert near_handle != 0
+    let near_step = std.text.with_capacity(80)
+    near_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    near_step.push_u64(near_handle)
+    near_step.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(near_step)).view_of()).contains("\"status\":\"need_tools\"")
+
+    let near_req = std.bytes.Bytes.with_capacity(response_cap + 256)
+    near_req.push_str("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    near_req.push_u64(near_handle)
+    near_req.push_str(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":\"")
+    let pad = response_cap - 35
+    while pad >= 256 {
+        near_req.push_str(chunk)
+        pad -= 256
+    }
+    while pad > 0 {
+        near_req.push_byte(97)
+        pad -= 1
+    }
+    near_req.push_str("\"}]}")
+    let near_resp = dispatch_bytes(near_req.view_of())
+    assert near_resp.len() == response_cap - 1
+    let near_text = std.text.from_utf8_lossy(near_resp.view_of())
+    assert near_text.contains("\"status\":\"done\"")
+    assert near_text.contains("\"value\":\"")
+    let near_drop = std.text.with_capacity(80)
+    near_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    near_drop.push_u64(near_handle)
+    near_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(near_drop)).view_of()).contains("\"ok\":true")
+
+    let over_compile_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_compile)).view_of())
+    let over_handle: u64 = 0
+    match try { over_compile_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < over_compile_resp.len() - 1 {
+                over_handle = over_handle * 10u64 + (over_compile_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert over_handle != 0
+    let over_step = std.text.with_capacity(80)
+    over_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    over_step.push_u64(over_handle)
+    over_step.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(over_step)).view_of()).contains("\"status\":\"need_tools\"")
+
+    let over_req = std.bytes.Bytes.with_capacity(response_cap + 256)
+    over_req.push_str("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    over_req.push_u64(over_handle)
+    over_req.push_str(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":\"")
+    let over_pad = response_cap - 33
+    while over_pad >= 256 {
+        over_req.push_str(chunk)
+        over_pad -= 256
+    }
+    while over_pad > 0 {
+        over_req.push_byte(97)
+        over_pad -= 1
+    }
+    over_req.push_str("\"}]}")
+    let over_resp = dispatch_bytes(over_req.view_of())
+    assert over_resp.len() < 1024
+    let over_text = std.text.from_utf8_lossy(over_resp.view_of())
+    assert over_text.contains("\"status\":\"limit_exceeded\"")
+    assert over_text.contains("\"limit\":\"memory\"")
+    assert !over_text.contains("\"value\"")
+    let over_drop = std.text.with_capacity(80)
+    over_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    over_drop.push_u64(over_handle)
+    over_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(over_drop)).view_of()).contains("\"ok\":true")
+}
+
+test "response cap rejects oversized nested done and failed values" {
+    let response_cap = max_response_bytes()
+    let chunk = std.text.with_capacity(256)
+    let ci: u64 = 0
+    while ci < 256 {
+        chunk.push("a")
+        ci += 1
+    }
+
+    let near_src = std.text.with_capacity(530_000)
+    near_src.push("import { Effect } from \"effect\"\nEffect.gen(function* () {\n    const big = \"")
+    let near_rem: u64 = 524_280
+    while near_rem >= 256 {
+        near_src.push(chunk)
+        near_rem -= 256
+    }
+    while near_rem > 0 {
+        near_src.push("a")
+        near_rem -= 1
+    }
+    near_src.push("\"\n    return [big, big, big, big, big, big, big, big]\n})")
+    let near_req = std.bytes.Bytes.with_capacity(near_src.len() + 200)
+    near_req.push_str("{\"v\":1,\"op\":\"compile\",\"source\":")
+    push_json_string(mut near_req, near_src)
+    near_req.push_str(",\"registry\":{\"services\":[],\"tools\":[]}}")
+    let near_compile_resp = std.text.from_utf8_lossy(dispatch_bytes(near_req.view_of()).view_of())
+    let near_handle: u64 = 0
+    match try { near_compile_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < near_compile_resp.len() - 1 {
+                near_handle = near_handle * 10u64 + (near_compile_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert near_handle != 0
+    let near_step = std.text.with_capacity(80)
+    near_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    near_step.push_u64(near_handle)
+    near_step.push("}")
+    let near_resp = dispatch_bytes(std.bytes.of_str(near_step))
+    assert near_resp.len() == response_cap - 7
+    assert std.text.from_utf8_lossy(near_resp.view_of()).contains("\"status\":\"done\"")
+    let near_drop = std.text.with_capacity(80)
+    near_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    near_drop.push_u64(near_handle)
+    near_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(near_drop)).view_of()).contains("\"ok\":true")
+
+    let over_src = std.text.with_capacity(530_000)
+    over_src.push("import { Effect } from \"effect\"\nEffect.gen(function* () {\n    const big = \"")
+    let over_rem: u64 = 524_281
+    while over_rem >= 256 {
+        over_src.push(chunk)
+        over_rem -= 256
+    }
+    while over_rem > 0 {
+        over_src.push("a")
+        over_rem -= 1
+    }
+    over_src.push("\"\n    return [big, big, big, big, big, big, big, big]\n})")
+    let over_req = std.bytes.Bytes.with_capacity(over_src.len() + 200)
+    over_req.push_str("{\"v\":1,\"op\":\"compile\",\"source\":")
+    push_json_string(mut over_req, over_src)
+    over_req.push_str(",\"registry\":{\"services\":[],\"tools\":[]}}")
+    let over_compile_resp = std.text.from_utf8_lossy(dispatch_bytes(over_req.view_of()).view_of())
+    let over_handle: u64 = 0
+    match try { over_compile_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < over_compile_resp.len() - 1 {
+                over_handle = over_handle * 10u64 + (over_compile_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert over_handle != 0
+    let over_step = std.text.with_capacity(80)
+    over_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    over_step.push_u64(over_handle)
+    over_step.push("}")
+    let over_resp = dispatch_bytes(std.bytes.of_str(over_step))
+    assert over_resp.len() < 1024
+    let over_text = std.text.from_utf8_lossy(over_resp.view_of())
+    assert over_text.contains("\"status\":\"limit_exceeded\"")
+    assert over_text.contains("\"limit\":\"memory\"")
+    assert !over_text.contains("\"value\"")
+    let over_drop = std.text.with_capacity(80)
+    over_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    over_drop.push_u64(over_handle)
+    over_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(over_drop)).view_of()).contains("\"ok\":true")
+
+    let fail_src = std.text.with_capacity(610_000)
+    fail_src.push("import { Effect } from \"effect\"\nEffect.gen(function* () {\n    const big = \"")
+    let fail_rem: u64 = 600_000
+    while fail_rem >= 256 {
+        fail_src.push(chunk)
+        fail_rem -= 256
+    }
+    while fail_rem > 0 {
+        fail_src.push("a")
+        fail_rem -= 1
+    }
+    fail_src.push("\"\n    return yield* Effect.fail({ items: [big, big, big, big, big, big, big, big] })\n})")
+    let fail_req = std.bytes.Bytes.with_capacity(fail_src.len() + 200)
+    fail_req.push_str("{\"v\":1,\"op\":\"compile\",\"source\":")
+    push_json_string(mut fail_req, fail_src)
+    fail_req.push_str(",\"registry\":{\"services\":[],\"tools\":[]}}")
+    let fail_compile_resp = std.text.from_utf8_lossy(dispatch_bytes(fail_req.view_of()).view_of())
+    let fail_handle: u64 = 0
+    match try { fail_compile_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < fail_compile_resp.len() - 1 {
+                fail_handle = fail_handle * 10u64 + (fail_compile_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert fail_handle != 0
+    let fail_step = std.text.with_capacity(80)
+    fail_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    fail_step.push_u64(fail_handle)
+    fail_step.push("}")
+    let fail_resp = dispatch_bytes(std.bytes.of_str(fail_step))
+    assert fail_resp.len() < 1024
+    let fail_text = std.text.from_utf8_lossy(fail_resp.view_of())
+    assert fail_text.contains("\"status\":\"limit_exceeded\"")
+    assert fail_text.contains("\"limit\":\"memory\"")
+    assert !fail_text.contains("\"error\"")
+    let fail_drop = std.text.with_capacity(80)
+    fail_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    fail_drop.push_u64(fail_handle)
+    fail_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(fail_drop)).view_of()).contains("\"ok\":true")
+}
+
+test "response cap rejects oversized need_tools batch and log overflow" {
+    let chunk = std.text.with_capacity(256)
+    let ci: u64 = 0
+    while ci < 256 {
+        chunk.push("a")
+        ci += 1
+    }
+
+    let batch_src = std.text.with_capacity(310_000)
+    batch_src.push("import { Effect } from \"effect\"\nimport { take } from \"tools\"\nEffect.gen(function* () {\n    const big = \"")
+    let batch_rem: u64 = 300_000
+    while batch_rem >= 256 {
+        batch_src.push(chunk)
+        batch_rem -= 256
+    }
+    while batch_rem > 0 {
+        batch_src.push("a")
+        batch_rem -= 1
+    }
+    batch_src.push("\"\n    return yield* Effect.all([\n")
+    let bi: u64 = 0
+    while bi < 20 {
+        batch_src.push("        take(big),\n")
+        bi += 1
+    }
+    batch_src.push("    ])\n})")
+    let batch_req = std.bytes.Bytes.with_capacity(batch_src.len() + 300)
+    batch_req.push_str("{\"v\":1,\"op\":\"compile\",\"source\":")
+    push_json_string(mut batch_req, batch_src)
+    batch_req.push_str(",\"registry\":{\"services\":[],\"tools\":[{\"name\":\"take\"}]}}")
+    let batch_compile_resp = std.text.from_utf8_lossy(dispatch_bytes(batch_req.view_of()).view_of())
+    let batch_handle: u64 = 0
+    match try { batch_compile_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < batch_compile_resp.len() - 1 {
+                batch_handle = batch_handle * 10u64 + (batch_compile_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert batch_handle != 0
+    let batch_step = std.text.with_capacity(80)
+    batch_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    batch_step.push_u64(batch_handle)
+    batch_step.push("}")
+    let batch_resp = dispatch_bytes(std.bytes.of_str(batch_step))
+    assert batch_resp.len() < 1024
+    let batch_text = std.text.from_utf8_lossy(batch_resp.view_of())
+    assert batch_text.contains("\"status\":\"limit_exceeded\"")
+    assert batch_text.contains("\"limit\":\"memory\"")
+    assert !batch_text.contains("\"batch\"")
+    let batch_resume = std.text.with_capacity(128)
+    batch_resume.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    batch_resume.push_u64(batch_handle)
+    batch_resume.push(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":1}]}")
+    let batch_resume_text = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(batch_resume)).view_of())
+    assert batch_resume_text.contains("\"status\":\"rejected\"")
+    assert batch_resume_text.contains("\"code\":\"E_HANDLE_STATE\"")
+    let batch_drop = std.text.with_capacity(80)
+    batch_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    batch_drop.push_u64(batch_handle)
+    batch_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(batch_drop)).view_of()).contains("\"ok\":true")
+
+    let log_text = std.text.with_capacity(128)
+    let li: u64 = 0
+    while li < 128 {
+        log_text.push("c")
+        li += 1
+    }
+    let log_src = std.text.with_capacity(530_000)
+    log_src.push("import { Effect, Console } from \"effect\"\nEffect.gen(function* () {\n    const big = \"")
+    let log_rem: u64 = 524_270
+    while log_rem >= 256 {
+        log_src.push(chunk)
+        log_rem -= 256
+    }
+    while log_rem > 0 {
+        log_src.push("a")
+        log_rem -= 1
+    }
+    log_src.push("\"\n    yield* Console.log(\"")
+    log_src.push(log_text)
+    log_src.push("\")\n    return [big, big, big, big, big, big, big, big]\n})")
+    let log_req = std.bytes.Bytes.with_capacity(log_src.len() + 300)
+    log_req.push_str("{\"v\":1,\"op\":\"compile\",\"source\":")
+    push_json_string(mut log_req, log_src)
+    log_req.push_str(",\"registry\":{\"services\":[\"Console.log\"],\"tools\":[]}}")
+    let log_compile_resp = std.text.from_utf8_lossy(dispatch_bytes(log_req.view_of()).view_of())
+    let log_handle: u64 = 0
+    match try { log_compile_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < log_compile_resp.len() - 1 {
+                log_handle = log_handle * 10u64 + (log_compile_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert log_handle != 0
+    let log_step = std.text.with_capacity(80)
+    log_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    log_step.push_u64(log_handle)
+    log_step.push("}")
+    let log_resp = dispatch_bytes(std.bytes.of_str(log_step))
+    assert log_resp.len() < 1024
+    let log_resp_text = std.text.from_utf8_lossy(log_resp.view_of())
+    assert log_resp_text.contains("\"status\":\"limit_exceeded\"")
+    assert log_resp_text.contains("\"limit\":\"memory\"")
+    assert !log_resp_text.contains("\"value\"")
+    assert log_resp_text.contains("\"logs\":[\"")
+    assert log_resp_text.contains(log_text)
+    let log_drop = std.text.with_capacity(80)
+    log_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    log_drop.push_u64(log_handle)
+    log_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(log_drop)).view_of()).contains("\"ok\":true")
+}
+
+test "response cap fallback stays under tight budget and bounds escapes" {
+    let msg = std.text.with_capacity(64)
+    let mi: u64 = 0
+    while mi < 64 {
+        msg.push("z")
+        mi += 1
+    }
+    let logs: Vec<str> = Vec.new()
+    logs.push(msg)
+    let out = std.bytes.Bytes.new()
+    write_limit_exceeded_fallback(mut out, WireBudget { nodes_left: 1, max_bytes: 64 }, logs)
+    assert out.len() < 64
+    let text = std.text.from_utf8_lossy(out.view_of())
+    assert text.contains("\"status\":\"limit_exceeded\"")
+    assert text.contains("\"limit\":\"memory\"")
+    assert !text.contains("logs")
+
+    let out2 = std.bytes.Bytes.new()
+    let budget2 = WireBudget { nodes_left: 1, max_bytes: 8 }
+    match wire_put_json_str(mut out2, budget2, "\u{1}\u{1}") {
+        .Ok(_) => assert false
+        .Err(_) => {}
+    }
+    assert out2.len() <= 8
+}
+
+test "response cap bounds rejected and compile diagnostics at closing brace boundary" {
+    let d = Diagnostic {
+        code: .UnsupportedSyntax
+        message: "bad \"message\""
+        hint: "shorten it"
+        span: zero_span()
+    }
+    let measure = std.bytes.Bytes.new()
+    let measure_budget = WireBudget { nodes_left: 10, max_bytes: 4096 }
+    match wire_put_diagnostic(mut measure, measure_budget, d) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let compile_prefix = "{\"v\":1,\"ok\":false,\"error\":"
+    let compile_exact = compile_prefix.len() + measure.len()
+    let out = std.bytes.Bytes.new()
+    match write_compile_error_prefix(mut out, WireBudget { nodes_left: 10, max_bytes: compile_exact }, d) {
+        .Ok(_) => assert false
+        .Err(_) => {}
+    }
+    let rejected_prefix = "{\"v\":1,\"status\":\"rejected\",\"error\":"
+    let rejected_exact = rejected_prefix.len() + measure.len()
+    out.clear()
+    match write_rejected_prefix(mut out, WireBudget { nodes_left: 10, max_bytes: rejected_exact }, d) {
+        .Ok(_) => assert false
+        .Err(_) => {}
+    }
+    out.clear()
+    match write_compile_error_prefix(mut out, WireBudget { nodes_left: 10, max_bytes: compile_exact + 1 }, d) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    assert out.len() == compile_exact + 1
+    out.clear()
+    match write_rejected_prefix(mut out, WireBudget { nodes_left: 10, max_bytes: rejected_exact + 1 }, d) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    assert out.len() == rejected_exact + 1
+
+    let chunk = std.text.with_capacity(4096)
+    let ci: u64 = 0
+    while ci < 4096 {
+        chunk.push("d")
+        ci += 1
+    }
+    let big_msg = std.text.with_capacity(max_response_bytes() + 256)
+    let ri: u64 = 0
+    while ri < max_response_bytes() / 4096 {
+        big_msg.push(chunk)
+        ri += 1
+    }
+    let big_d = Diagnostic {
+        code: .Protocol
+        message: big_msg
+        hint: "h"
+        span: zero_span()
+    }
+    let compile_out = std.bytes.Bytes.new()
+    write_compile_error(mut compile_out, big_d)
+    assert compile_out.len() < 1024
+    let compile_text = std.text.from_utf8_lossy(compile_out.view_of())
+    assert compile_text.contains("\"ok\":false")
+    assert compile_text.contains("\"code\":\"E_PROTOCOL\"")
+    assert compile_text.contains("response exceeds serialized byte cap")
+    assert compile_text.contains("shorten the request or source input")
+
+    let rejected_out = std.bytes.Bytes.new()
+    write_rejected(mut rejected_out, big_d)
+    assert rejected_out.len() < 1024
+    let rejected_text = std.text.from_utf8_lossy(rejected_out.view_of())
+    assert rejected_text.contains("\"status\":\"rejected\"")
+    assert rejected_text.contains("\"code\":\"E_PROTOCOL\"")
+    assert rejected_text.contains("response exceeds serialized byte cap")
+    assert rejected_text.contains("shorten the request or source input")
 }
