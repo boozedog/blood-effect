@@ -800,11 +800,7 @@ pub fn lex(source: str) -> Result<LexResult, Diagnostic> {
                 let idx = push_string(mut st, "==")
                 push_token(mut st, .RejectedOp, span, idx)
             } else if byte_at(source, st.pos + 1) == '>' {
-                bump_ascii(mut st)
-                bump_ascii(mut st)
-                let span = current_span(st, start_line, start_col, start_byte)
-                let idx = push_string(mut st, "=>")
-                push_token(mut st, .RejectedOp, span, idx)
+                push_punct(mut st, .FatArrow, start_line, start_col, start_byte, 2)
             } else {
                 push_punct(mut st, .Equal, start_line, start_col, start_byte, 1)
             }
@@ -997,6 +993,36 @@ test "lexer tokenizes template interpolation comments and utf8 columns" {
                     assert t.span.byte_end == 6
                 }
                 .None => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "lexer promotes fat arrow to its own token" {
+    match lex("(x) => x => 1") {
+        .Ok(r) => {
+            let expected: Vec<TokenKind> = [
+                TokenKind.LParen,
+                TokenKind.Ident,
+                TokenKind.RParen,
+                TokenKind.FatArrow,
+                TokenKind.Ident,
+                TokenKind.FatArrow,
+                TokenKind.Int,
+                TokenKind.Eof,
+            ]
+            assert r.tokens.len() == expected.len()
+            for i in 0..expected.len() {
+                let got = match r.tokens.get_cloned(i) {
+                    .Some(t) => t.kind
+                    .None => TokenKind.Semi
+                }
+                let want = match expected.get_cloned(i) {
+                    .Some(k) => k
+                    .None => TokenKind.Semi
+                }
+                assert got == want
             }
         }
         .Err(_) => assert false

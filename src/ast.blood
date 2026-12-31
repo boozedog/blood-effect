@@ -89,6 +89,11 @@ pub enum StmtKind {
         else_len: u32
     }
     Yield { effect: u32 }
+    ConstDeclYield { name_idx: u32, effect: u32 }
+    LetDeclYield { name_idx: u32, effect: u32 }
+    AssignYield { name_idx: u32, effect: u32 }
+    ReturnYield { effect: u32 }
+    ReturnEffect { effect: u32 }
 }
 
 pub struct Stmt {
@@ -105,12 +110,49 @@ pub enum EffectKind {
     ConsoleLog
     ClockNow
     ToolCall
+    Map
+    FlatMap
+    AndThen
+    CatchAll
+    OrElse
+}
+
+/// Kind of the second argument of a combinator effect.
+@repr(u8)
+@derive(Copy, Eq)
+pub enum SecondKind {
+    None
+    Effect
+    Callback
+    Value
+}
+
+@repr(u8)
+@derive(Copy, Eq)
+pub enum CallbackBodyKind {
+    Expr
+    Block
+}
+
+/// Arrow callback descriptor. For expression bodies, `expr` indexes
+/// `ProgramAst.effects` when `effect_body` is true and `ProgramAst.exprs`
+/// otherwise. For block bodies, `start`/`len` select statements.
+pub struct Callback {
+    pub span: Span
+    pub param_count: u32
+    pub param_name_idx: u32
+    pub body_kind: CallbackBodyKind
+    pub effect_body: bool
+    pub expr: u32
+    pub start: u32
+    pub len: u32
 }
 
 /// Effect expression descriptor. `expr` is the value for succeed/fail,
 /// `start`/`len` select statements for gen or `list_items` expression
 /// arguments for Console.log/tool calls, `name_idx` is a tool name, and
-/// `tool_idx` is the validated registry tool index.
+/// `tool_idx` is the validated registry tool index. Combinators use
+/// `first_effect` and (`second_kind`, `second_idx`).
 pub struct EffectExpr {
     pub kind: EffectKind
     pub span: Span
@@ -119,6 +161,9 @@ pub struct EffectExpr {
     pub len: u32
     pub name_idx: u32
     pub tool_idx: u32
+    pub first_effect: u32
+    pub second_kind: SecondKind
+    pub second_idx: u32
 }
 
 /// Flat index-arena program produced by the M1 parser.
@@ -133,6 +178,7 @@ pub struct ProgramAst {
     pub exprs: Vec<Expr>
     pub stmts: Vec<Stmt>
     pub effects: Vec<EffectExpr>
+    pub callbacks: Vec<Callback>
     pub list_items: Vec<u32>
     pub template_parts: Vec<TemplatePart>
     pub strings: Vec<str>
@@ -180,6 +226,7 @@ pub enum TokenKind {
     Ge
     AmpAmp
     PipePipe
+    FatArrow
     RejectedOp
 }
 

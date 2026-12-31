@@ -146,7 +146,7 @@ const runStatus = await client.run(mainSource, {
 });
 assertEqual(runStatus.status, "done", "run completes");
 assertEqual(runStatus.value, 7, "run value");
-assertDeepEqual(runStatus.logs, ["after"], "run final logs delta");
+assertDeepEqual(runStatus.logs, ["before", "after"], "run preserves logs across need_tools");
 
 // ---------------------------------------------------------------------------
 // Tool failure (ok: false) -> failed with error payload.
@@ -237,5 +237,103 @@ Effect.succeed("café 🚀")`;
 const utf8Status = await client.run(utf8Source);
 assertEqual(utf8Status.status, "done", "utf8 program completes");
 assertEqual(utf8Status.value, "café 🚀", "utf8 string round-trips");
+
+// ---------------------------------------------------------------------------
+// yield* value bindings round-trip a tool result through the Wasm wire.
+// ---------------------------------------------------------------------------
+const yieldReturnSource = `import { Effect } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    const r = yield* search("alpha")
+    return r
+})`;
+const yieldReturnRun = await client.run(yieldReturnSource, {
+  tools: ["search"],
+  handlers: {
+    search: async (args) => `returned-${args}`,
+  },
+});
+assertEqual(yieldReturnRun.status, "done", "yield* tool binding completes");
+assertEqual(yieldReturnRun.value, "returned-alpha", "yield* tool value survives wire decode");
+
+// ---------------------------------------------------------------------------
+// catchAll recovers from an async JS tool failure inside real Wasm.
+// ---------------------------------------------------------------------------
+const catchAllSource = `import { Effect } from "effect"
+import { search } from "tools"
+Effect.catchAll(search("boom"), (err) => Effect.succeed("recovered:" + err))`;
+const catchAllRun = await client.run(catchAllSource, {
+  tools: ["search"],
+  handlers: {
+    search: async () => {
+      throw new Error("boom");
+    },
+  },
+});
+assertEqual(catchAllRun.status, "done", "catchAll recovers tool failure");
+assertEqual(catchAllRun.value, "recovered:boom", "catchAll receives tool error payload");
+
+// ---------------------------------------------------------------------------
+// Nested map + flatMap + andThen combinators as an entry program.
+// ---------------------------------------------------------------------------
+const combinatorsSource = `import { Effect } from "effect"
+Effect.andThen(
+    Effect.map(
+        Effect.flatMap(Effect.succeed(2), (x) => Effect.succeed(x + 1)),
+        (y) => y * 3
+    ),
+    (z) => Effect.succeed(z + 4)
+)`;
+const combinatorsRun = await client.run(combinatorsSource);
+assertEqual(combinatorsRun.status, "done", "nested combinators complete");
+assertEqual(combinatorsRun.value, 13, "nested combinator result");
+
+// ---------------------------------------------------------------------------
+// Value semantics, truthiness, callback branches, and extreme call depth.
+// ---------------------------------------------------------------------------
+const aliasSource = `import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = 1
+    let b = a
+    b = 2
+    return a
+})`;
+const aliasRun = await client.run(aliasSource);
+assertEqual(aliasRun.status, "done", "const alias program completes");
+assertEqual(aliasRun.value, 1, "const value is not aliased to let mutation");
+
+const notEmptySource = `import { Effect } from "effect"
+Effect.succeed(!"")`;
+const notEmptyRun = await client.run(notEmptySource);
+assertEqual(notEmptyRun.status, "done", "unary not program completes");
+assertEqual(notEmptyRun.value, true, "unary ! on empty string is true");
+
+const branchCatchSource = `import { Effect } from "effect"
+Effect.catchAll(Effect.fail("x"), (e) => {
+    if (e === "x") {
+        return Effect.succeed("yes")
+    } else {
+        return Effect.succeed("no")
+    }
+})`;
+const branchCatchRun = await client.run(branchCatchSource);
+assertEqual(branchCatchRun.status, "done", "catchAll if/else callback completes");
+assertEqual(branchCatchRun.value, "yes", "catchAll if/else returns taken branch");
+
+const zeroDepth = await client.run(succeedSource, { limits: { max_call_depth: 0 } });
+assertEqual(zeroDepth.status, "limit_exceeded", "zero call depth is limited");
+assertEqual(zeroDepth.limit, "call_depth", "zero call depth reports call_depth");
+
+const hugeDepthRun = await client.run(catchAllSource, {
+  tools: ["search"],
+  limits: { max_call_depth: 4294967295 },
+  handlers: {
+    search: async () => {
+      throw new Error("boom");
+    },
+  },
+});
+assertEqual(hugeDepthRun.status, "done", "u32 max call depth does not trap Wasm");
+assertEqual(hugeDepthRun.value, "recovered:boom", "u32 max call depth program completes");
 
 console.log(`ok: ${assertions} assertions passed`);

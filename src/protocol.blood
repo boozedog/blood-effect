@@ -1231,3 +1231,77 @@ test "wire value escapes encode and round-trip through tool results" {
         i += 1
     }
 }
+
+test "protocol round-trips yield star tool result through resume and catchAll" {
+    let compile_req = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nimport { search } from \"tools\"\nEffect.gen(function* () {\n    const r = yield* search(\"alpha\")\n    return r\n})","registry":{"services":[],"tools":[{"name":"search"}]}}"#
+    let compile_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(compile_req)).view_of())
+    assert compile_resp.contains("\"v\":1,\"ok\":true,\"handle\":")
+    let handle: u64 = 0
+    match try { compile_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < compile_resp.len() - 1 {
+                handle = handle * 10u64 + (compile_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert handle != 0
+    let step_req = std.text.with_capacity(80)
+    step_req.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    step_req.push_u64(handle)
+    step_req.push("}")
+    let step_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(step_req)).view_of())
+    assert step_resp.contains("\"status\":\"need_tools\"")
+    assert step_resp.contains("\"tool\":\"search\"")
+    assert step_resp.contains("\"args\":\"alpha\"")
+
+    let resume_req = std.text.with_capacity(160)
+    resume_req.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    resume_req.push_u64(handle)
+    resume_req.push(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":\"wire-result\"}]}")
+    let resume_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(resume_req)).view_of())
+    assert resume_resp.contains("\"status\":\"done\"")
+    assert resume_resp.contains("\"value\":\"wire-result\"")
+
+    let drop_req = std.text.with_capacity(80)
+    drop_req.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    drop_req.push_u64(handle)
+    drop_req.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_req)).view_of()).contains("\"ok\":true")
+
+    let catch_compile = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nimport { search } from \"tools\"\nEffect.catchAll(search(\"boom\"), (err) => Effect.succeed(\"recovered:\" + err))","registry":{"services":[],"tools":[{"name":"search"}]}}"#
+    let catch_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(catch_compile)).view_of())
+    assert catch_resp.contains("\"ok\":true")
+    let catch_handle: u64 = 0
+    match try { catch_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < catch_resp.len() - 1 {
+                catch_handle = catch_handle * 10u64 + (catch_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert catch_handle != 0
+    let catch_step = std.text.with_capacity(80)
+    catch_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    catch_step.push_u64(catch_handle)
+    catch_step.push("}")
+    let catch_step_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(catch_step)).view_of())
+    assert catch_step_resp.contains("\"status\":\"need_tools\"")
+    let catch_resume = std.text.with_capacity(160)
+    catch_resume.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    catch_resume.push_u64(catch_handle)
+    catch_resume.push(",\"results\":[{\"call_id\":1,\"ok\":false,\"error\":\"boom\"}]}")
+    let catch_resume_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(catch_resume)).view_of())
+    assert catch_resume_resp.contains("\"status\":\"done\"")
+    assert catch_resume_resp.contains("\"value\":\"recovered:boom\"")
+    let catch_drop = std.text.with_capacity(80)
+    catch_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    catch_drop.push_u64(catch_handle)
+    catch_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(catch_drop)).view_of()).contains("\"ok\":true")
+}

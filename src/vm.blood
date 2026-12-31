@@ -60,6 +60,14 @@ pub struct ToolResult {
     pub payload: Value
 }
 
+/// One active error handler saved on the explicit handler stack.
+@derive(Copy)
+pub struct HandlerEntry {
+    pub handler_pc: u32
+    pub frame_depth: u32
+    pub handler_depth: u32
+}
+
 /// Result of one `step` or `resume_tools` call. `logs` is the delta since the
 /// previous status return.
 pub enum VmStatus {
@@ -98,6 +106,7 @@ priv struct Frame {
     ret_dst: u16
     base: u32
     reg_count: u16
+    handler_base: u32
 }
 
 /// Single-fiber M1 VM. All variable-size guest data is held in flat arenas.
@@ -107,6 +116,8 @@ pub struct Vm {
     pub errors: ErrorArena
     pub regs: Vec<Value>
     pub frames: Vec<Frame>
+    pub handlers: Vec<HandlerEntry>
+    pub pending_error: Option<Value>
     pub frame_base: u32
     pub pc: u32
     pub limits: Limits
@@ -125,6 +136,13 @@ pub struct Vm {
 
 priv enum OpFail {
     Type { message: str }
+    Limit { kind: LimitKind }
+}
+
+@derive(Copy)
+priv enum FailRoute {
+    Handler { target: u32 }
+    Failed { error: Value }
     Limit { kind: LimitKind }
 }
 
@@ -217,6 +235,8 @@ pub fn Vm.new(program: Program) -> Vm {
         errors: ErrorArena { entries: Vec.new() }
         regs
         frames: Vec.new()
+        handlers: Vec.new()
+        pending_error: .None
         frame_base: 0
         pc: 0
         limits: Limits.default_limits()
@@ -276,6 +296,18 @@ pub fn Vm.intern_str(mut vm: Vm, s: str) -> Result<u32, LimitKind> {
     std.Vec.push_str(mut vm.strings.bytes, s)
     vm.strings.spans.push(StrSpan { off: off.to_u32(), len: len.to_u32() })
     .Ok(idx)
+}
+
+priv fn handler_prealloc_capacity(vm: Vm) -> u64 {
+    let max_handler_depth: u64 = 0
+    for f in vm.program.functions {
+        if f.max_handler_depth.to_u64() > max_handler_depth {
+            max_handler_depth = f.max_handler_depth.to_u64()
+        }
+    }
+    let depth_cap = std.num.min(vm.limits.max_call_depth.to_u64(), 64)
+    let raw = max_handler_depth * depth_cap
+    std.num.min(raw, 1024)
 }
 
 priv fn take_logs(mut vm: Vm) -> Vec<str> {
@@ -688,9 +720,9 @@ priv fn eval_equality(vm: Vm, lhs: Value, rhs: Value) -> bool {
     }
 }
 
-priv fn eval_unary(op: Op, v: Value) -> Result<Value, OpFail> {
+priv fn eval_unary(vm: Vm, op: Op, v: Value) -> Result<Value, OpFail> {
     match op {
-        .Not => .Ok(Value.Bool { value: !truthy_simple(v) }),
+        .Not => .Ok(Value.Bool { value: !truthy(vm, v) }),
         .Neg => match v {
             .Int { value: i } => {
                 if i == 0 {
@@ -705,18 +737,6 @@ priv fn eval_unary(op: Op, v: Value) -> Result<Value, OpFail> {
             _ => .Err(OpFail.Type { message: "TypeError: invalid operand for unary -" })
         },
         _ => .Err(OpFail.Type { message: "TypeError: invalid unary operator" })
-    }
-}
-
-priv fn truthy_simple(v: Value) -> bool {
-    match v {
-        .Unit => false
-        .Null => false
-        .Bool { value } => value
-        .Int { value } => value != 0
-        .Float { value } => value != 0.0 && !std.f64.is_nan(value)
-        .Str { .. } => true
-        _ => true
     }
 }
 
@@ -739,32 +759,98 @@ priv fn eval_binary(mut vm: Vm, op: Op, lhs: Value, rhs: Value) -> Result<Value,
     }
 }
 
-priv fn fail_runtime(mut vm: Vm, message: str) -> VmStatus {
+priv fn make_runtime_error(mut vm: Vm, message: str) -> Result<Value, LimitKind> {
     let len = message.len()
+    let off = vm.strings.bytes.len()
+    if off + len > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
     let cost = len + 8 + 20
     let next_mem = vm.memory_bytes + cost
     if next_mem > vm.limits.max_memory_bytes {
-        vm.state = VmState.LimitExceeded
-        return VmStatus.LimitExceeded { limit: .Memory, logs: take_logs(mut vm) }
+        return .Err(.Memory)
     }
-    let off = vm.strings.bytes.len().to_u32()
     let idx = vm.strings.spans.len().to_u32()
     let err_idx = vm.errors.entries.len().to_u32()
     vm.memory_bytes = next_mem
     std.Vec.push_str(mut vm.strings.bytes, message)
-    vm.strings.spans.push(StrSpan { off, len: len.to_u32() })
+    vm.strings.spans.push(StrSpan { off: off.to_u32(), len: len.to_u32() })
     vm.errors.entries.push(Value.Str { idx })
-    vm.state = VmState.Failed
-    VmStatus.Failed { error: Value.Error { idx: err_idx }, logs: take_logs(mut vm) }
+    .Ok(Value.Error { idx: err_idx })
 }
 
-priv fn fail_op(mut vm: Vm, failure: OpFail) -> VmStatus {
-    match failure {
-        .Type { message } => fail_runtime(mut vm, message)
-        .Limit { kind } => {
-            vm.state = VmState.LimitExceeded
-            VmStatus.LimitExceeded { limit: kind, logs: take_logs(mut vm) }
+priv fn unwrap_failure_payload(vm: Vm, v: Value) -> Value {
+    loop (cur: Value = v, depth: u64 = 0) {
+        if depth > 16 {
+            return Value.Null
         }
+        match cur {
+            .Error { idx } => match vm.errors.entries.get_cloned(idx.to_u64()) {
+                .Some(inner) => continue(inner, depth + 1)
+                .None => return Value.Null
+            }
+            _ => return cur
+        }
+    }
+}
+
+priv fn dispatch_failure(mut vm: Vm, payload: Value) -> Option<u32> {
+    let n = vm.handlers.len()
+    if n == 0 {
+        return .None
+    }
+    let cur_frames = vm.frames.len()
+    let found = Option<HandlerEntry>.None
+    let i = n
+    while i > 0 {
+        i -= 1
+        match vm.handlers.get_cloned(i) {
+            .Some(h) => {
+                if h.frame_depth.to_u64() <= cur_frames {
+                    found = .Some(h)
+                    i = 0
+                }
+            }
+            .None => {}
+        }
+    }
+    match found {
+        .None => .None,
+        .Some(h) => {
+            vm.pending_error = .Some(payload)
+            vm.handlers.truncate(h.handler_depth.to_u64())
+            let target_depth = h.frame_depth.to_u64()
+            if target_depth > 0 && vm.frames.len() > target_depth {
+                vm.frames.truncate(target_depth)
+                match vm.frames.get_cloned(target_depth - 1) {
+                    .Some(f) => vm.frame_base = f.base
+                    .None => {}
+                }
+            }
+            vm.pc = h.handler_pc
+            .Some(h.handler_pc)
+        }
+    }
+}
+
+priv fn route_failure_payload(mut vm: Vm, payload: Value) -> FailRoute {
+    match dispatch_failure(mut vm, payload) {
+        .Some(target) => .Handler { target }
+        .None => .Failed { error: payload }
+    }
+}
+
+priv fn route_runtime_message(mut vm: Vm, message: str) -> FailRoute {
+    match make_runtime_error(mut vm, message) {
+        .Ok(payload) => route_failure_payload(mut vm, payload)
+        .Err(kind) => .Limit { kind }
+    }
+}
+
+priv fn route_op_fail(mut vm: Vm, failure: OpFail) -> FailRoute {
+    match failure {
+        .Type { message } => route_runtime_message(mut vm, message)
+        .Limit { kind } => .Limit { kind }
     }
 }
 
@@ -825,21 +911,39 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         continue(pc + 1)
                     }
                     .Err(failure) => {
-                        vm.pc = pc
-                        return fail_op(mut vm, failure)
+                        match route_op_fail(mut vm, failure) {
+                            .Handler { target } => continue(target),
+                            .Failed { error } => {
+                                vm.pc = pc
+                                return finish_failed(mut vm, error)
+                            }
+                            .Limit { kind } => {
+                                vm.pc = pc
+                                return limit_status(mut vm, kind)
+                            }
+                        }
                     }
                 }
             }
             .Neg | .Not => {
                 let src = read_reg(vm, base, inst.b)
-                match eval_unary(inst.op, src) {
+                match eval_unary(vm, inst.op, src) {
                     .Ok(v) => {
                         write_reg(mut vm, base, inst.a, v)
                         continue(pc + 1)
                     }
                     .Err(failure) => {
-                        vm.pc = pc
-                        return fail_op(mut vm, failure)
+                        match route_op_fail(mut vm, failure) {
+                            .Handler { target } => continue(target),
+                            .Failed { error } => {
+                                vm.pc = pc
+                                return finish_failed(mut vm, error)
+                            }
+                            .Limit { kind } => {
+                                vm.pc = pc
+                                return limit_status(mut vm, kind)
+                            }
+                        }
                     }
                 }
             }
@@ -861,28 +965,59 @@ priv fn run(mut vm: Vm) -> VmStatus {
             .CallFn => {
                 let callee = match vm.program.functions.get_cloned(inst.imm.to_u64()) {
                     .Some(f) => f
-                    .None => {
-                        vm.pc = pc
-                        return fail_runtime(mut vm, "TypeError: invalid call target")
+                    .None => match route_runtime_message(mut vm, "TypeError: invalid call target") {
+                        .Handler { target } => continue(target),
+                        .Failed { error } => {
+                            vm.pc = pc
+                            return finish_failed(mut vm, error)
+                        }
+                        .Limit { kind } => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
                     }
                 }
                 let cur = match vm.frames.get_cloned(vm.frames.len() - 1) {
                     .Some(f) => f
-                    .None => {
-                        vm.pc = pc
-                        return fail_runtime(mut vm, "TypeError: missing call frame")
+                    .None => match route_runtime_message(mut vm, "TypeError: missing call frame") {
+                        .Handler { target } => continue(target),
+                        .Failed { error } => {
+                            vm.pc = pc
+                            return finish_failed(mut vm, error)
+                        }
+                        .Limit { kind } => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
                     }
                 }
                 if inst.c != callee.param_count {
-                    vm.pc = pc
-                    return fail_runtime(mut vm, "TypeError: argument count mismatch")
+                    match route_runtime_message(mut vm, "TypeError: argument count mismatch") {
+                        .Handler { target } => continue(target),
+                        .Failed { error } => {
+                            vm.pc = pc
+                            return finish_failed(mut vm, error)
+                        }
+                        .Limit { kind } => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
                 }
                 if vm.frames.len() >= vm.limits.max_call_depth.to_u64() {
                     vm.pc = pc
                     return limit_status(mut vm, .CallDepth)
                 }
                 let caller_base = cur.base
-                let new_base = caller_base + cur.reg_count.to_u32()
+                let new_base = match try {
+                    std.u32.checked_add(caller_base, cur.reg_count.to_u32())?
+                } {
+                    .Ok(v) => v
+                    .Err(_) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, .Memory)
+                    }
+                }
                 let need_end = new_base.to_u64() + callee.reg_count.to_u64()
                 let extra = if need_end > vm.regs.len() {
                     (need_end - vm.regs.len()) * mem_size_of_value()
@@ -904,6 +1039,11 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 for _ in 0..spare {
                     vm.regs.push(Value.Unit)
                 }
+                let zero_i: u16 = 0
+                while zero_i < callee.reg_count {
+                    write_reg(mut vm, new_base, zero_i, Value.Unit)
+                    zero_i += 1
+                }
                 let i: u16 = 0
                 while i < inst.c {
                     let arg = read_reg(vm, caller_base, inst.b + i)
@@ -916,6 +1056,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     ret_dst: inst.a
                     base: new_base
                     reg_count: callee.reg_count
+                    handler_base: vm.handlers.len().to_u32()
                 })
                 vm.frame_base = new_base
                 vm.pc = callee.entry_pc
@@ -930,16 +1071,26 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 }
                 let callee_frame = match vm.frames.get_cloned(depth - 2) {
                     .Some(f) => f
-                    .None => {
-                        vm.pc = pc
-                        return fail_runtime(mut vm, "TypeError: missing caller frame")
+                    .None => match route_runtime_message(mut vm, "TypeError: missing caller frame") {
+                        .Handler { target } => continue(target),
+                        .Failed { error } => {
+                            vm.pc = pc
+                            return finish_failed(mut vm, error)
+                        }
+                        .Limit { kind } => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
                     }
                 }
                 let finished = match vm.frames.get_cloned(depth - 1) {
                     .Some(f) => f
-                    .None => Frame { fn_id: 0, ret_pc: 0, ret_dst: 0, base: 0, reg_count: 0 }
+                    .None => Frame { fn_id: 0, ret_pc: 0, ret_dst: 0, base: 0, reg_count: 0, handler_base: 0 }
                 }
                 vm.frames.truncate(depth - 1)
+                if vm.handlers.len() > finished.handler_base.to_u64() {
+                    vm.handlers.truncate(finished.handler_base.to_u64())
+                }
                 vm.frame_base = callee_frame.base
                 write_reg(mut vm, callee_frame.base, finished.ret_dst, value)
                 vm.pc = finished.ret_pc
@@ -952,8 +1103,13 @@ priv fn run(mut vm: Vm) -> VmStatus {
             }
             .Fail => {
                 let value = read_reg(vm, base, inst.a)
-                vm.pc = pc
-                return finish_failed(mut vm, value)
+                match dispatch_failure(mut vm, value) {
+                    .Some(target) => continue(target),
+                    .None => {
+                        vm.pc = pc
+                        return finish_failed(mut vm, value)
+                    }
+                }
             }
             .CallSvc => {
                 let kind = match vm.service_kinds.get_cloned(inst.imm.to_u64()) {
@@ -964,28 +1120,50 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     let out = std.text.with_capacity(32)
                     let argc = inst.c.to_u64()
                     let i: u64 = 0
+                    let pending_len: u64 = 0
                     while i < argc {
+                        let arg = read_reg(vm, base, (inst.b.to_u64() + i).to_u16())
+                        let text = value_to_string(vm, arg)
+                        let sep: u64 = if i > 0 { 1 } else { 0 }
+                        let next_len = pending_len + sep + text.len()
+                        let next_mem = match try {
+                            std.u64.checked_add(vm.memory_bytes, next_len)?
+                        } {
+                            .Ok(v) => v
+                            .Err(_) => {
+                                vm.pc = pc
+                                return limit_status(mut vm, .Memory)
+                            }
+                        }
+                        if next_mem > vm.limits.max_memory_bytes {
+                            vm.pc = pc
+                            return limit_status(mut vm, .Memory)
+                        }
+                        let next_out = match try {
+                            std.u64.checked_add(vm.output_bytes, next_len)?
+                        } {
+                            .Ok(v) => v
+                            .Err(_) => {
+                                vm.pc = pc
+                                return limit_status(mut vm, .OutputBytes)
+                            }
+                        }
+                        if next_out > vm.limits.max_output_bytes {
+                            vm.pc = pc
+                            return limit_status(mut vm, .OutputBytes)
+                        }
                         if i > 0 {
                             out.push(" ")
                         }
-                        let arg = read_reg(vm, base, (inst.b.to_u64() + i).to_u16())
-                        let text = value_to_string(vm, arg)
                         out.push(text)
+                        pending_len = next_len
                         i += 1
                     }
-                    let len = out.len()
-                    let next_mem = vm.memory_bytes + len
-                    if next_mem > vm.limits.max_memory_bytes {
-                        vm.pc = pc
-                        return limit_status(mut vm, .Memory)
+                    let len = pending_len
+                    if len > 0 {
+                        vm.memory_bytes += len
+                        vm.output_bytes += len
                     }
-                    let next_out = vm.output_bytes + len
-                    if next_out > vm.limits.max_output_bytes {
-                        vm.pc = pc
-                        return limit_status(mut vm, .OutputBytes)
-                    }
-                    vm.memory_bytes = next_mem
-                    vm.output_bytes = next_out
                     vm.logs.push(out)
                     write_reg(mut vm, base, inst.a, Value.Unit)
                     continue(pc + 1)
@@ -995,8 +1173,17 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     write_reg(mut vm, base, inst.a, Value.Int { value: now })
                     continue(pc + 1)
                 }
-                vm.pc = pc
-                return fail_runtime(mut vm, "TypeError: unknown service")
+                match route_runtime_message(mut vm, "TypeError: unknown service") {
+                    .Handler { target } => continue(target),
+                    .Failed { error } => {
+                        vm.pc = pc
+                        return finish_failed(mut vm, error)
+                    }
+                    .Limit { kind } => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
             }
             .CallTool => {
                 if vm.tool_calls_used >= vm.limits.max_tool_calls {
@@ -1035,6 +1222,49 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 batch.push(request)
                 return VmStatus.NeedTools { batch, logs: take_logs(mut vm) }
             }
+            .PushHandler => {
+                let cap = handler_prealloc_capacity(vm)
+                if vm.handlers.len() >= cap {
+                    let next_mem = match try {
+                        std.u64.checked_add(vm.memory_bytes, 12u64)?
+                    } {
+                        .Ok(v) => v
+                        .Err(_) => {
+                            vm.pc = pc
+                            return limit_status(mut vm, .Memory)
+                        }
+                    }
+                    if next_mem > vm.limits.max_memory_bytes {
+                        vm.pc = pc
+                        return limit_status(mut vm, .Memory)
+                    }
+                    vm.memory_bytes = next_mem
+                }
+                let saved = vm.handlers.len().to_u32()
+                vm.handlers.push(HandlerEntry {
+                    handler_pc: inst.imm
+                    frame_depth: vm.frames.len().to_u32()
+                    handler_depth: saved
+                })
+                continue(pc + 1)
+            }
+            .PopHandler => {
+                let n = vm.handlers.len()
+                if n > 0 {
+                    vm.handlers.truncate(n - 1)
+                }
+                continue(pc + 1)
+            }
+            .Catch => {
+                let payload = match vm.pending_error {
+                    .Some(v) => v
+                    .None => Value.Unit
+                }
+                vm.pending_error = .None
+                let bound = unwrap_failure_payload(vm, payload)
+                write_reg(mut vm, base, inst.a, bound)
+                continue(pc + 1)
+            }
             .Halt => {
                 vm.pc = pc
                 return finish_done(mut vm, Value.Unit)
@@ -1064,16 +1294,29 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
     if limits.max_fibers == 0 {
         return limit_status(mut vm, .Fibers)
     }
+    if limits.max_call_depth == 0 {
+        return limit_status(mut vm, .CallDepth)
+    }
     let root_regs = match vm.program.functions.get_cloned(0) {
         .Some(f) => f.reg_count
         .None => 0
     }
-    let init_cost = program_memory(vm.program) + 64 + vm.regs.len() * mem_size_of_value()
+    let handler_capacity = handler_prealloc_capacity(vm)
+    let handler_cost = handler_capacity * 12
+    let init_cost = program_memory(vm.program) + 64 + vm.regs.len() * mem_size_of_value() + handler_cost
     let next_mem = vm.memory_bytes + init_cost
     if next_mem > limits.max_memory_bytes {
         return limit_status(mut vm, .Memory)
     }
     vm.memory_bytes = next_mem
+    let handler_spare = if handler_capacity > vm.handlers.len() {
+        handler_capacity - vm.handlers.len()
+    } else {
+        0
+    }
+    if handler_spare > 0 {
+        std.Vec.reserve(mut vm.handlers, handler_spare)
+    }
     if vm.frames.is_empty() {
         vm.frames.push(Frame {
             fn_id: 0
@@ -1081,6 +1324,7 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
             ret_dst: 0
             base: 0
             reg_count: root_regs
+            handler_base: vm.handlers.len().to_u32()
         })
     }
     vm.frame_base = 0
@@ -1144,7 +1388,14 @@ pub fn Vm.resume_tools(mut vm: Vm, results: [ToolResult]) -> VmStatus {
     }
     vm.pending_call = .None
     if !result.ok {
-        return finish_failed(mut vm, result.payload)
+        match dispatch_failure(mut vm, result.payload) {
+            .Some(target) => {
+                vm.pc = target
+                vm.state = VmState.Running
+                return run(mut vm)
+            }
+            .None => return finish_failed(mut vm, result.payload)
+        }
     }
     write_reg(mut vm, vm.frame_base, inst.a, result.payload)
     vm.pc = vm.pc + 1
