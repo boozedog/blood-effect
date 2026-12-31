@@ -1,0 +1,595 @@
+namespace blood_effect
+
+/// Deterministic bytecode mutation fuzzer for `verify_program`.
+///
+/// `Program` is safe Blood data, so an invalid `Op` discriminant cannot be
+/// constructed without unsafe casts; mutations instead cover every opcode
+/// group, operand field, table index, function metadata field, and handler
+/// depth path. The seed is fixed and the PRNG is splitmix64 (`std.rand`), so
+/// failures reproduce exactly with the same iteration index.
+priv fn fuzz_program() -> Program {
+    let const_pool: Vec<Value> = Vec.new()
+    const_pool.push(Value.Int { value: 41 })
+    const_pool.push(Value.Str { idx: 0 })
+    const_pool.push(Value.Float { value: 3.5 })
+    const_pool.push(Value.Bool { value: true })
+    const_pool.push(Value.Null)
+    const_pool.push(Value.Unit)
+
+    let strings: Vec<u8> = Vec.new()
+    strings.push_str("hello world")
+    let string_spans: Vec<StrSpan> = Vec.new()
+    string_spans.push(StrSpan { off: 0, len: 5 })
+
+    let services: Vec<str> = Vec.new()
+    services.push("Console.log")
+    let tools: Vec<str> = Vec.new()
+    tools.push("search")
+
+    // fn0 [0, 33), fn1 [33, 35) param 3, fn2 [35, 37) param 2,
+    // fn3 [37, 39) param 1, fn4 [39, 40) param 0.
+    let functions: Vec<FuncMeta> = Vec.new()
+    functions.push(FuncMeta { entry_pc: 0, reg_count: 8, param_count: 0, max_handler_depth: 2 })
+    functions.push(FuncMeta { entry_pc: 33, reg_count: 4, param_count: 3, max_handler_depth: 0 })
+    functions.push(FuncMeta { entry_pc: 35, reg_count: 4, param_count: 2, max_handler_depth: 0 })
+    functions.push(FuncMeta { entry_pc: 37, reg_count: 2, param_count: 1, max_handler_depth: 0 })
+    functions.push(FuncMeta { entry_pc: 39, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .LdConst, a: 2, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .Move, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Add, a: 4, b: 0, c: 3, imm: 0 })
+    code.push(Inst { op: .StrConcat, a: 5, b: 1, c: 1, imm: 0 })
+    code.push(Inst { op: .StrLen, a: 6, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 7, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrGet, a: 0, b: 7, c: 0, imm: 0 })
+    code.push(Inst { op: .ObjNew, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .SchemaDecode, a: 6, b: 1, c: 0, imm: 1 })
+    code.push(Inst { op: .JmpIfFalse, a: 0, b: 0, c: 0, imm: 13 })
+    code.push(Inst { op: .Move, a: 0, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 16 })
+    code.push(Inst { op: .Fail, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Catch, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .CallFn, a: 0, b: 0, c: 3, imm: 1 })
+    code.push(Inst { op: .CallFn, a: 0, b: 0, c: 2, imm: 2 })
+    code.push(Inst { op: .CallSvc, a: 0, b: 0, c: 1, imm: 0 })
+    code.push(Inst { op: .CallTool, a: 0, b: 1, c: 1, imm: 0 })
+    code.push(Inst { op: .ArrMap, a: 0, b: 7, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrFilter, a: 0, b: 7, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrFind, a: 0, b: 7, c: 0, imm: 1 })
+    code.push(Inst { op: .ForEach, a: 0, b: 7, c: 0, imm: 1 })
+    code.push(Inst { op: .RefNew, a: 0, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .RefUpdate, a: 0, b: 1, c: 2, imm: 2 })
+    code.push(Inst { op: .FiberFork, a: 0, b: 1, c: 0, imm: 3 })
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 31 })
+    code.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 32 })
+    code.push(Inst { op: .Catch, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Move, a: 0, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Move, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+
+    Program {
+        const_pool: const_pool
+        strings: strings
+        string_spans: string_spans
+        services: services
+        tools: tools
+        functions: functions
+        code: code
+    }
+}
+
+priv fn set_inst(mut p: Program, pc: u64, inst: Inst) {
+    let view = std.Vec.view_of_mut(mut p.code)
+    view[pc] = inst
+}
+
+priv fn set_op(mut p: Program, pc: u64, op: Op) {
+    let view = std.Vec.view_of_mut(mut p.code)
+    view[pc].op = op
+    view[pc].a = 0
+    view[pc].b = 0
+    view[pc].c = 0
+    view[pc].imm = 0
+}
+
+priv fn set_a(mut p: Program, pc: u64, value: u16) {
+    let view = std.Vec.view_of_mut(mut p.code)
+    view[pc].a = value
+}
+
+priv fn set_b(mut p: Program, pc: u64, value: u16) {
+    let view = std.Vec.view_of_mut(mut p.code)
+    view[pc].b = value
+}
+
+priv fn set_c(mut p: Program, pc: u64, value: u16) {
+    let view = std.Vec.view_of_mut(mut p.code)
+    view[pc].c = value
+}
+
+priv fn set_imm(mut p: Program, pc: u64, value: u32) {
+    let view = std.Vec.view_of_mut(mut p.code)
+    view[pc].imm = value
+}
+
+priv fn set_fn_entry(mut p: Program, idx: u64, value: u32) {
+    let view = std.Vec.view_of_mut(mut p.functions)
+    view[idx].entry_pc = value
+}
+
+priv fn set_fn_regs(mut p: Program, idx: u64, regs: u16, params: u16) {
+    let view = std.Vec.view_of_mut(mut p.functions)
+    view[idx].reg_count = regs
+    view[idx].param_count = params
+}
+
+priv fn set_fn_depth(mut p: Program, idx: u64, depth: u16) {
+    let view = std.Vec.view_of_mut(mut p.functions)
+    view[idx].max_handler_depth = depth
+}
+
+priv fn set_const(mut p: Program, idx: u64, value: Value) {
+    let view = std.Vec.view_of_mut(mut p.const_pool)
+    view[idx] = value
+}
+
+/// Applies exactly one invalidating mutation and returns its category index.
+/// Every category is constructed to violate an invariant that `verify_program`
+/// rejects on the fresh base program.
+priv fn fuzz_mutate_once(mut p: Program, mut rng: std.rand.Rng) -> u64 {
+    let kind = rng.below(16u64)
+    match kind {
+        0u64 => {
+            p.functions.clear()
+        }
+        1u64 => {
+            p.code.clear()
+        }
+        2u64 => {
+            let bad = (p.code.len() + rng.below(4u64)).to_u32()
+            set_fn_entry(mut p, rng.below(p.functions.len()), bad)
+        }
+        3u64 => {
+            let idx = 1 + rng.below(p.functions.len() - 1)
+            set_fn_entry(mut p, idx, 0)
+        }
+        4u64 => {
+            let regs = rng.below(3u64).to_u16()
+            set_fn_regs(mut p, rng.below(p.functions.len()), regs, regs + 1)
+        }
+        5u64 => {
+            let fidx = rng.below(p.functions.len())
+            let start = match p.functions.get_cloned(fidx) {
+                .Some(f) => f.entry_pc.to_u64()
+                .None => 0
+            }
+            let mut_end = p.code.len()
+            let i: u64 = 0
+            while i < p.functions.len() {
+                if i != fidx {
+                    match p.functions.get_cloned(i) {
+                        .Some(f) => {
+                            let ep = f.entry_pc.to_u64()
+                            if ep > start && ep < mut_end {
+                                mut_end = ep
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                i += 1
+            }
+            if mut_end > start {
+                set_inst(mut p, mut_end - 1, Inst { op: .Move, a: 0, b: 0, c: 0, imm: 0 })
+            }
+        }
+        6u64 => {
+            let fidx = rng.below(5u64)
+            match fidx {
+                0u64 => {
+                    let pcs: Vec<u64> = [
+                        3u64, 4u64, 5u64, 6u64, 8u64, 10u64, 16u64, 17u64, 18u64,
+                        19u64, 21u64, 22u64, 23u64, 24u64, 25u64, 26u64, 27u64, 32u64,
+                    ]
+                    let pc = pcs[rng.below(pcs.len())]
+                    set_a(mut p, pc, 8u16)
+                }
+                1u64 => {
+                    let bad = if rng.below(2u64) == 0 { 4u16 } else { 65535u16 }
+                    set_a(mut p, 33u64, bad)
+                }
+                2u64 => {
+                    let bad = if rng.below(2u64) == 0 { 4u16 } else { 65535u16 }
+                    set_a(mut p, 35u64, bad)
+                }
+                3u64 => {
+                    let bad = if rng.below(2u64) == 0 { 2u16 } else { 65535u16 }
+                    set_a(mut p, 37u64, bad)
+                }
+                _ => {
+                    let bad = if rng.below(2u64) == 0 { 2u16 } else { 65535u16 }
+                    set_a(mut p, 39u64, bad)
+                }
+            }
+        }
+        7u64 => {
+            let bad = if rng.below(2u64) == 0 { 8u16 } else { 65535u16 }
+            let sel = rng.below(20u64)
+            match sel {
+                0u64 => set_b(mut p, 4u64, bad)
+                1u64 => set_c(mut p, 4u64, bad)
+                2u64 => set_b(mut p, 5u64, bad)
+                3u64 => set_c(mut p, 5u64, bad)
+                4u64 => set_b(mut p, 6u64, bad)
+                5u64 => set_b(mut p, 8u64, bad)
+                6u64 => set_c(mut p, 8u64, bad)
+                7u64 => set_b(mut p, 10u64, bad)
+                8u64 => set_b(mut p, 12u64, bad)
+                9u64 => set_b(mut p, 17u64, bad)
+                10u64 => set_c(mut p, 17u64, bad)
+                11u64 => set_b(mut p, 18u64, bad)
+                12u64 => set_b(mut p, 19u64, bad)
+                13u64 => set_b(mut p, 21u64, bad)
+                14u64 => set_c(mut p, 21u64, bad)
+                15u64 => set_b(mut p, 25u64, bad)
+                16u64 => set_b(mut p, 26u64, bad)
+                17u64 => set_c(mut p, 26u64, bad)
+                18u64 => set_b(mut p, 27u64, bad)
+                _ => set_b(mut p, 24u64, bad)
+            }
+        }
+        8u64 => {
+            if rng.below(4u64) == 0 {
+                let pc = 1 + rng.below(32u64)
+                set_inst(mut p, pc, Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 40 })
+            } else {
+                let pcs: Vec<u64> = [11u64, 13u64, 28u64, 30u64]
+                let targets: Vec<u32> = [33u32, 40u32, 41u32, 4294967295u32]
+                let pc = pcs[rng.below(pcs.len())]
+                set_imm(mut p, pc, targets[rng.below(targets.len())])
+            }
+        }
+        9u64 => {
+            match rng.below(5u64) {
+                0u64 => set_imm(mut p, 0u64, 6u32)
+                1u64 => set_imm(mut p, 10u64, 6u32)
+                2u64 => p.const_pool.clear()
+                3u64 => set_imm(mut p, 1u64, 4294967295u32)
+                _ => p.const_pool.truncate(1u64)
+            }
+        }
+        10u64 => {
+            if rng.below(4u64) == 0 {
+                p.functions.truncate(3u64)
+            } else {
+                let pcs: Vec<u64> = [17u64, 18u64, 21u64, 22u64, 23u64, 24u64, 26u64, 27u64]
+                let pc = pcs[rng.below(pcs.len())]
+                let bad = if rng.below(2u64) == 0 { 5u32 } else { 4294967295u32 }
+                set_imm(mut p, pc, bad)
+            }
+        }
+        11u64 => {
+            match rng.below(7u64) {
+                0u64 => set_imm(mut p, 19u64, 1u32)
+                1u64 => set_imm(mut p, 19u64, 99u32)
+                2u64 => set_imm(mut p, 20u64, 1u32)
+                3u64 => set_c(mut p, 20u64, 2u16)
+                4u64 => set_b(mut p, 20u64, 8u16)
+                5u64 => p.services.clear()
+                _ => p.tools.clear()
+            }
+        }
+        12u64 => {
+            match rng.below(4u64) {
+                0u64 => set_fn_depth(mut p, 0u64, 0u16)
+                1u64 => set_op(mut p, 13u64, .PopHandler)
+                2u64 => set_inst(mut p, 29u64, Inst { op: .Move, a: 0, b: 0, c: 0, imm: 0 })
+                _ => set_op(mut p, 16u64, .PopHandler)
+            }
+        }
+        13u64 => {
+            match rng.below(11u64) {
+                0u64 => set_c(mut p, 17u64, 2u16)
+                1u64 => set_c(mut p, 18u64, 1u16)
+                2u64 => set_fn_regs(mut p, 1u64, 4u16, 2u16)
+                3u64 => set_fn_regs(mut p, 2u64, 4u16, 1u16)
+                4u64 => set_fn_regs(mut p, 3u64, 2u16, 2u16)
+                5u64 => set_b(mut p, 17u64, 6u16)
+                6u64 => set_imm(mut p, 21u64, 4u32)
+                7u64 => set_imm(mut p, 26u64, 1u32)
+                8u64 => set_imm(mut p, 27u64, 2u32)
+                9u64 => set_c(mut p, 17u64, 0u16)
+                _ => set_inst(mut p, 8u64, Inst { op: .ArrSlice, a: 0, b: 0, c: 1, imm: 0 })
+            }
+        }
+        14u64 => {
+            match rng.below(6u64) {
+                0u64 => set_const(mut p, 1u64, Value.Int { value: 1 })
+                1u64 => set_const(mut p, 1u64, Value.Str { idx: 1 })
+                2u64 => p.string_spans.clear()
+                3u64 => set_const(mut p, 1u64, Value.Str { idx: 4294967295u32 })
+                4u64 => set_const(mut p, 1u64, Value.Bool { value: false })
+                _ => set_const(mut p, 1u64, Value.Null)
+            }
+        }
+        _ => {
+            match rng.below(6u64) {
+                0u64 => set_fn_entry(mut p, 0u64, 1u32)
+                1u64 => set_fn_entry(mut p, 4u64, 38u32)
+                2u64 => set_fn_entry(mut p, 1u64, 32u32)
+                3u64 => set_fn_regs(mut p, 0u64, 0u16, 0u16)
+                4u64 => p.code.truncate(39u64)
+                _ => p.code.truncate(34u64)
+            }
+        }
+    }
+    kind
+}
+
+priv fn assert_invalid_program(p: Program) {
+    match verify_program(p) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+}
+
+priv fn assert_well_formed(p: Program) {
+    match verify_program(p) {
+        .Ok(_) => {}
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+    }
+}
+
+priv fn fuzz_any_op(index: u64) -> Op {
+    match index {
+        0u64 => .LdConst
+        1u64 => .Move
+        2u64 => .Add
+        3u64 => .Jmp
+        4u64 => .JmpIfFalse
+        5u64 => .CallFn
+        6u64 => .Ret
+        7u64 => .Succeed
+        8u64 => .Fail
+        9u64 => .PushHandler
+        10u64 => .PopHandler
+        _ => .Halt
+    }
+}
+
+/// Arbitrary (possibly repetitive) mutation safe on an already-mutated
+/// program: every index is derived from the current collection length.
+priv fn fuzz_coarse_mutate(mut p: Program, mut rng: std.rand.Rng) {
+    let pick = rng.below(11u64)
+    match pick {
+        0u64 => {
+            if !p.code.is_empty() {
+                let pc = rng.below(p.code.len())
+                let a = rng.below(65536u64).to_u16()
+                let b = rng.below(65536u64).to_u16()
+                let c = rng.below(65536u64).to_u16()
+                let imm = rng.below(4294967296u64).to_u32()
+                let view = std.Vec.view_of_mut(mut p.code)
+                view[pc].a = a
+                view[pc].b = b
+                view[pc].c = c
+                view[pc].imm = imm
+            }
+        }
+        1u64 => p.code.clear()
+        2u64 => p.functions.clear()
+        3u64 => p.const_pool.clear()
+        4u64 => {
+            p.strings.clear()
+            p.string_spans.clear()
+        }
+        5u64 => {
+            if !p.functions.is_empty() {
+                let idx = rng.below(p.functions.len())
+                let entry = rng.below(4294967296u64).to_u32()
+                set_fn_entry(mut p, idx, entry)
+            }
+        }
+        6u64 => {
+            if !p.functions.is_empty() {
+                let idx = rng.below(p.functions.len())
+                let regs = rng.below(65536u64).to_u16()
+                let params = rng.below(65536u64).to_u16()
+                set_fn_regs(mut p, idx, regs, params)
+            }
+        }
+        7u64 => {
+            if !p.functions.is_empty() {
+                let idx = rng.below(p.functions.len())
+                let depth = rng.below(65536u64).to_u16()
+                set_fn_depth(mut p, idx, depth)
+            }
+        }
+        8u64 => {
+            if !p.const_pool.is_empty() {
+                let idx = rng.below(p.const_pool.len())
+                let sidx = rng.below(4294967296u64).to_u32()
+                let value = if rng.below(2u64) == 0 {
+                    Value.Str { idx: sidx }
+                } else {
+                    Value.Int { value: 1 }
+                }
+                set_const(mut p, idx, value)
+            }
+        }
+        9u64 => {
+            if !p.string_spans.is_empty() {
+                let idx = rng.below(p.string_spans.len())
+                let off = rng.below(4294967296u64).to_u32()
+                let len = rng.below(4294967296u64).to_u32()
+                let view = std.Vec.view_of_mut(mut p.string_spans)
+                view[idx] = StrSpan { off: off, len: len }
+            }
+        }
+        _ => {
+            if !p.code.is_empty() {
+                let pc = rng.below(p.code.len())
+                let op = fuzz_any_op(rng.below(12u64))
+                let view = std.Vec.view_of_mut(mut p.code)
+                view[pc].op = op
+            }
+        }
+    }
+}
+
+test "verify_program accepts the fuzz base program" {
+    match verify_program(fuzz_program()) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+test "verify_program fuzz rejects deterministic bytecode mutations" {
+    let base = fuzz_program()
+    let seed: u64 = 0x5EED0058DEADBEEFu64
+    let rng = std.rand.seeded(seed)
+    let iters: u64 = 2500
+    let counts: Vec<u64> = Vec.new()
+    let mut_z: u64 = 0
+    while mut_z < 16u64 {
+        counts.push(0u64)
+        mut_z += 1
+    }
+    let i: u64 = 0
+    while i < iters {
+        let p = base.clone()
+        let kind = fuzz_mutate_once(mut p, mut rng)
+        assert_invalid_program(p)
+        {
+            let view = std.Vec.view_of_mut(mut counts)
+            view[kind] = view[kind] + 1
+        }
+        i += 1
+    }
+    let k: u64 = 0
+    while k < 16u64 {
+        let n = match counts.get_cloned(k) {
+            .Some(v) => v
+            .None => 0u64
+        }
+        assert n > 0
+        k += 1
+    }
+}
+
+test "verify_program fuzz rejects unbalanced handler and callback arity" {
+    // Ret inside a pushed handler with declared depth 1.
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 1 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 })
+    assert_invalid_program(Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code: code
+    })
+
+    // Inconsistent handler depth at a join: the handler pc is both depth 0
+    // (PUSH_HANDLER target) and depth 1 (fallthrough jumps to it).
+    let join_funcs: Vec<FuncMeta> = Vec.new()
+    join_funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 2 })
+    let join_code: Vec<Inst> = Vec.new()
+    join_code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 2 })
+    join_code.push(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 2 })
+    join_code.push(Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 })
+    assert_invalid_program(Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: join_funcs
+        code: join_code
+    })
+
+    // Multi-function program whose only defect is a callback arity mismatch.
+    let ar_funcs: Vec<FuncMeta> = Vec.new()
+    ar_funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
+    ar_funcs.push(FuncMeta { entry_pc: 4, reg_count: 3, param_count: 2, max_handler_depth: 0 })
+    let ar_code: Vec<Inst> = Vec.new()
+    ar_code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    ar_code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 0 })
+    ar_code.push(Inst { op: .ArrMap, a: 2, b: 0, c: 1, imm: 1 })
+    ar_code.push(Inst { op: .Succeed, a: 2, b: 0, c: 0, imm: 0 })
+    ar_code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 1 })
+    assert_invalid_program(Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: ar_funcs
+        code: ar_code
+    })
+}
+
+test "verify_program fuzz handles malformed string spans without trapping" {
+    // SCHEMA_DECODE range-checks its descriptor's string span index.
+    let p = fuzz_program()
+    set_const(mut p, 1u64, Value.Str { idx: 9u32 })
+    assert_invalid_program(p)
+
+    let p2 = fuzz_program()
+    p2.strings.clear()
+    p2.string_spans.clear()
+    assert_invalid_program(p2)
+
+    // Known verifier gaps (non-schema const Str handles and span byte ranges
+    // are not validated today; runtime `Vm.get_str` returns None instead of
+    // trapping). Accept either outcome so a verifier tightening stays green,
+    // but malformed span data must never trap.
+    let p3 = fuzz_program()
+    set_const(mut p3, 0u64, Value.Str { idx: 9u32 })
+    assert_well_formed(p3)
+
+    let p4 = fuzz_program()
+    let spans = std.Vec.view_of_mut(mut p4.string_spans)
+    spans[0] = StrSpan { off: 4, len: 9 }
+    assert_well_formed(p4)
+
+    let p5 = fuzz_program()
+    let overflow_spans = std.Vec.view_of_mut(mut p5.string_spans)
+    overflow_spans[0] = StrSpan { off: 4294967295u32, len: 1u32 }
+    assert_well_formed(p5)
+}
+
+test "verify_program fuzz tolerates combined random mutations without trapping" {
+    let base = fuzz_program()
+    let rng = std.rand.seeded(0x5EED0058C0FFEE01u64)
+    let iters: u64 = 600
+    let i: u64 = 0
+    while i < iters {
+        let p = base.clone()
+        let n = 1 + rng.below(5u64)
+        let j: u64 = 0
+        while j < n {
+            fuzz_coarse_mutate(mut p, mut rng)
+            j += 1
+        }
+        assert_well_formed(p)
+        i += 1
+    }
+}
