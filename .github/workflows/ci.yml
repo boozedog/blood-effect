@@ -4,13 +4,29 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to check out (leave blank for the dispatched ref)
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref to check out (leave blank for the caller's ref)
+        required: false
+        type: string
+        default: ""
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: DeterminateSystems/nix-installer-action@v23
       - name: Allow unprivileged user namespaces
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
@@ -22,3 +38,5 @@ jobs:
         run: nix develop --command blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect.wasm
       - name: Report wasm size
         run: wc -c target/blood_effect.wasm
+      - name: Run Wasm smoke test
+        run: node --version && node js/smoke.mjs

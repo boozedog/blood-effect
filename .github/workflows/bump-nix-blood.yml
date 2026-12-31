@@ -1,0 +1,213 @@
+name: Bump nix-blood
+
+on:
+  schedule:
+    - cron: '0 12 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: bump-nix-blood
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      changed: ${{ steps.pr.outputs.changed }}
+      branch: ${{ steps.check.outputs.branch }}
+      rev: ${{ steps.check.outputs.rev }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check for nix-blood update
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          current_rev="$(jq -r '.nodes["nix-blood"].locked.rev // empty' flake.lock)"
+          if [[ ! "$current_rev" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "could not read a 40-char nix-blood rev from flake.lock: '${current_rev}'" >&2
+            exit 1
+          fi
+          echo "current nix-blood rev: ${current_rev}"
+
+          latest_rev="$(gh api repos/boozedog/nix-blood/commits/master --jq '.sha')"
+          if [[ ! "$latest_rev" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid upstream nix-blood master sha: '${latest_rev}'" >&2
+            exit 1
+          fi
+          echo "latest nix-blood rev: ${latest_rev}"
+
+          if [[ "$latest_rev" == "$current_rev" ]]; then
+            echo "flake.lock already pins nix-blood at ${current_rev}; nothing to do"
+            printf 'should_bump=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          short_rev="${latest_rev:0:7}"
+          branch="bump/nix-blood-${short_rev}"
+          if git ls-remote --exit-code --heads origin "refs/heads/${branch}" >/dev/null 2>&1; then
+            echo "remote branch ${branch} already exists (existing branch/PR); skipping"
+            printf 'should_bump=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          printf 'should_bump=true\nrev=%s\nshort_rev=%s\nbranch=%s\ncurrent_rev=%s\n' \
+            "$latest_rev" "$short_rev" "$branch" "$current_rev" >> "$GITHUB_OUTPUT"
+
+      - name: Install Nix
+        if: steps.check.outputs.should_bump == 'true'
+        uses: DeterminateSystems/nix-installer-action@v23
+
+      - name: Update flake.lock
+        if: steps.check.outputs.should_bump == 'true'
+        run: nix flake update nix-blood
+
+      - name: Create signed commit and open PR
+        id: pr
+        if: steps.check.outputs.should_bump == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+          REV: ${{ steps.check.outputs.rev }}
+          SHORT_REV: ${{ steps.check.outputs.short_rev }}
+          CURRENT_REV: ${{ steps.check.outputs.current_rev }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if git diff --quiet flake.lock; then
+            echo "nix flake update nix-blood made no changes to flake.lock"
+            printf 'changed=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          unexpected="$(git status --porcelain --untracked-files=all | awk '
+            {
+              path = substr($0, 4)
+              if (path != "flake.lock") {
+                print $0
+              }
+            }
+          ')"
+          if [[ -n "$unexpected" ]]; then
+            echo "refusing bump PR: unexpected working tree changes:" >&2
+            printf '%s\n' "$unexpected" >&2
+            exit 1
+          fi
+
+          if ! git diff --quiet -- .github/; then
+            echo "refusing bump PR: .github/ was modified" >&2
+            exit 1
+          fi
+
+          HEAD_OID="$(git rev-parse HEAD)"
+          export HEAD_OID
+
+          gh api -X POST "repos/${REPO}/git/refs" \
+            -f ref="refs/heads/${BRANCH}" \
+            -f sha="${HEAD_OID}"
+
+          python3 - <<'PY' | gh api graphql --input -
+          import base64
+          import json
+          import os
+          import sys
+
+
+          def encoded(path):
+              with open(path, "rb") as handle:
+                  return base64.b64encode(handle.read()).decode("ascii")
+
+
+          branch = os.environ["BRANCH"]
+          repository = os.environ["REPO"]
+          head = os.environ["HEAD_OID"]
+          rev = os.environ["REV"]
+          short_rev = os.environ["SHORT_REV"]
+          current_rev = os.environ["CURRENT_REV"]
+
+          payload = {
+              "query": """
+                mutation($input: CreateCommitOnBranchInput!) {
+                  createCommitOnBranch(input: $input) {
+                    commit {
+                      oid
+                      url
+                    }
+                  }
+                }
+              """,
+              "variables": {
+                  "input": {
+                      "branch": {
+                          "repositoryNameWithOwner": repository,
+                          "branchName": branch,
+                      },
+                      "expectedHeadOid": head,
+                      "message": {
+                          "headline": f"chore(deps): bump nix-blood to {short_rev}",
+                          "body": (
+                              "Update flake.lock's nix-blood input via "
+                              "`nix flake update nix-blood`.\n\n"
+                              f"Compare: https://github.com/boozedog/nix-blood/compare/{current_rev}...{rev}"
+                          ),
+                      },
+                      "fileChanges": {
+                          "additions": [
+                              {
+                                  "path": "flake.lock",
+                                  "contents": encoded("flake.lock"),
+                              }
+                          ],
+                          "deletions": [],
+                      },
+                  }
+              },
+          }
+
+          sys.stdout.write(json.dumps(payload))
+          PY
+
+          body="$(cat <<EOF
+          Automated nix-blood update to \`${SHORT_REV}\`.
+
+          Compare: https://github.com/boozedog/nix-blood/compare/${CURRENT_REV}...${REV}
+          Workflow run: ${RUN_URL}
+
+          Updated files: \`flake.lock\` (nix-blood input only).
+
+          The \`verify\` job in this workflow run reuses CI on the bump branch.
+
+          Merging is manual: this workflow never approves or auto-merges PRs, and allow_auto_merge is disabled on this repository.
+          EOF
+          )"
+
+          gh pr create \
+            --base master \
+            --head "${BRANCH}" \
+            --title "chore(deps): bump nix-blood to ${SHORT_REV}" \
+            --body "$body"
+
+          printf 'changed=true\n' >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: bump
+    if: needs.bump.outputs.changed == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.bump.outputs.branch }}
