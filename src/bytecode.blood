@@ -219,6 +219,35 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
         return .Err(invalid_program("code before first function entry PC"))
     }
 
+    let span_count = p.string_spans.len()
+    let str_bytes = p.strings.len()
+    let si: u64 = 0
+    while si < span_count {
+        match p.string_spans.get_cloned(si) {
+            .Some(span) => {
+                let end = span.off.to_u64() + span.len.to_u64()
+                if end > str_bytes {
+                    return .Err(invalid_program("string span byte range out of bounds"))
+                }
+            }
+            .None => return .Err(invalid_program("string span index out of bounds"))
+        }
+        si += 1
+    }
+    let ci: u64 = 0
+    while ci < p.const_pool.len() {
+        match p.const_pool.get_cloned(ci) {
+            .Some(Value.Str { idx }) => {
+                if idx.to_u64() >= span_count {
+                    return .Err(invalid_program("constant string index out of bounds"))
+                }
+            }
+            .Some(_) => {}
+            .None => return .Err(invalid_program("constant pool entry out of bounds"))
+        }
+        ci += 1
+    }
+
     let fn_idx: u64 = 0
     while fn_idx < p.functions.len() {
         let f = match p.functions.get_cloned(fn_idx) {

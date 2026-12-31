@@ -557,23 +557,21 @@ test "verify_program fuzz handles malformed string spans without trapping" {
     p2.string_spans.clear()
     assert_invalid_program(p2)
 
-    // Known verifier gaps (non-schema const Str handles and span byte ranges
-    // are not validated today; runtime `Vm.get_str` returns None instead of
-    // trapping). Accept either outcome so a verifier tightening stays green,
-    // but malformed span data must never trap.
+    // Non-schema const Str handles and span byte ranges are validated by
+    // `verify_program`, including overflow-safe offsets.
     let p3 = fuzz_program()
     set_const(mut p3, 0u64, Value.Str { idx: 9u32 })
-    assert_well_formed(p3)
+    assert_invalid_program(p3)
 
     let p4 = fuzz_program()
     let spans = std.Vec.view_of_mut(mut p4.string_spans)
     spans[0] = StrSpan { off: 4, len: 9 }
-    assert_well_formed(p4)
+    assert_invalid_program(p4)
 
     let p5 = fuzz_program()
     let overflow_spans = std.Vec.view_of_mut(mut p5.string_spans)
     overflow_spans[0] = StrSpan { off: 4294967295u32, len: 1u32 }
-    assert_well_formed(p5)
+    assert_invalid_program(p5)
 }
 
 test "verify_program fuzz tolerates combined random mutations without trapping" {
