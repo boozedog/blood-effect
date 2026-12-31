@@ -38,8 +38,10 @@ jobs:
         run: nix flake check --print-build-logs
       - name: Build wasm32 cdylib
         run: nix develop --command blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect.wasm
-      - name: Report wasm size
-        run: wc -c target/blood_effect.wasm
+      - name: Check wasm size
+        run: node js/check-size.mjs
+      - name: Run Wasm benchmarks
+        run: node js/bench-ci.mjs --quick
       - name: Run Wasm smoke test
         run: node --version && node js/smoke.mjs
       - name: Run adversarial Wasm regression suite

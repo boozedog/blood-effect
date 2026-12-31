@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "size_warn_pct": 5,
+  "size_fail_pct": 10,
+  "platforms": {
+    "linux-arm64": {
+      "raw_bytes": 547621,
+      "gzip_bytes": 206834,
+      "note": "Measured locally from target/blood_effect.wasm (release --opt z, arm64); see docs/benchmarks.md."
+    },
+    "linux-x64": {
+      "raw_bytes": 519208,
+      "gzip_bytes": null,
+      "gzip_note": "to be populated on first x64 CI run",
+      "note": "raw_bytes from prior x86_64-linux CI run."
+    }
+  },
+  "benchmarks": {
+    "reference_platform": "linux-arm64",
+    "reference_build": "release --opt z",
+    "metrics": {
+      "cold_start_ms": { "median": 1.28, "p95": 2.73 },
+      "codemode_snippet_ms": { "median": 0.3557, "p95": 0.4564 },
+      "host_tool_fanout_ms": { "median": 5.1, "p95": 9.052 },
+      "fibers_20_ms": { "median": 0.2891, "p95": 0.5114 },
+      "fibers_50_ms": { "median": 0.6057, "p95": 0.6866 },
+      "fibers_20_growth_bytes": 131072,
+      "fibers_50_growth_bytes": 262144,
+      "schedule_retry_ms": { "median": 0.0605, "p95": 0.0868 },
+      "schema_decode_ms": { "median": 0.0569, "p95": 0.0786 }
+    }
+  }
+}
