@@ -80,6 +80,10 @@ pub enum Op {
     Race
     Timeout
     Sleep
+    ScheduleRecurs
+    ScheduleSpaced
+    ScheduleExponential
+    ScheduleNext
     Halt
 }
 
@@ -454,6 +458,21 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                 .Sleep => {
                     if !a_ok {
                         return .Err(invalid_program("SLEEP operand out of bounds"))
+                    }
+                }
+                .ScheduleRecurs | .ScheduleSpaced => {
+                    if !a_ok || !b_ok {
+                        return .Err(invalid_program("SCHEDULE descriptor operand out of bounds"))
+                    }
+                }
+                .ScheduleExponential => {
+                    if !a_ok || !b_ok || !c_ok {
+                        return .Err(invalid_program("SCHEDULE_EXPONENTIAL operand out of bounds"))
+                    }
+                }
+                .ScheduleNext => {
+                    if !a_ok || !b_ok || !c_ok {
+                        return .Err(invalid_program("SCHEDULE_NEXT operand out of bounds"))
                     }
                 }
                 .Halt => {}

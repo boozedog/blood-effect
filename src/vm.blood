@@ -1999,6 +1999,241 @@ priv fn duration_ms(v: Value) -> Result<u64, OpFail> {
     }
 }
 
+priv fn schedule_times(v: Value) -> Result<i64, OpFail> {
+    match v {
+        .Int { value } => {
+            if value < 0 {
+                .Err(OpFail.Type {
+                    message: "TypeError: Schedule.recurs times must be a non-negative integer"
+                })
+            } else {
+                .Ok(value)
+            }
+        }
+        .Float { value } => {
+            if std.f64.is_nan(value) || std.f64.is_infinite(value) {
+                .Err(OpFail.Type {
+                    message: "TypeError: Schedule.recurs times must be a finite integer"
+                })
+            } else if value < 0.0 || std.f64.trunc(value) != value {
+                .Err(OpFail.Type {
+                    message: "TypeError: Schedule.recurs times must be a non-negative integer"
+                })
+            } else if value >= 9223372036854775808.0 {
+                .Ok(std.i64.MAX)
+            } else {
+                .Ok(std.f64.trunc(value).to_i64())
+            }
+        }
+        _ => .Err(OpFail.Type {
+            message: "TypeError: Schedule.recurs times must be a non-negative integer"
+        }),
+    }
+}
+
+priv fn schedule_set_field(
+    mut vm: Vm,
+    obj_idx: u32,
+    key: str,
+    value: Value,
+) -> Result<(), LimitKind> {
+    let k = vm.intern_str(key)?
+    vm.object_set_checked(obj_idx, k, value)
+}
+
+priv fn schedule_set_str(
+    mut vm: Vm,
+    obj_idx: u32,
+    key: str,
+    text: str,
+) -> Result<(), LimitKind> {
+    let k = vm.intern_str(key)?
+    let v = vm.intern_str(text)?
+    vm.object_set_checked(obj_idx, k, Value.Str { idx: v })
+}
+
+priv fn schedule_set_int(
+    mut vm: Vm,
+    obj_idx: u32,
+    key: str,
+    n: i64,
+) -> Result<(), LimitKind> {
+    let k = vm.intern_str(key)?
+    vm.object_set_checked(obj_idx, k, Value.Int { value: n })
+}
+
+priv fn build_schedule(
+    mut vm: Vm,
+    kind: str,
+    n1: i64,
+    cap: Value,
+) -> Result<u32, LimitKind> {
+    let obj_idx = vm.object_new()?
+    schedule_set_str(mut vm, obj_idx, "_schedule_kind", kind)?
+    if kind == "recurs" {
+        schedule_set_int(mut vm, obj_idx, "times", n1)?
+    } else if kind == "spaced" {
+        schedule_set_int(mut vm, obj_idx, "base", n1)?
+    } else {
+        schedule_set_int(mut vm, obj_idx, "base", n1)?
+        schedule_set_field(mut vm, obj_idx, "cap", cap)?
+    }
+    .Ok(obj_idx)
+}
+
+priv fn schedule_next_value(
+    vm: Vm,
+    sched_v: Value,
+    attempt_v: Value,
+) -> Result<Value, OpFail> {
+    let attempt = match attempt_v {
+        .Int { value } => {
+            if value < 0 {
+                return .Err(OpFail.Type {
+                    message: "TypeError: schedule attempt must be a non-negative integer"
+                })
+            }
+            value
+        }
+        _ => return .Err(OpFail.Type {
+            message: "TypeError: schedule attempt must be a non-negative integer"
+        }),
+    }
+    let obj_idx = match sched_v {
+        .Object { idx } => idx
+        _ => return .Err(OpFail.Type {
+            message: "TypeError: schedule must be a Schedule descriptor object"
+        }),
+    }
+    let kind_v = match object_get_name(vm, obj_idx, "_schedule_kind") {
+        .Some(v) => v
+        .None => return .Err(OpFail.Type {
+            message: "TypeError: invalid schedule descriptor"
+        }),
+    }
+    let kind_s = match kind_v {
+        .Str { idx } => match vm.get_str(idx) {
+            .Some(s) => s
+            .None => return .Err(OpFail.Type {
+                message: "TypeError: invalid schedule descriptor"
+            }),
+        }
+        _ => return .Err(OpFail.Type {
+            message: "TypeError: invalid schedule descriptor"
+        }),
+    }
+    if kind_s == "recurs" {
+        let times_v = match object_get_name(vm, obj_idx, "times") {
+            .Some(v) => v
+            .None => return .Err(OpFail.Type {
+                message: "TypeError: invalid schedule descriptor"
+            }),
+        }
+        let times = match times_v {
+            .Int { value } => {
+                if value < 0 {
+                    return .Err(OpFail.Type {
+                        message: "TypeError: invalid schedule descriptor"
+                    })
+                }
+                value
+            }
+            _ => return .Err(OpFail.Type {
+                message: "TypeError: invalid schedule descriptor"
+            }),
+        }
+        if attempt < times {
+            return .Ok(Value.Int { value: 0 })
+        }
+        return .Ok(Value.Null)
+    }
+    if kind_s == "spaced" {
+        let base_v = match object_get_name(vm, obj_idx, "base") {
+            .Some(v) => v
+            .None => return .Err(OpFail.Type {
+                message: "TypeError: invalid schedule descriptor"
+            }),
+        }
+        let base = match base_v {
+            .Int { value } => {
+                if value < 0 {
+                    return .Err(OpFail.Type {
+                        message: "TypeError: invalid schedule descriptor"
+                    })
+                }
+                value
+            }
+            _ => return .Err(OpFail.Type {
+                message: "TypeError: invalid schedule descriptor"
+            }),
+        }
+        return .Ok(Value.Int { value: base })
+    }
+    if kind_s == "exponential" {
+        let base_v = match object_get_name(vm, obj_idx, "base") {
+            .Some(v) => v
+            .None => return .Err(OpFail.Type {
+                message: "TypeError: invalid schedule descriptor"
+            }),
+        }
+        let base = match base_v {
+            .Int { value } => {
+                if value < 0 {
+                    return .Err(OpFail.Type {
+                        message: "TypeError: invalid schedule descriptor"
+                    })
+                }
+                value
+            }
+            _ => return .Err(OpFail.Type {
+                message: "TypeError: invalid schedule descriptor"
+            }),
+        }
+        let cap_v = match object_get_name(vm, obj_idx, "cap") {
+            .Some(v) => v
+            .None => return .Err(OpFail.Type {
+                message: "TypeError: invalid schedule descriptor"
+            }),
+        }
+        let limit: u64 = match cap_v {
+            .Unit => std.i64.MAX.to_u64(),
+            .Int { value } => {
+                if value < 0 {
+                    return .Err(OpFail.Type {
+                        message: "TypeError: invalid schedule descriptor"
+                    })
+                }
+                value.to_u64()
+            }
+            _ => return .Err(OpFail.Type {
+                message: "TypeError: invalid schedule descriptor"
+            }),
+        }
+        if base == 0 {
+            return .Ok(Value.Int { value: 0 })
+        }
+        if attempt >= 63 {
+            return .Ok(Value.Int { value: limit.to_i64() })
+        }
+        let d = base.to_u64()
+        let steps: i64 = 0
+        while steps < attempt {
+            if d > limit / 2 {
+                return .Ok(Value.Int { value: limit.to_i64() })
+            }
+            d = d * 2
+            steps += 1
+        }
+        if d > limit {
+            return .Ok(Value.Int { value: limit.to_i64() })
+        }
+        return .Ok(Value.Int { value: d.to_i64() })
+    }
+    .Err(OpFail.Type {
+        message: "TypeError: invalid schedule descriptor"
+    })
+}
+
 priv fn in_sync_callback(vm: Vm) -> bool {
     if vm.ref_updates.len() > 0 {
         return true
@@ -5009,6 +5244,93 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 }
                 vm.pc = pc + 1
                 return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
+            }
+            .ScheduleRecurs => {
+                let tv = read_reg(vm, base, inst.b)
+                let times = match schedule_times(tv) {
+                    .Ok(n) => n
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    },
+                }
+                let obj_idx = match build_schedule(mut vm, "recurs", times, Value.Unit) {
+                    .Ok(idx) => idx
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                write_reg(mut vm, base, inst.a, Value.Object { idx: obj_idx })
+                continue(pc + 1)
+            }
+            .ScheduleSpaced => {
+                let ms_v = read_reg(vm, base, inst.b)
+                let ms = match duration_ms(ms_v) {
+                    .Ok(m) => m
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    },
+                }
+                let obj_idx = match build_schedule(mut vm, "spaced", ms.to_i64(), Value.Unit) {
+                    .Ok(idx) => idx
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                write_reg(mut vm, base, inst.a, Value.Object { idx: obj_idx })
+                continue(pc + 1)
+            }
+            .ScheduleExponential => {
+                let base_v = read_reg(vm, base, inst.b)
+                let base_ms = match duration_ms(base_v) {
+                    .Ok(m) => m
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    },
+                }
+                let cap_v = read_reg(vm, base, inst.c)
+                let cap_store = match cap_v {
+                    .Unit => Value.Unit,
+                    other => match duration_ms(other) {
+                        .Ok(c) => Value.Int { value: c.to_i64() }
+                        .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                            .Continue { target } => continue(target)
+                            .Stop { status } => return status
+                        },
+                    },
+                }
+                let obj_idx = match build_schedule(
+                    mut vm,
+                    "exponential",
+                    base_ms.to_i64(),
+                    cap_store,
+                ) {
+                    .Ok(idx) => idx
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                write_reg(mut vm, base, inst.a, Value.Object { idx: obj_idx })
+                continue(pc + 1)
+            }
+            .ScheduleNext => {
+                let sched_v = read_reg(vm, base, inst.b)
+                let attempt_v = read_reg(vm, base, inst.c)
+                match schedule_next_value(vm, sched_v, attempt_v) {
+                    .Ok(result) => {
+                        write_reg(mut vm, base, inst.a, result)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    },
+                }
             }
             .Halt => {
                 vm.pc = pc

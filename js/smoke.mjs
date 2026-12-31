@@ -1002,4 +1002,106 @@ if (saturationRun.status === "done") {
   );
 }
 
+// ---------------------------------------------------------------------------
+// M3: real Wasm Schedule retry/repeat with async tools and virtual clock.
+// ---------------------------------------------------------------------------
+let flakyCalls = 0;
+const flakyRetryRun = await client.run(
+  `import { Effect, Schedule } from "effect"
+import { flaky } from "tools"
+Effect.retry(flaky(1), Schedule.recurs(3))`,
+  {
+    tools: ["flaky"],
+    handlers: {
+      flaky: async (args) => {
+        flakyCalls += 1;
+        if (flakyCalls <= 2) {
+          throw new Error(`flaky-${flakyCalls}-${args}`);
+        }
+        return `done-${flakyCalls}`;
+      },
+    },
+  },
+);
+assertEqual(flakyRetryRun.status, "done", "M3 Schedule.recurs retries async tool failures");
+assertEqual(flakyRetryRun.value, "done-3", "M3 retried async tool succeeds on third call");
+assertEqual(flakyCalls, 3, "M3 async tool retried exactly twice");
+
+const expRetryRun = await client.run(
+  `import { Effect, Ref, Clock, Schedule } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const v = yield* Effect.retry(Effect.gen(function* () {
+        const n = yield* Ref.update(r, (x) => x + 1)
+        if (n <= 3) {
+            return yield* Effect.fail("e" + n)
+        }
+        return n
+    }), Schedule.exponential(10, 25))
+    const now = yield* Clock.now
+    return [v, now]
+})`,
+  { services: ["Clock.now"] },
+);
+assertEqual(expRetryRun.status, "done", "M3 Schedule.exponential retry completes");
+if (expRetryRun.status === "done") {
+  assertDeepEqual(expRetryRun.value, [4, 55], "M3 exponential(10, 25) delays 10+20+25=55");
+}
+
+const repeatRun = await client.run(`import { Effect, Ref, Schedule } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const v = yield* Effect.repeat(Effect.gen(function* () {
+        const n = yield* Ref.update(r, (x) => x + 1)
+        return n
+    }), Schedule.recurs(2))
+    const c = yield* Ref.get(r)
+    return [v, c]
+})`);
+assertEqual(repeatRun.status, "done", "M3 Effect.repeat completes");
+if (repeatRun.status === "done") {
+  assertDeepEqual(repeatRun.value, [3, 3], "M3 repeat with recurs(2) returns third value");
+}
+
+const retryTimeoutRun = await client.run(`import { Effect, Schedule } from "effect"
+Effect.catchAll(
+    Effect.timeout(Effect.retry(Effect.fail("x"), Schedule.spaced(10)), 25),
+    (e) => Effect.succeed("caught:" + e)
+)`);
+assertEqual(retryTimeoutRun.status, "done", "M3 retry under timeout is caught");
+if (retryTimeoutRun.status === "done") {
+  assert(
+    typeof retryTimeoutRun.value === "string" &&
+      retryTimeoutRun.value.startsWith("caught:") &&
+      retryTimeoutRun.value.includes("TimeoutError"),
+    "M3 retry under timeout reports TimeoutError",
+  );
+}
+
+const badScheduleRun = await client.run(`import { Effect, Schedule } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const s = Schedule.recurs(-1)
+    return yield* Effect.retry(Effect.fail("x"), s)
+}), (e) => Effect.succeed("caught:" + e))`);
+assertEqual(badScheduleRun.status, "done", "M3 invalid Schedule.recurs is catchable");
+if (badScheduleRun.status === "done") {
+  assert(
+    typeof badScheduleRun.value === "string" &&
+      badScheduleRun.value.startsWith("caught:") &&
+      badScheduleRun.value.includes("TypeError"),
+    "M3 Schedule.recurs(-1) reports TypeError",
+  );
+}
+
+const eagerBadScheduleRun = await client.run(`import { Effect } from "effect"
+Effect.retry(Effect.succeed(1), 42)`);
+assertEqual(eagerBadScheduleRun.status, "failed", "M3 invalid retry schedule fails eagerly");
+if (eagerBadScheduleRun.status === "failed") {
+  assert(
+    typeof eagerBadScheduleRun.error === "string" &&
+      eagerBadScheduleRun.error.includes("TypeError"),
+    "M3 invalid retry schedule reports TypeError",
+  );
+}
+
 console.log(`ok: ${assertions} assertions passed`);

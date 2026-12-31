@@ -4519,3 +4519,925 @@ Effect.gen(function* () {
         _ => assert false
     }
 }
+
+test "M3 Schedule recurs retries fail then succeed with zero clock advance" {
+    let src = r#"import { Effect, Ref, Clock, Schedule } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const v = yield* Effect.retry(Effect.gen(function* () {
+        const n = yield* Ref.update(r, (x) => x + 1)
+        if (n < 4) {
+            return yield* Effect.fail("e" + n)
+        }
+        return n
+    }), Schedule.recurs(3))
+    const c = yield* Ref.get(r)
+    const t = yield* Clock.now
+    return [v, c, t]
+})"#
+    match run_m1_source(src, ["Clock.now"], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(4)
+            assert arr_int(vm, idx, 1) == .Some(4)
+            assert arr_int(vm, idx, 2) == .Some(0)
+            assert vm.virtual_time_ms == 0
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Schedule recurs exhaustion propagates final error and binds via variable" {
+    let src = r#"import { Effect, Ref, Schedule } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const s = Schedule.recurs(2)
+    const out = yield* Effect.catchAll(
+        Effect.retry(Effect.gen(function* () {
+            const n = yield* Ref.update(r, (x) => x + 1)
+            return yield* Effect.fail("e" + n)
+        }), s),
+        (e) => Effect.succeed("caught:" + e)
+    )
+    const c = yield* Ref.get(r)
+    return [out, c]
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            match vm.array_get(idx, 0) {
+                .Some(.Str { idx: sidx }) => {
+                    assert vm.get_str(sidx) == .Some("caught:e3")
+                }
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 1) == .Some(3)
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Schedule recurs zero runs retry and repeat exactly once" {
+    let retry_src = r#"import { Effect, Ref, Schedule } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const out = yield* Effect.catchAll(
+        Effect.retry(Effect.gen(function* () {
+            yield* Ref.update(r, (x) => x + 1)
+            return yield* Effect.fail("no")
+        }), Schedule.recurs(0)),
+        (e) => Effect.succeed("caught:" + e)
+    )
+    const c = yield* Ref.get(r)
+    return [out, c]
+})"#
+    match run_m1_source(retry_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            match vm.array_get(idx, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("caught:no")
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 1) == .Some(1)
+        }
+        _ => assert false
+    }
+    let repeat_src = r#"import { Effect, Ref, Schedule } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const v = yield* Effect.repeat(Effect.gen(function* () {
+        const n = yield* Ref.update(r, (x) => x + 1)
+        return n
+    }), Schedule.recurs(0))
+    const c = yield* Ref.get(r)
+    return [v, c]
+})"#
+    match run_m1_source(repeat_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(1)
+            assert arr_int(vm, idx, 1) == .Some(1)
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Schedule recurs repeat runs last value and stops on failure" {
+    let src = r#"import { Effect, Ref, Schedule } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const v = yield* Effect.repeat(Effect.gen(function* () {
+        const n = yield* Ref.update(r, (x) => x + 1)
+        return n
+    }), Schedule.recurs(3))
+    const c = yield* Ref.get(r)
+    return [v, c]
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(4)
+            assert arr_int(vm, idx, 1) == .Some(4)
+        }
+        _ => assert false
+    }
+    let fail_src = r#"import { Effect, Ref, Schedule } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const out = yield* Effect.catchAll(
+        Effect.repeat(Effect.gen(function* () {
+            const n = yield* Ref.update(r, (x) => x + 1)
+            if (n === 2) {
+                return yield* Effect.fail("stop" + n)
+            }
+            return n
+        }), Schedule.recurs(3)),
+        (e) => Effect.succeed("caught:" + e)
+    )
+    const c = yield* Ref.get(r)
+    return [out, c]
+})"#
+    match run_m1_source(fail_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            match vm.array_get(idx, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("caught:stop2")
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 1) == .Some(2)
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Schedule spaced retry advances virtual clock deterministically" {
+    let src = r#"import { Effect, Schedule, Clock } from "effect"
+import { probe } from "tools"
+Effect.gen(function* () {
+    const v = yield* Effect.retry(probe("x"), Schedule.spaced(25))
+    const now = yield* Clock.now
+    return [v, now]
+})"#
+    match compile_m1_source(src, ["Clock.now"], ["probe"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert vm.virtual_time_ms == 0
+                    let fail1 = ToolResult { call_id: batch[0].call_id, ok: false, payload: Value.Int { value: 1 } }
+                    match vm.resume_tools([fail1]) {
+                        .NeedTools { batch: b2, .. } => {
+                            assert vm.virtual_time_ms == 25
+                            let fail2 = ToolResult { call_id: b2[0].call_id, ok: false, payload: Value.Int { value: 2 } }
+                            match vm.resume_tools([fail2]) {
+                                .NeedTools { batch: b3, .. } => {
+                                    assert vm.virtual_time_ms == 50
+                                    let ok = ToolResult { call_id: b3[0].call_id, ok: true, payload: Value.Int { value: 7 } }
+                                    match vm.resume_tools([ok]) {
+                                        .Done { value: .Array { idx }, .. } => {
+                                            assert arr_int(vm, idx, 0) == .Some(7)
+                                            assert arr_int(vm, idx, 1) == .Some(50)
+                                        }
+                                        _ => assert false
+                                    }
+                                }
+                                _ => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M3 Schedule exponential doubles delays and honors cap" {
+    let uncapped = r#"import { Effect, Ref, Clock, Schedule } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const v = yield* Effect.retry(Effect.gen(function* () {
+        const n = yield* Ref.update(r, (x) => x + 1)
+        if (n <= 4) {
+            return yield* Effect.fail("e" + n)
+        }
+        return n
+    }), Schedule.exponential(10))
+    const c = yield* Ref.get(r)
+    const t = yield* Clock.now
+    return [v, c, t]
+})"#
+    match run_m1_source(uncapped, ["Clock.now"], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(5)
+            assert arr_int(vm, idx, 1) == .Some(5)
+            assert arr_int(vm, idx, 2) == .Some(150)
+        }
+        _ => assert false
+    }
+    let capped = r#"import { Effect, Ref, Clock, Schedule } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const v = yield* Effect.retry(Effect.gen(function* () {
+        const n = yield* Ref.update(r, (x) => x + 1)
+        if (n <= 4) {
+            return yield* Effect.fail("e" + n)
+        }
+        return n
+    }), Schedule.exponential(10, 25))
+    const c = yield* Ref.get(r)
+    const t = yield* Clock.now
+    return [v, c, t]
+})"#
+    match run_m1_source(capped, ["Clock.now"], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(5)
+            assert arr_int(vm, idx, 1) == .Some(5)
+            assert arr_int(vm, idx, 2) == .Some(80)
+        }
+        _ => assert false
+    }
+}
+
+test "M3 crafted ScheduleNext saturates exponential at high attempts" {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 1000 })
+    pool.push(Value.Unit)
+    pool.push(Value.Int { value: 70 })
+    pool.push(Value.Int { value: 500 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ScheduleExponential, a: 2, b: 0, c: 1, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .ScheduleNext, a: 4, b: 2, c: 3, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 4, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 5, param_count: 0, max_handler_depth: 0 })
+    let p = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code
+    }
+    let vm = Vm.new(p)
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Int { value }, .. } => assert value == std.i64.MAX
+        _ => assert false
+    }
+
+    let cap_code: Vec<Inst> = Vec.new()
+    cap_code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    cap_code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 3 })
+    cap_code.push(Inst { op: .ScheduleExponential, a: 2, b: 0, c: 1, imm: 0 })
+    cap_code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 2 })
+    cap_code.push(Inst { op: .ScheduleNext, a: 4, b: 2, c: 3, imm: 0 })
+    cap_code.push(Inst { op: .Succeed, a: 4, b: 0, c: 0, imm: 0 })
+    let p_cap = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code: cap_code
+    }
+    let vm_cap = Vm.new(p_cap)
+    match vm_cap.step(Limits.default_limits()) {
+        .Done { value: .Int { value }, .. } => assert value == 500
+        _ => assert false
+    }
+}
+
+test "M3 Schedule argument validation fails with catchable TypeError" {
+    let cases: Vec<str> = Vec.new()
+    cases.push(r#"import { Effect, Schedule } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const s = Schedule.recurs(-1)
+    return yield* Effect.retry(Effect.succeed(1), s)
+}), (e) => Effect.succeed("caught:" + e))"#)
+    cases.push(r#"import { Effect, Schedule } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const s = Schedule.recurs(1.5)
+    return yield* Effect.retry(Effect.succeed(1), s)
+}), (e) => Effect.succeed("caught:" + e))"#)
+    cases.push(r#"import { Effect, Schedule } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const s = Schedule.recurs(0 / 0)
+    return yield* Effect.retry(Effect.succeed(1), s)
+}), (e) => Effect.succeed("caught:" + e))"#)
+    cases.push(r#"import { Effect, Schedule } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const s = Schedule.recurs("x")
+    return yield* Effect.retry(Effect.succeed(1), s)
+}), (e) => Effect.succeed("caught:" + e))"#)
+    cases.push(r#"import { Effect, Schedule } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const s = Schedule.spaced(1 / 0)
+    return yield* Effect.retry(Effect.succeed(1), s)
+}), (e) => Effect.succeed("caught:" + e))"#)
+    cases.push(r#"import { Effect, Schedule } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const s = Schedule.exponential(10, 0 / 0)
+    return yield* Effect.retry(Effect.succeed(1), s)
+}), (e) => Effect.succeed("caught:" + e))"#)
+    cases.push(r#"import { Effect, Schedule } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const s = { _schedule_kind: "nope" }
+    return yield* Effect.retry(Effect.fail("x"), s)
+}), (e) => Effect.succeed("caught:" + e))"#)
+    cases.push(r#"import { Effect, Schedule } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const s = { _schedule_kind: "recurs" }
+    return yield* Effect.retry(Effect.fail("x"), s)
+}), (e) => Effect.succeed("caught:" + e))"#)
+    cases.push(r#"import { Effect, Schedule } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const s = 0
+    return yield* Effect.retry(Effect.fail("x"), s)
+}), (e) => Effect.succeed("caught:" + e))"#)
+    let checked: u64 = 0
+    let i: u64 = 0
+    while i < cases.len() {
+        let src = match cases.get_cloned(i) {
+            .Some(s) => s
+            .None => ""
+        }
+        match run_m1_source(src, [], [], Limits.default_limits()) {
+            M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+                match vm.get_str(idx) {
+                    .Some(s) => {
+                        assert s.contains("caught:")
+                        assert s.contains("TypeError")
+                    }
+                    .None => assert false
+                }
+                checked += 1
+            }
+            _ => assert false
+        }
+        i += 1
+    }
+    assert checked == cases.len()
+}
+
+test "M3 retry does not leak handler stack across 200 retries" {
+    let src = r#"import { Effect, Ref, Schedule } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const v = yield* Effect.retry(Effect.gen(function* () {
+        const n = yield* Ref.update(r, (x) => x + 1)
+        if (n <= 200) {
+            return yield* Effect.fail("retry")
+        }
+        return n
+    }), Schedule.recurs(200))
+    const c = yield* Ref.get(r)
+    return [v, c]
+})"#
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            assert p.functions[0].max_handler_depth == 1
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    assert arr_int(vm, idx, 0) == .Some(201)
+                    assert arr_int(vm, idx, 1) == .Some(201)
+                    assert vm.handlers.is_empty()
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M3 retry does not catch fuel memory or tool-call exhaustion" {
+    let fuel_src = r#"import { Effect, Schedule } from "effect"
+Effect.retry(Effect.fail("x"), Schedule.recurs(1000))"#
+    let mut_fuel = Limits.default_limits()
+    mut_fuel.fuel = 100
+    match run_m1_source(fuel_src, [], [], mut_fuel) {
+        M1Outcome { status: .LimitExceeded { limit: .Fuel, .. }, .. } => {}
+        _ => assert false
+    }
+
+    let mem_src = r#"import { Effect, Schedule } from "effect"
+Effect.retry(Effect.fail({ a: 1 }), Schedule.recurs(1000))"#
+    match run_m1_source(mem_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), .. } => {
+            assert vm.memory_bytes > 100
+            let mut_mem = Limits.default_limits()
+            mut_mem.max_memory_bytes = vm.memory_bytes / 2
+            match run_m1_source(mem_src, [], [], mut_mem) {
+                M1Outcome { status: .LimitExceeded { limit: .Memory, .. }, .. } => {}
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let tool_src = r#"import { Effect, Schedule } from "effect"
+import { probe } from "tools"
+Effect.retry(probe("x"), Schedule.recurs(10))"#
+    match compile_m1_source(tool_src, [], ["probe"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            let lim = Limits.default_limits()
+            lim.max_tool_calls = 2
+            match vm.step(lim) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 1
+                    let r1 = ToolResult { call_id: batch[0].call_id, ok: false, payload: Value.Unit }
+                    match vm.resume_tools([r1]) {
+                        .NeedTools { batch: b2, .. } => {
+                            assert b2.len() == 1
+                            let r2 = ToolResult { call_id: b2[0].call_id, ok: false, payload: Value.Unit }
+                            match vm.resume_tools([r2]) {
+                                .LimitExceeded { limit: .ToolCalls, .. } => {}
+                                _ => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M3 timeout around retry stops cleanly and pending retries stop" {
+    let src = r#"import { Effect, Schedule } from "effect"
+Effect.catchAll(
+    Effect.timeout(Effect.retry(Effect.fail("x"), Schedule.spaced(10)), 25),
+    (e) => Effect.succeed("caught:" + e)
+)"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            match vm.get_str(idx) {
+                .Some(s) => {
+                    assert s.contains("caught:")
+                    assert s.contains("TimeoutError")
+                }
+                .None => assert false
+            }
+            assert vm.virtual_time_ms == 25
+            assert vm.live_fibers == 0
+        }
+        _ => assert false
+    }
+}
+
+test "M3 retry schedule expression is evaluated once before the loop" {
+    let src = r#"import { Effect, Schedule } from "effect"
+Effect.retry(Effect.fail("x"), Schedule.recurs(3))"#
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let sched_pc: u64 = std.u64.MAX
+            let count: u64 = 0
+            let i: u64 = 0
+            while i < p.code.len() {
+                match p.code.get_view(i) {
+                    .Some(inst) => {
+                        if inst.op == Op.ScheduleRecurs {
+                            sched_pc = i
+                            count += 1
+                        }
+                    }
+                    .None => {}
+                }
+                i += 1
+            }
+            assert count == 1
+            assert sched_pc != std.u64.MAX
+            let back_edges: u64 = 0
+            let j: u64 = 0
+            while j < p.code.len() {
+                match p.code.get_view(j) {
+                    .Some(inst) => {
+                        if inst.op == Op.Jmp && inst.imm.to_u64() < j {
+                            back_edges += 1
+                            assert inst.imm.to_u64() > sched_pc
+                        }
+                    }
+                    .None => {}
+                }
+                j += 1
+            }
+            assert back_edges == 1
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M3 verifier validates schedule opcodes and operand bounds" {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 3 })
+    pool.push(Value.Unit)
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 4, param_count: 0, max_handler_depth: 0 })
+    let ok_code: Vec<Inst> = Vec.new()
+    ok_code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    ok_code.push(Inst { op: .ScheduleRecurs, a: 1, b: 0, c: 0, imm: 0 })
+    ok_code.push(Inst { op: .ScheduleSpaced, a: 1, b: 0, c: 0, imm: 0 })
+    ok_code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 1 })
+    ok_code.push(Inst { op: .ScheduleExponential, a: 1, b: 0, c: 3, imm: 0 })
+    ok_code.push(Inst { op: .ScheduleNext, a: 2, b: 1, c: 0, imm: 0 })
+    ok_code.push(Inst { op: .Succeed, a: 2, b: 0, c: 0, imm: 0 })
+    let p_ok = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: ok_code
+    }
+    match verify_program(p_ok) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let bad_ops: Vec<Op> = Vec.new()
+    bad_ops.push(Op.ScheduleRecurs)
+    bad_ops.push(Op.ScheduleSpaced)
+    bad_ops.push(Op.ScheduleExponential)
+    bad_ops.push(Op.ScheduleNext)
+    let mut_i: u64 = 0
+    while mut_i < bad_ops.len() {
+        let bad = match bad_ops.get_cloned(mut_i) {
+            .Some(o) => o
+            .None => Op.ScheduleNext
+        }
+        let bad_code: Vec<Inst> = Vec.new()
+        bad_code.push(Inst { op: bad, a: 9, b: 9, c: 9, imm: 0 })
+        bad_code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+        let p_bad = Program {
+            const_pool: pool.clone()
+            strings: Vec.new()
+            string_spans: Vec.new()
+            services: Vec.new()
+            tools: Vec.new()
+            functions: funcs.clone()
+            code: bad_code
+        }
+        match verify_program(p_bad) {
+            .Err(d) => assert d.code == DiagCode.InvalidProgram
+            .Ok(_) => assert false
+        }
+        mut_i += 1
+    }
+}
+
+test "M3 retry composes inside gen all forEach race timeout and catchAll" {
+    let src = r#"import { Effect, Schedule } from "effect"
+Effect.gen(function* () {
+    const a = yield* Effect.all([
+        Effect.catchAll(Effect.retry(Effect.fail("x"), Schedule.recurs(1)), (e) => Effect.succeed("caught:" + e)),
+        Effect.succeed(2)
+    ])
+    const b = yield* Effect.forEach([1, 2], (n) => Effect.catchAll(
+        Effect.retry(Effect.fail("e" + n), Schedule.recurs(0)),
+        (e) => Effect.succeed("r" + e)
+    ))
+    const c = yield* Effect.race(
+        Effect.retry(Effect.fail("loser"), Schedule.recurs(0)),
+        Effect.succeed("win")
+    )
+    const d = yield* Effect.catchAll(
+        Effect.timeout(Effect.retry(Effect.fail("t"), Schedule.spaced(5)), 12),
+        (e) => Effect.succeed("to:" + e)
+    )
+    const f = yield* Effect.catchAll(
+        Effect.retry(Effect.fail("direct"), Schedule.recurs(0)),
+        (e) => Effect.succeed("caught:" + e)
+    )
+    return [a[0], a[1], b[0], b[1], c, d.includes("TimeoutError"), f]
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            match vm.array_get(idx, 0) {
+                .Some(.Str { idx: s0 }) => assert vm.get_str(s0) == .Some("caught:x")
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 1) == .Some(2)
+            match vm.array_get(idx, 2) {
+                .Some(.Str { idx: s2 }) => assert vm.get_str(s2) == .Some("re1")
+                _ => assert false
+            }
+            match vm.array_get(idx, 3) {
+                .Some(.Str { idx: s3 }) => assert vm.get_str(s3) == .Some("re2")
+                _ => assert false
+            }
+            match vm.array_get(idx, 4) {
+                .Some(.Str { idx: s4 }) => assert vm.get_str(s4) == .Some("win")
+                _ => assert false
+            }
+            match vm.array_get(idx, 5) {
+                .Some(.Bool { value }) => assert value
+                _ => assert false
+            }
+            match vm.array_get(idx, 6) {
+                .Some(.Str { idx: s6 }) => assert vm.get_str(s6) == .Some("caught:direct")
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+priv fn schedule_next_probe(base: i64, cap: Value, attempt: i64) -> Option<Value> {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: base })
+    pool.push(cap)
+    pool.push(Value.Int { value: attempt })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ScheduleExponential, a: 2, b: 0, c: 1, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .ScheduleNext, a: 4, b: 2, c: 3, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 4, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 5, param_count: 0, max_handler_depth: 0 })
+    let p = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(p)
+    match vm.step(Limits.default_limits()) {
+        .Done { value, .. } => .Some(value)
+        _ => .None
+    }
+}
+
+test "M3 retry and repeat schedule validation is eager" {
+    let cases: Vec<str> = Vec.new()
+    cases.push(r#"import { Effect } from "effect"
+Effect.catchAll(Effect.retry(Effect.succeed(1), 42), (e) => Effect.succeed("caught:" + e))"#)
+    cases.push(r#"import { Effect } from "effect"
+Effect.catchAll(Effect.retry(Effect.succeed(1), null), (e) => Effect.succeed("caught:" + e))"#)
+    cases.push(r#"import { Effect } from "effect"
+Effect.catchAll(Effect.retry(Effect.succeed(1), { _schedule_kind: "bogus" }), (e) => Effect.succeed("caught:" + e))"#)
+    cases.push(r#"import { Effect } from "effect"
+Effect.catchAll(Effect.repeat(Effect.fail("x"), 42), (e) => Effect.succeed("caught:" + e))"#)
+    let checked: u64 = 0
+    let i: u64 = 0
+    while i < cases.len() {
+        let src = match cases.get_cloned(i) {
+            .Some(s) => s
+            .None => ""
+        }
+        match run_m1_source(src, [], [], Limits.default_limits()) {
+            M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+                match vm.get_str(idx) {
+                    .Some(s) => {
+                        assert s.contains("caught:")
+                        assert s.contains("TypeError")
+                    }
+                    .None => assert false
+                }
+                checked += 1
+            }
+            _ => assert false
+        }
+        i += 1
+    }
+    assert checked == cases.len()
+}
+
+test "M3 concurrent retries order virtual clock and wait for tools" {
+    let src = r#"import { Effect, Schedule, Clock, Console } from "effect"
+import { tick } from "tools"
+Effect.gen(function* () {
+    const rs = yield* Effect.all([
+        Effect.retry(Effect.gen(function* () {
+            const now = yield* Clock.now
+            yield* Console.log("t1@" + now)
+            return yield* tick("t1")
+        }), Schedule.spaced(10)),
+        Effect.retry(Effect.gen(function* () {
+            const now = yield* Clock.now
+            yield* Console.log("t2@" + now)
+            return yield* tick("t2")
+        }), Schedule.spaced(25))
+    ])
+    const now = yield* Clock.now
+    return [rs[0], rs[1], now]
+})"#
+    match compile_m1_source(src, ["Clock.now", "Console.log"], ["tick"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, logs } => {
+                    assert batch.len() == 2
+                    assert vm.virtual_time_ms == 0
+                    assert logs.len() == 2
+                    assert logs[0] == "t1@0"
+                    assert logs[1] == "t2@0"
+                    let f1 = ToolResult {
+                        call_id: batch[0].call_id
+                        ok: false
+                        payload: Value.Unit
+                    }
+                    let f2 = ToolResult {
+                        call_id: batch[1].call_id
+                        ok: false
+                        payload: Value.Unit
+                    }
+                    match vm.resume_tools([f1, f2]) {
+                        .NeedTools { batch: b1, logs: l1 } => {
+                            assert b1.len() == 1
+                            assert vm.virtual_time_ms == 10
+                            assert l1.len() == 1
+                            assert l1[0] == "t1@10"
+                            let r1 = ToolResult {
+                                call_id: b1[0].call_id
+                                ok: false
+                                payload: Value.Unit
+                            }
+                            match vm.resume_tools([r1]) {
+                                .NeedTools { batch: b2, logs: l2 } => {
+                                    assert b2.len() == 1
+                                    assert vm.virtual_time_ms == 20
+                                    assert l2.len() == 1
+                                    assert l2[0] == "t1@20"
+                                    let r2 = ToolResult {
+                                        call_id: b2[0].call_id
+                                        ok: true
+                                        payload: Value.Int { value: 41 }
+                                    }
+                                    match vm.resume_tools([r2]) {
+                                        .NeedTools { batch: b3, logs: l3 } => {
+                                            assert b3.len() == 1
+                                            assert vm.virtual_time_ms == 25
+                                            assert l3.len() == 1
+                                            assert l3[0] == "t2@25"
+                                            let r3 = ToolResult {
+                                                call_id: b3[0].call_id
+                                                ok: true
+                                                payload: Value.Int { value: 42 }
+                                            }
+                                            match vm.resume_tools([r3]) {
+                                                .Done { value: .Array { idx }, .. } => {
+                                                    assert arr_int(vm, idx, 0) == .Some(41)
+                                                    assert arr_int(vm, idx, 1) == .Some(42)
+                                                    assert arr_int(vm, idx, 2) == .Some(25)
+                                                    assert vm.virtual_time_ms == 25
+                                                }
+                                                _ => assert false
+                                            }
+                                        }
+                                        _ => assert false
+                                    }
+                                }
+                                _ => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M3 crafted ScheduleNext exponential edge cases" {
+    match schedule_next_probe(0, Value.Unit, 65) {
+        .Some(.Int { value }) => assert value == 0
+        _ => assert false
+    }
+    match schedule_next_probe(100, Value.Int { value: 50 }, 0) {
+        .Some(.Int { value }) => assert value == 50
+        _ => assert false
+    }
+    match schedule_next_probe(100, Value.Int { value: 50 }, 65) {
+        .Some(.Int { value }) => assert value == 50
+        _ => assert false
+    }
+    match schedule_next_probe(10, Value.Int { value: 0 }, 0) {
+        .Some(.Int { value }) => assert value == 0
+        _ => assert false
+    }
+    match schedule_next_probe(10, Value.Int { value: 0 }, 65) {
+        .Some(.Int { value }) => assert value == 0
+        _ => assert false
+    }
+    match schedule_next_probe(std.i64.MAX, Value.Unit, 0) {
+        .Some(.Int { value }) => assert value == std.i64.MAX
+        _ => assert false
+    }
+    match schedule_next_probe(std.i64.MAX, Value.Unit, 65) {
+        .Some(.Int { value }) => assert value == std.i64.MAX
+        _ => assert false
+    }
+    match schedule_next_probe(std.i64.MAX, Value.Int { value: 50 }, 65) {
+        .Some(.Int { value }) => assert value == 50
+        _ => assert false
+    }
+}
+
+test "M3 retry gen return pops handler before uncaught failure" {
+    let src = r#"import { Effect, Schedule } from "effect"
+Effect.gen(function* () {
+    const v = yield* Effect.retry(Effect.gen(function* () {
+        return 5
+    }), Schedule.recurs(0))
+    return yield* Effect.fail("uncaught-" + v)
+})"#
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            assert p.functions[0].max_handler_depth == 1
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Failed { error: .Str { idx }, .. } => {
+                    assert vm.get_str(idx) == .Some("uncaught-5")
+                    assert vm.handlers.is_empty()
+                    assert vm.live_fibers == 0
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M3 race interrupts retrying loser and attempt count freezes" {
+    let src = r#"import { Effect, Ref, Schedule } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const v = yield* Effect.race(
+        Effect.retry(Effect.gen(function* () {
+            yield* Ref.update(r, (x) => x + 1)
+            return yield* Effect.fail("retry")
+        }), Schedule.spaced(10)),
+        Effect.gen(function* () {
+            yield* Effect.sleep(25)
+            return "win"
+        })
+    )
+    const c1 = yield* Ref.get(r)
+    yield* Effect.sleep(100)
+    const c2 = yield* Ref.get(r)
+    return [v, c1, c2]
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            match vm.array_get(idx, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("win")
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 1) == .Some(3)
+            assert arr_int(vm, idx, 2) == .Some(3)
+            assert vm.virtual_time_ms == 125
+            assert vm.live_fibers == 0
+        }
+        _ => assert false
+    }
+}
+
+test "M3 rejects reassigning outer variable inside retry within all and fork" {
+    let all_src = r#"import { Effect, Schedule } from "effect"
+Effect.gen(function* () {
+    let total = 0
+    const rs = yield* Effect.all([
+        Effect.retry(Effect.gen(function* () {
+            total = total + 1
+            return total
+        }), Schedule.recurs(0))
+    ])
+    return rs
+})"#
+    match compile_error(all_src) {
+        .Some(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "cannot reassign outer variable inside Effect.all"
+            assert d.hint == "return values from Effect.all and combine them after"
+        }
+        .None => assert false
+    }
+    let fork_src = r#"import { Effect, Fiber, Schedule } from "effect"
+Effect.gen(function* () {
+    let total = 0
+    const f = yield* Fiber.fork(Effect.retry(Effect.gen(function* () {
+        total = total + 1
+        return total
+    }), Schedule.recurs(0)))
+    return yield* Fiber.join(f)
+})"#
+    match compile_error(fork_src) {
+        .Some(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "cannot reassign outer variable inside Fiber.fork"
+            assert d.hint == "forked effects capture outer locals by value"
+        }
+        .None => assert false
+    }
+}

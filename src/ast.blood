@@ -78,6 +78,10 @@ pub enum ExprKind {
     StrIncludes { base: u32, needle: u32 }
     StrTrim { base: u32 }
     StrSplit { base: u32, sep: u32 }
+    ScheduleRecurs { times: u32 }
+    ScheduleSpaced { ms: u32 }
+    /// `cap == std.u32.MAX` means uncapped.
+    ScheduleExponential { base: u32, cap: u32 }
 }
 
 @derive(Copy)
@@ -154,6 +158,8 @@ pub enum EffectKind {
     Race
     Timeout
     Sleep
+    Retry
+    Repeat
 }
 
 /// Kind of the second argument of a combinator effect.
@@ -218,6 +224,7 @@ pub struct ProgramAst {
     pub imported_clock: bool
     pub imported_ref: bool
     pub imported_fiber: bool
+    pub imported_schedule: bool
     pub imported_tools: Vec<u32>
     pub has_export_default: bool
     pub entry_effect: EffectExpr

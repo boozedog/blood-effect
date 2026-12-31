@@ -29,6 +29,7 @@ priv struct Parser {
     imported_clock: bool
     imported_ref: bool
     imported_fiber: bool
+    imported_schedule: bool
     imported_tools: Vec<u32>
     exprs: Vec<Expr>
     stmts: Vec<Stmt>
@@ -370,8 +371,10 @@ priv fn Parser.banned_global(p: Parser, name: str, span: Span) -> Option<Diagnos
         .Some(diag(.UnsupportedApi, "unsupported: Date", "use Clock.now for virtual time", span))
     } else if name == "Promise" {
         .Some(diag(.UnsupportedApi, "unsupported: Promise", "use Effect combinators", span))
-    } else if name == "Schedule" || name == "Schema" {
-        .Some(diag(.UnsupportedApi, "unsupported: ${name}", "${name} is available in M3", span))
+    } else if name == "Schedule" {
+        .Some(diag(.UnsupportedApi, "unsupported: Schedule", "import { Schedule } from \"effect\" and use Schedule.recurs/spaced/exponential", span))
+    } else if name == "Schema" {
+        .Some(diag(.UnsupportedApi, "unsupported: Schema", "Schema is available in M3", span))
     } else if name == "__proto__" || name == "constructor" || name == "prototype" {
         .Some(diag(.UnsupportedApi, "unsupported: ${name}", "prototype access is not allowed", span))
     } else if name == "String" || name == "Number" || name == "Boolean" || name == "Symbol" || name == "BigInt" {
@@ -582,6 +585,14 @@ priv fn Parser.namespace_misuse(p: Parser, base: Token, name: str) -> Diagnostic
             "use yield* Fiber.fork/join/interrupt inside Effect.gen",
             span,
         )
+    } else if name == "Schedule" {
+        let api = if has_member { "Schedule.${member}" } else { "Schedule" }
+        diag(
+            .UnsupportedApi,
+            "unsupported API: ${api}",
+            "Schedule constructors are values; use Schedule.recurs/spaced/exponential",
+            span,
+        )
     } else {
         diag(
             .UnsupportedApi,
@@ -590,6 +601,106 @@ priv fn Parser.namespace_misuse(p: Parser, base: Token, name: str) -> Diagnostic
             span,
         )
     }
+}
+
+priv fn Parser.parse_schedule_expr(mut p: Parser, base: Token) -> Result<u32, Diagnostic> {
+    if !p.imported_schedule {
+        return .Err(diag(
+            .UnsupportedApi,
+            "Schedule is not imported",
+            "add import { Schedule } from \"effect\"",
+            base.span,
+        ))
+    }
+    p.advance()
+    let dot = p.at(0)
+    if dot.kind != TokenKind.Dot {
+        return .Err(diag(
+            .Syntax,
+            "expected '.' after Schedule",
+            "use Schedule.recurs, Schedule.spaced, or Schedule.exponential",
+            dot.span,
+        ))
+    }
+    p.advance()
+    let mtok = p.expect_ident("Schedule member name")?
+    let member = p.text_of(mtok)
+    if member == "recurs" {
+        let parsed = p.parse_single_expr_call("Schedule.recurs")?
+        return .Ok(p.push_expr(
+            ExprKind.ScheduleRecurs { times: parsed.0 },
+            base.span.merge(parsed.1),
+        ))
+    }
+    if member == "spaced" {
+        let parsed = p.parse_single_expr_call("Schedule.spaced")?
+        return .Ok(p.push_expr(
+            ExprKind.ScheduleSpaced { ms: parsed.0 },
+            base.span.merge(parsed.1),
+        ))
+    }
+    if member == "exponential" {
+        let lp = p.at(0)
+        if lp.kind != TokenKind.LParen {
+            return .Err(diag(
+                .Syntax,
+                "expected '(' after Schedule.exponential",
+                "use Schedule.exponential(baseMs) or Schedule.exponential(baseMs, capMs)",
+                lp.span,
+            ))
+        }
+        p.advance()
+        if p.at(0).kind == TokenKind.RParen {
+            return .Err(diag(
+                .Syntax,
+                "Schedule.exponential requires at least one argument",
+                "use Schedule.exponential(baseMs) or Schedule.exponential(baseMs, capMs)",
+                p.at(0).span,
+            ))
+        }
+        let base_expr = parse_expr(mut p)?
+        let cap_expr: u32 = std.u32.MAX
+        if p.at(0).kind == TokenKind.Comma {
+            p.advance()
+            if p.at(0).kind == TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "Schedule.exponential missing cap argument",
+                    "use Schedule.exponential(baseMs) or Schedule.exponential(baseMs, capMs)",
+                    p.at(0).span,
+                ))
+            }
+            cap_expr = parse_expr(mut p)?
+        }
+        let close = p.at(0)
+        if close.kind == TokenKind.Comma {
+            return .Err(diag(
+                .Syntax,
+                "Schedule.exponential takes one or two arguments",
+                "use Schedule.exponential(baseMs) or Schedule.exponential(baseMs, capMs)",
+                close.span,
+            ))
+        }
+        if close.kind != TokenKind.RParen {
+            return .Err(diag(
+                .Syntax,
+                "expected ')' closing Schedule.exponential(...)",
+                "close the call with ')'",
+                close.span,
+            ))
+        }
+        p.advance()
+        return .Ok(p.push_expr(
+            ExprKind.ScheduleExponential { base: base_expr, cap: cap_expr },
+            base.span.merge(close.span),
+        ))
+    }
+    .Err(diag(
+        .UnsupportedApi,
+        "unsupported Schedule API: Schedule.${member}",
+        "allowed Schedule APIs: recurs, spaced, exponential",
+        base.span.merge(mtok.span),
+    ))
 }
 
 priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
@@ -656,7 +767,10 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
         return .Err(p.unsupported_token(t))
     } else if t.kind == TokenKind.Ident {
         let name = p.text_of(t)
-        if name == "Effect" || name == "Console" || name == "Clock" || name == "Ref" || name == "Fiber" || name == "Schedule" || name == "Schema" {
+        if name == "Schedule" {
+            return p.parse_schedule_expr(t)
+        }
+        if name == "Effect" || name == "Console" || name == "Clock" || name == "Ref" || name == "Fiber" || name == "Schema" {
             return .Err(p.namespace_misuse(t, name))
         }
         match p.banned_global(name, t.span) {
@@ -2022,7 +2136,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
         ))
     }
     let base_name = p.text_of(base)
-    if base_name == "Schedule" || base_name == "Schema" {
+    if base_name == "Schema" {
         let has_member = p.at(1).kind == TokenKind.Dot && p.at(2).kind == TokenKind.Ident
         let api = if has_member {
             "${base_name}.${p.text_of(p.at(2))}"
@@ -2034,6 +2148,26 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             .UnsupportedApi,
             "unsupported API: ${api}",
             "${base_name} is available in M3",
+            span,
+        ))
+    }
+    if base_name == "Schedule" {
+        let has_member = p.at(1).kind == TokenKind.Dot && p.at(2).kind == TokenKind.Ident
+        let member = if has_member { p.text_of(p.at(2)) } else { "" }
+        let api = if has_member { "Schedule.${member}" } else { "Schedule" }
+        let span = if has_member { base.span.merge(p.at(2).span) } else { base.span }
+        if has_member && member != "recurs" && member != "spaced" && member != "exponential" {
+            return .Err(diag(
+                .UnsupportedApi,
+                "unsupported Schedule API: ${api}",
+                "allowed Schedule APIs: recurs, spaced, exponential",
+                span,
+            ))
+        }
+        return .Err(diag(
+            .UnsupportedApi,
+            "unsupported API: ${api}",
+            "Schedule constructors are values; use Effect.retry(effect, Schedule.recurs(...)) or bind it with const",
             span,
         ))
     }
@@ -2552,17 +2686,89 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             }
             return .Ok(p.push_effect(effect))
         } else if member == "retry" || member == "repeat" {
-            return .Err(diag(
-                .UnsupportedApi,
-                "unsupported Effect API: Effect.${member}",
-                "Effect.${member} is available in M3",
-                api_span,
-            ))
+            let lp = p.at(0)
+            if lp.kind != TokenKind.LParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected '(' after Effect.${member}",
+                    "use Effect.${member}(effect, schedule)",
+                    lp.span,
+                ))
+            }
+            p.advance()
+            if p.at(0).kind == TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "Effect.${member} requires two arguments",
+                    "pass an effect and a schedule",
+                    p.at(0).span,
+                ))
+            }
+            let first_effect = p.parse_effect(true)?
+            let comma = p.at(0)
+            if comma.kind != TokenKind.Comma {
+                return .Err(diag(
+                    .Syntax,
+                    "Effect.${member} requires two arguments",
+                    "pass an effect and a schedule",
+                    comma.span,
+                ))
+            }
+            p.advance()
+            if p.at(0).kind == TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "Effect.${member} requires a schedule expression",
+                    "pass a schedule such as Schedule.recurs(3)",
+                    p.at(0).span,
+                ))
+            }
+            let schedule_expr = parse_expr(mut p)?
+            let close = p.at(0)
+            if close.kind == TokenKind.Comma {
+                return .Err(diag(
+                    .Syntax,
+                    "Effect.${member} takes exactly two arguments",
+                    "pass an effect and a schedule",
+                    close.span,
+                ))
+            }
+            if close.kind != TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected ')' closing Effect.${member}(...)",
+                    "close the call with ')'",
+                    close.span,
+                ))
+            }
+            p.advance()
+            let kind: EffectKind = if member == "retry" {
+                EffectKind.Retry
+            } else {
+                EffectKind.Repeat
+            }
+            let effect = EffectExpr {
+                kind
+                span: base.span.merge(close.span)
+                expr: 0
+                start: 0
+                len: 0
+                name_idx: 0
+                tool_idx: std.u32.MAX
+                first_effect
+                second_kind: .Value
+                second_idx: schedule_expr
+                concurrency_expr: 0
+                has_concurrency: false
+                expr2: 0
+                second_effect: 0
+            }
+            return .Ok(p.push_effect(effect))
         } else {
             return .Err(diag(
                 .UnsupportedApi,
                 "unsupported Effect API: Effect.${member}",
-                "allowed Effect APIs: gen, succeed, fail, map, flatMap, andThen, catchAll, orElse, all, forEach, race, timeout, sleep",
+                "allowed Effect APIs: gen, succeed, fail, map, flatMap, andThen, catchAll, orElse, all, forEach, race, timeout, sleep, retry, repeat",
                 api_span,
             ))
         }
@@ -3748,7 +3954,9 @@ priv fn Parser.parse_import(mut p: Parser) -> Result<(), Diagnostic> {
                 p.imported_ref = true
             } else if spec.name == "Fiber" {
                 p.imported_fiber = true
-            } else if spec.name == "Schedule" || spec.name == "Schema" {
+            } else if spec.name == "Schedule" {
+                p.imported_schedule = true
+            } else if spec.name == "Schema" {
                 return .Err(diag(
                     .UnsupportedApi,
                     "unsupported effect import: ${spec.name}",
@@ -3759,7 +3967,7 @@ priv fn Parser.parse_import(mut p: Parser) -> Result<(), Diagnostic> {
                 return .Err(diag(
                     .UnsupportedApi,
                     "unsupported effect import: ${spec.name}",
-                    "allowed effect imports: Effect, Console, Clock, Ref, Fiber",
+                    "allowed effect imports: Effect, Console, Clock, Ref, Fiber, Schedule",
                     spec.span,
                 ))
             }
@@ -3871,6 +4079,7 @@ priv fn parse_program(mut p: Parser) -> Result<ProgramAst, Diagnostic> {
         imported_clock: p.imported_clock
         imported_ref: p.imported_ref
         imported_fiber: p.imported_fiber
+        imported_schedule: p.imported_schedule
         imported_tools: std.mem.take(mut p.imported_tools)
         has_export_default
         entry_effect
@@ -3909,6 +4118,7 @@ pub fn parse_m1(source: str, registry: Registry) -> Result<ProgramAst, Diagnosti
         imported_clock: false
         imported_ref: false
         imported_fiber: false
+        imported_schedule: false
         imported_tools: Vec.new()
         exprs: Vec.new()
         stmts: Vec.new()
@@ -4420,23 +4630,32 @@ Effect.gen(function* () { yield* Effect.forEach(1) })"#
         }
         .Ok(_) => assert false
     }
-    let sleep_src = r#"import { Effect } from "effect"
-Effect.gen(function* () { yield* Effect.retry(Effect.sleep(1), 0) })"#
-    match check_m1(sleep_src, [], []) {
+    let retry_src = r#"import { Effect, Schedule } from "effect"
+Effect.gen(function* () { yield* Effect.retry(Effect.sleep(1), Schedule.recurs(2)) })"#
+    match check_m1(retry_src, [], []) {
+        .Ok(ast) => {
+            assert ast.imported_schedule
+            assert ast.entry_effect.kind == EffectKind.Gen
+        }
+        .Err(_) => assert false
+    }
+    let bad_schedule = r#"import { Effect, Schedule } from "effect"
+Effect.retry(Effect.succeed(1), Schedule.intersect(1))"#
+    match check_m1(bad_schedule, [], []) {
         .Err(d) => {
             assert d.code == DiagCode.UnsupportedApi
-            assert d.message == "unsupported Effect API: Effect.retry"
-            assert d.hint == "Effect.retry is available in M3"
+            assert d.message == "unsupported Schedule API: Schedule.intersect"
+            assert d.hint == "allowed Schedule APIs: recurs, spaced, exponential"
         }
         .Ok(_) => assert false
     }
-    let ref_import = r#"import { Effect, Schedule } from "effect"
+    let schema_import = r#"import { Effect, Schema } from "effect"
 Effect.succeed(1)"#
-    match check_m1(ref_import, [], []) {
+    match check_m1(schema_import, [], []) {
         .Err(d) => {
             assert d.code == DiagCode.UnsupportedApi
-            assert d.message == "unsupported effect import: Schedule"
-            assert d.hint == "Schedule is available in M3"
+            assert d.message == "unsupported effect import: Schema"
+            assert d.hint == "Schema is available in M3"
         }
         .Ok(_) => assert false
     }
