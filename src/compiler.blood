@@ -402,6 +402,18 @@ priv fn scan_expr_refs(
             scan_expr_refs(ast, base, mut used, mut declared, depth + 1)?
             scan_expr_refs(ast, sep, mut used, mut declared, depth + 1)?
         }
+        .ScheduleRecurs { times } => {
+            scan_expr_refs(ast, times, mut used, mut declared, depth + 1)?
+        }
+        .ScheduleSpaced { ms } => {
+            scan_expr_refs(ast, ms, mut used, mut declared, depth + 1)?
+        }
+        .ScheduleExponential { base, cap } => {
+            scan_expr_refs(ast, base, mut used, mut declared, depth + 1)?
+            if cap != std.u32.MAX {
+                scan_expr_refs(ast, cap, mut used, mut declared, depth + 1)?
+            }
+        }
     }
     .Ok(())
 }
@@ -599,6 +611,10 @@ priv fn scan_effect_refs(
         .Timeout => {
             scan_effect_refs(ast, e.first_effect, mut used, mut declared, depth + 1)?
             scan_expr_refs(ast, e.expr, mut used, mut declared, depth + 1)?
+        }
+        .Retry | .Repeat => {
+            scan_effect_refs(ast, e.first_effect, mut used, mut declared, depth + 1)?
+            scan_expr_refs(ast, e.second_idx, mut used, mut declared, depth + 1)?
         }
     }
     .Ok(())
@@ -1061,6 +1077,47 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
             let sep_reg = compile_expr(mut c, ast, sep)?
             let dst = c.alloc_reg()?
             let _ = c.emit(Inst { op: .StrSplit, a: dst, b: base_reg, c: sep_reg, imm: 0 })
+            .Ok(dst)
+        }
+        .ScheduleRecurs { times } => {
+            let times_reg = compile_expr(mut c, ast, times)?
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .ScheduleRecurs
+                a: dst
+                b: times_reg
+                c: 0
+                imm: 0
+            })
+            .Ok(dst)
+        }
+        .ScheduleSpaced { ms } => {
+            let ms_reg = compile_expr(mut c, ast, ms)?
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .ScheduleSpaced
+                a: dst
+                b: ms_reg
+                c: 0
+                imm: 0
+            })
+            .Ok(dst)
+        }
+        .ScheduleExponential { base, cap } => {
+            let base_reg = compile_expr(mut c, ast, base)?
+            let cap_reg: u16 = if cap == std.u32.MAX {
+                c.load_const(Value.Unit)?
+            } else {
+                compile_expr(mut c, ast, cap)?
+            }
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .ScheduleExponential
+                a: dst
+                b: base_reg
+                c: cap_reg
+                imm: 0
+            })
             .Ok(dst)
         }
     }
@@ -1855,6 +1912,116 @@ priv fn compile_effect_node(
             let _ = c.emit(Inst { op: .Sleep, a: ms_reg, b: 0, c: 0, imm: 0 })
             .Ok(c.load_const(Value.Unit)?)
         }
+        .Retry => {
+            let sched_reg = compile_expr(mut c, ast, e.second_idx)?
+            let result = c.alloc_reg()?
+            let attempt = c.alloc_reg()?
+            let zero = c.load_const(Value.Int { value: 0 })?
+            let discard = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .ScheduleNext
+                a: discard
+                b: sched_reg
+                c: zero
+                imm: 0
+            })
+            let null_reg = c.load_const(Value.Null)?
+            let one = c.load_const(Value.Int { value: 1 })?
+            let _ = c.emit(Inst { op: .Move, a: attempt, b: zero, c: 0, imm: 0 })
+            let loop_pc = c.code.len().to_u32()
+            let push_pc = c.emit(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 0 })
+            c.push_handler_depth()
+            let base = compile_effect(mut c, ast, e.first_effect)?
+            let _ = c.emit(Inst { op: .Move, a: result, b: base, c: 0, imm: 0 })
+            let _ = c.emit(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+            c.pop_handler_depth()
+            let jmp_done = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 0 })
+            let handler_pc = c.code.len().to_u32()
+            c.patch_imm(push_pc, handler_pc)
+            let err_reg = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .Catch, a: err_reg, b: 0, c: 0, imm: 0 })
+            let delay_reg = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .ScheduleNext
+                a: delay_reg
+                b: sched_reg
+                c: attempt
+                imm: 0
+            })
+            let is_null = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .Eq
+                a: is_null
+                b: delay_reg
+                c: null_reg
+                imm: 0
+            })
+            let sleep_jump = c.emit(Inst {
+                op: .JmpIfFalse
+                a: is_null
+                b: 0
+                c: 0
+                imm: 0
+            })
+            let _ = c.emit(Inst { op: .Fail, a: err_reg, b: 0, c: 0, imm: 0 })
+            let sleep_pc = c.code.len().to_u32()
+            c.patch_imm(sleep_jump, sleep_pc)
+            let _ = c.emit(Inst { op: .Sleep, a: delay_reg, b: 0, c: 0, imm: 0 })
+            let _ = c.emit(Inst { op: .Add, a: attempt, b: attempt, c: one, imm: 0 })
+            let _ = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: loop_pc })
+            let done_pc = c.code.len().to_u32()
+            c.patch_imm(jmp_done, done_pc)
+            .Ok(result)
+        }
+        .Repeat => {
+            let sched_reg = compile_expr(mut c, ast, e.second_idx)?
+            let result = c.alloc_reg()?
+            let attempt = c.alloc_reg()?
+            let zero = c.load_const(Value.Int { value: 0 })?
+            let discard = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .ScheduleNext
+                a: discard
+                b: sched_reg
+                c: zero
+                imm: 0
+            })
+            let null_reg = c.load_const(Value.Null)?
+            let one = c.load_const(Value.Int { value: 1 })?
+            let _ = c.emit(Inst { op: .Move, a: attempt, b: zero, c: 0, imm: 0 })
+            let loop_pc = c.code.len().to_u32()
+            let base = compile_effect(mut c, ast, e.first_effect)?
+            let _ = c.emit(Inst { op: .Move, a: result, b: base, c: 0, imm: 0 })
+            let delay_reg = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .ScheduleNext
+                a: delay_reg
+                b: sched_reg
+                c: attempt
+                imm: 0
+            })
+            let is_null = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .Eq
+                a: is_null
+                b: delay_reg
+                c: null_reg
+                imm: 0
+            })
+            let done_jump = c.emit(Inst {
+                op: .JmpIfTrue
+                a: is_null
+                b: 0
+                c: 0
+                imm: 0
+            })
+            let _ = c.emit(Inst { op: .Sleep, a: delay_reg, b: 0, c: 0, imm: 0 })
+            let _ = c.emit(Inst { op: .Add, a: attempt, b: attempt, c: one, imm: 0 })
+            let _ = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: loop_pc })
+            let done_pc = c.code.len().to_u32()
+            c.patch_imm(done_jump, done_pc)
+            .Ok(result)
+        }
     }
 }
 
@@ -2389,6 +2556,7 @@ priv fn find_capture_assign_in_effect(
             }
         }
         .Timeout => find_capture_assign_in_effect(ast, e.first_effect, captures, depth + 1),
+        .Retry | .Repeat => find_capture_assign_in_effect(ast, e.first_effect, captures, depth + 1),
         .Succeed
         | .Fail
         | .ConsoleLog
@@ -2616,6 +2784,7 @@ test "compile_m1 rejects an unbound local identifier with E_SYNTAX" {
         imported_clock: false
         imported_ref: false
         imported_fiber: false
+        imported_schedule: false
         imported_tools: Vec.new()
         has_export_default: false
         entry_effect: entry
@@ -2696,6 +2865,7 @@ test "compile_m1 rejects programs exceeding maximum register count" {
         imported_clock: false
         imported_ref: false
         imported_fiber: false
+        imported_schedule: false
         imported_tools: Vec.new()
         has_export_default: false
         entry_effect: entry
