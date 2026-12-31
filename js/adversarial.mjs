@@ -406,6 +406,19 @@ Effect.gen(function* () {
   assertMemoryBounded(fresh, 2 * 1024 * 1024, "DAG Console.log");
 });
 
+await probe("repeat Console.log empty string hits output budget without Wasm overflow", async () => {
+  const fresh = await freshClient();
+  const source = `import { Effect, Console, Schedule } from "effect"
+export default Effect.repeat(Console.log(""), Schedule.recurs(999999))`;
+  const started = Date.now();
+  const result = await fresh.client.run(source, { services: ["Console.log"] });
+  const elapsed = Date.now() - started;
+  assertLimitExceeded(result, "output_bytes", "repeat empty Console.log");
+  assertEqual(result.logs.length, 4096, "repeat empty Console.log entry count");
+  assert(elapsed < 5000, `repeat empty Console.log elapsed ${elapsed}ms exceeds 5000ms`);
+  assertMemoryBounded(fresh, 4 * 1024 * 1024, "repeat empty Console.log");
+});
+
 await probe("DAG blowup across tool arguments never reaches the host handler", async () => {
   const fresh = await freshClient();
   let handlerCalls = 0;
