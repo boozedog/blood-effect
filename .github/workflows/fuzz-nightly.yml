@@ -1,0 +1,203 @@
+name: Nightly Fuzz
+
+on:
+  schedule:
+    # Daily at 03:17 UTC, off-peak.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Comma- or space-separated seeds (blank derives rotating seeds from date and run number)
+        required: false
+        type: string
+        default: ""
+      iterations:
+        description: Iterations per seed per Wasm build
+        required: false
+        type: string
+        default: "10000"
+      opt_levels:
+        description: Comma-separated Blood optimization levels to fuzz (e.g. "z,3")
+        required: false
+        type: string
+        default: "z,3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      FUZZ_SEEDS: ${{ inputs.seeds }}
+      FUZZ_ITERATIONS: ${{ inputs.iterations || '10000' }}
+      FUZZ_OPT_LEVELS: ${{ inputs.opt_levels || 'z,3' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Normalize and validate inputs
+        id: inputs
+        run: |
+          set -euo pipefail
+          set -f
+
+          # Normalize opt_levels before any build: only z and 3 are accepted.
+          raw_opt="${FUZZ_OPT_LEVELS:-z,3}"
+          opt_levels=""
+          want_z=0
+          want_3=0
+          for level in $(printf '%s' "$raw_opt" | tr ',' ' '); do
+            case "$level" in
+              z) want_z=1 ;;
+              3) want_3=1 ;;
+              *)
+                echo "::error::unknown opt level: $level (expected z or 3)"
+                exit 2
+                ;;
+            esac
+            case " $opt_levels " in
+              *" $level "*) ;;
+              *) opt_levels="${opt_levels:+$opt_levels }$level" ;;
+            esac
+          done
+          if [ -z "$opt_levels" ]; then
+            echo "::error::opt_levels must include at least one of: z, 3"
+            exit 2
+          fi
+
+          # Validate iterations as a positive integer (digits only).
+          raw_iters="${FUZZ_ITERATIONS:-10000}"
+          if [[ ! "$raw_iters" =~ ^[0-9]+$ ]]; then
+            echo "::error::iterations must be a positive integer, got: $raw_iters"
+            exit 2
+          fi
+          iters="$(printf '%s' "$raw_iters" | sed 's/^0*//')"
+          if [ -z "$iters" ]; then
+            echo "::error::iterations must be greater than 0"
+            exit 2
+          fi
+
+          # Normalize and validate seeds, or derive rotating seeds for scheduled runs.
+          seeds=""
+          if [ -n "${FUZZ_SEEDS:-}" ] && [ -n "$(printf '%s' "$FUZZ_SEEDS" | tr -d '[:space:]')" ]; then
+            for seed in $(printf '%s' "$FUZZ_SEEDS" | tr ',' ' '); do
+              if [[ ! "$seed" =~ ^[0-9]+$ ]]; then
+                echo "::error::invalid seed: $seed (must be an integer in [0, 4294967295])"
+                exit 2
+              fi
+              seed_norm="$(printf '%s' "$seed" | sed 's/^0*//')"
+              if [ -z "$seed_norm" ]; then
+                seed_norm="0"
+              fi
+              if [ "${#seed_norm}" -gt 10 ] || [ "$((10#$seed_norm))" -gt 4294967295 ]; then
+                echo "::error::seed out of range: $seed (must be <= 4294967295)"
+                exit 2
+              fi
+              seeds="${seeds:+$seeds }$seed_norm"
+            done
+            if [ -z "$seeds" ]; then
+              echo "::error::seeds must contain at least one numeric seed"
+              exit 2
+            fi
+          else
+            day="$(date -u +%Y%m%d)"
+            run="${GITHUB_RUN_NUMBER:-0}"
+            base=$(( (10#$day * 131 + 10#$run * 17) % 4000000000 ))
+            for offset in 0 1 2 3 4; do
+              seeds="${seeds:+$seeds }$((base + offset))"
+            done
+          fi
+
+          {
+            echo "iters=$iters"
+            echo "seeds=$seeds"
+            echo "opt_levels=$opt_levels"
+            echo "want_z=$want_z"
+            echo "want_3=$want_3"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build Wasm artifacts
+        env:
+          WANT_Z: ${{ steps.inputs.outputs.want_z }}
+          WANT_3: ${{ steps.inputs.outputs.want_3 }}
+        run: |
+          set -euo pipefail
+          if [ "$WANT_Z" = "1" ]; then
+            nix develop --command blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect.wasm
+          fi
+          if [ "$WANT_3" = "1" ]; then
+            nix develop --command blood build --release --opt 3 --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect_opt3.wasm
+          fi
+      - name: Run long-run fuzz suite
+        env:
+          FUZZ_SEEDS_NORM: ${{ steps.inputs.outputs.seeds }}
+          FUZZ_ITERS_NORM: ${{ steps.inputs.outputs.iters }}
+          FUZZ_OPT_NORM: ${{ steps.inputs.outputs.opt_levels }}
+        run: |
+          set +e
+          set -o pipefail
+          set -f
+          iters="$FUZZ_ITERS_NORM"
+          logdir="${RUNNER_TEMP:-/tmp}/fuzz-logs"
+          mkdir -p "$logdir"
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          {
+            echo "## Nightly fuzz"
+            echo "- seeds: \`${FUZZ_SEEDS_NORM}\`"
+            echo "- iterations per seed: \`${iters}\`"
+            echo "- opt levels: \`${FUZZ_OPT_NORM}\`"
+          } >> "$summary"
+          status=0
+          for level in $FUZZ_OPT_NORM; do
+            case "$level" in
+              z) wasm="target/blood_effect.wasm" ;;
+              3) wasm="target/blood_effect_opt3.wasm" ;;
+              *)
+                echo "::error::unknown opt level: $level (expected z or 3)"
+                exit 2
+                ;;
+            esac
+            for seed in $FUZZ_SEEDS_NORM; do
+              log="$logdir/fuzz-opt${level}-seed-${seed}.log"
+              echo "::group::fuzz --opt ${level} --wasm ${wasm} --seed ${seed} --iters ${iters}"
+              node js/fuzz.mjs --wasm "$wasm" --seed "$seed" --iters "$iters" 2>&1 | tee "$log"
+              rc=${PIPESTATUS[0]}
+              echo "::endgroup::"
+              if [ "$rc" -ne 0 ]; then
+                status=1
+                echo "::error::fuzz failed (opt=${level} seed=${seed} iters=${iters} rc=${rc})"
+                excerpt="$(sed -n '/^FUZZ /,$p' "$log")"
+                if [ -z "$excerpt" ]; then
+                  excerpt="$(tail -n 80 "$log")"
+                fi
+                excerpt="$(printf '%s\n' "$excerpt" | head -c 4096)"
+                {
+                  echo ""
+                  echo "### Failure: opt=${level} seed=${seed} iters=${iters}"
+                  echo ""
+                  echo '~~~~'
+                  printf '%s\n' "$excerpt"
+                  echo '~~~~'
+                } >> "$summary"
+                grep '^replay command:' "$log" | while IFS= read -r line; do
+                  echo "::error::${line}"
+                done
+              fi
+            done
+          done
+          if [ "$status" -eq 0 ]; then
+            echo "" >> "$summary"
+            echo "All fuzz runs passed." >> "$summary"
+          fi
+          exit "$status"
