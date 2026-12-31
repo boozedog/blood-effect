@@ -70,6 +70,16 @@ pub enum Op {
     StrIncludes
     StrTrim
     StrSplit
+    RefNew
+    RefGet
+    RefSet
+    RefUpdate
+    FiberFork
+    FiberJoin
+    FiberInterrupt
+    Race
+    Timeout
+    Sleep
     Halt
 }
 
@@ -383,6 +393,67 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                             }
                         }
                         .None => return .Err(invalid_program("FOR_EACH target out of bounds"))
+                    }
+                }
+                .RefNew | .RefGet => {
+                    if !a_ok || !b_ok {
+                        return .Err(invalid_program("REF_NEW/REF_GET operand out of bounds"))
+                    }
+                }
+                .RefSet => {
+                    if !a_ok || !b_ok {
+                        return .Err(invalid_program("REF_SET operand out of bounds"))
+                    }
+                }
+                .RefUpdate => {
+                    if !a_ok || !b_ok || !c_ok || !imm_fn {
+                        return .Err(invalid_program("REF_UPDATE operand out of bounds"))
+                    }
+                    match p.functions.get_cloned(inst.imm.to_u64()) {
+                        .Some(callee) => {
+                            if callee.param_count != 2 {
+                                return .Err(invalid_program("REF_UPDATE callback function must take two parameters"))
+                            }
+                        }
+                        .None => return .Err(invalid_program("REF_UPDATE target out of bounds"))
+                    }
+                }
+                .FiberFork => {
+                    if !a_ok || !b_ok || !imm_fn {
+                        return .Err(invalid_program("FIBER_FORK operand out of bounds"))
+                    }
+                    match p.functions.get_cloned(inst.imm.to_u64()) {
+                        .Some(callee) => {
+                            if callee.param_count != 1 {
+                                return .Err(invalid_program("FIBER_FORK function must take one parameter"))
+                            }
+                        }
+                        .None => return .Err(invalid_program("FIBER_FORK target out of bounds"))
+                    }
+                }
+                .FiberJoin => {
+                    if !a_ok || !b_ok {
+                        return .Err(invalid_program("FIBER_JOIN operand out of bounds"))
+                    }
+                }
+                .FiberInterrupt => {
+                    if !a_ok {
+                        return .Err(invalid_program("FIBER_INTERRUPT operand out of bounds"))
+                    }
+                }
+                .Race => {
+                    if !a_ok || !b_ok {
+                        return .Err(invalid_program("RACE operand out of bounds"))
+                    }
+                }
+                .Timeout => {
+                    if !a_ok || !b_ok || !c_ok {
+                        return .Err(invalid_program("TIMEOUT operand out of bounds"))
+                    }
+                }
+                .Sleep => {
+                    if !a_ok {
+                        return .Err(invalid_program("SLEEP operand out of bounds"))
                     }
                 }
                 .Halt => {}

@@ -26,6 +26,7 @@ priv struct LiftTask {
     captures: Vec<CaptureSpec>
     param_count: u16
     is_effect: bool
+    is_ref_update: bool
 }
 
 priv struct Compiler {
@@ -575,6 +576,30 @@ priv fn scan_effect_refs(
                 scan_expr_refs(ast, e.concurrency_expr, mut used, mut declared, depth + 1)?
             }
         }
+        .RefMake | .RefGet | .FiberJoin | .FiberInterrupt | .Sleep => {
+            scan_expr_refs(ast, e.expr, mut used, mut declared, depth + 1)?
+        }
+        .RefSet => {
+            scan_expr_refs(ast, e.expr, mut used, mut declared, depth + 1)?
+            scan_expr_refs(ast, e.expr2, mut used, mut declared, depth + 1)?
+        }
+        .RefUpdate => {
+            scan_expr_refs(ast, e.expr, mut used, mut declared, depth + 1)?
+            if e.second_kind == SecondKind.Callback {
+                scan_callback_refs(ast, e.second_idx, mut used, mut declared, depth + 1)?
+            }
+        }
+        .FiberFork => {
+            scan_effect_refs(ast, e.first_effect, mut used, mut declared, depth + 1)?
+        }
+        .Race => {
+            scan_effect_refs(ast, e.first_effect, mut used, mut declared, depth + 1)?
+            scan_effect_refs(ast, e.second_effect, mut used, mut declared, depth + 1)?
+        }
+        .Timeout => {
+            scan_effect_refs(ast, e.first_effect, mut used, mut declared, depth + 1)?
+            scan_expr_refs(ast, e.expr, mut used, mut declared, depth + 1)?
+        }
     }
     .Ok(())
 }
@@ -1097,6 +1122,7 @@ priv fn compile_array_callback(
         captures: caps.clone()
         param_count: 3
         is_effect: false
+        is_ref_update: false
     })
     let dst = c.alloc_reg()?
     let _ = c.emit(Inst { op: opcode, a: dst, b: base_reg, c: env_reg, imm: fn_id })
@@ -1178,6 +1204,7 @@ priv fn compile_all_effect(
             captures: caps.clone()
             param_count: 1
             is_effect: true
+            is_ref_update: false
         })
         i += 1
     }
@@ -1241,6 +1268,7 @@ priv fn compile_for_each_effect(
         captures: caps.clone()
         param_count: 3
         is_effect: false
+        is_ref_update: false
     })
     if e.has_concurrency && expr_is_literal_one(ast, e.concurrency_expr) {
         let dst = c.alloc_reg()?
@@ -1362,6 +1390,68 @@ priv fn compile_effect_inner(
         }
     }
     compile_effect_node(mut c, ast, e)
+}
+
+priv fn reject_effect_assign(
+    ast: ProgramAst,
+    effect_idx: u32,
+    captures: Vec<CaptureSpec>,
+    label: str,
+    hint: str,
+) -> Result<(), Diagnostic> {
+    match find_capture_assign_in_effect(ast, effect_idx, captures, 0)? {
+        .Some(span) => .Err(diag(
+            .UnsupportedSyntax,
+            "cannot reassign outer variable inside ${label}",
+            hint,
+            span,
+        ))
+        .None => .Ok(())
+    }
+}
+
+priv fn reject_callback_assign(
+    ast: ProgramAst,
+    cb_idx: u32,
+    captures: Vec<CaptureSpec>,
+    label: str,
+    hint: str,
+) -> Result<(), Diagnostic> {
+    match find_capture_assign_in_callback(ast, cb_idx, captures, 0)? {
+        .Some(span) => .Err(diag(
+            .UnsupportedSyntax,
+            "cannot reassign outer variable inside ${label}",
+            hint,
+            span,
+        ))
+        .None => .Ok(())
+    }
+}
+
+priv fn lift_effect_fn(
+    mut c: Compiler,
+    ast: ProgramAst,
+    effect_idx: u32,
+    caps: Vec<CaptureSpec>,
+) -> Result<(u32, u16), Diagnostic> {
+    let fn_id = c.functions.len().to_u32()
+    c.functions.push(FuncMeta {
+        entry_pc: 0
+        reg_count: 0
+        param_count: 1
+        max_handler_depth: 0
+    })
+    let env_reg = build_capture_env(mut c, ast, caps)?
+    c.lift_tasks.push(LiftTask {
+        fn_id
+        callback_idx: 0
+        effect_idx
+        captures: caps.clone()
+        param_count: 1
+        is_effect: true
+        is_ref_update: false
+    })
+    .Ok((fn_id, env_reg))
 }
 
 priv fn compile_effect_node(
@@ -1585,6 +1675,186 @@ priv fn compile_effect_node(
         }
         .All => compile_all_effect(mut c, ast, e),
         .ForEach => compile_for_each_effect(mut c, ast, e),
+        .RefMake => {
+            let init_reg = compile_expr(mut c, ast, e.expr)?
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .RefNew, a: dst, b: init_reg, c: 0, imm: 0 })
+            .Ok(dst)
+        }
+        .RefGet => {
+            let ref_reg = compile_expr(mut c, ast, e.expr)?
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .RefGet, a: dst, b: ref_reg, c: 0, imm: 0 })
+            .Ok(dst)
+        }
+        .RefSet => {
+            let ref_reg = compile_expr(mut c, ast, e.expr)?
+            let value_reg = compile_expr(mut c, ast, e.expr2)?
+            let _ = c.emit(Inst { op: .RefSet, a: ref_reg, b: value_reg, c: 0, imm: 0 })
+            .Ok(c.load_const(Value.Unit)?)
+        }
+        .RefUpdate => {
+            if e.second_kind != SecondKind.Callback {
+                return .Err(diag(
+                    .InvalidProgram,
+                    "Ref.update requires a callback",
+                    "callback operand is missing",
+                    e.span,
+                ))
+            }
+            let ref_reg = compile_expr(mut c, ast, e.expr)?
+            let cb_idx = e.second_idx
+            let caps = collect_captures(c, ast, cb_idx)?
+            reject_callback_assign(
+                ast,
+                cb_idx,
+                caps,
+                "Ref.update",
+                "compute the new value and return it from the callback",
+            )?
+            let fn_id = c.functions.len().to_u32()
+            c.functions.push(FuncMeta {
+                entry_pc: 0
+                reg_count: 0
+                param_count: 2
+                max_handler_depth: 0
+            })
+            let env_reg = build_capture_env(mut c, ast, caps)?
+            c.lift_tasks.push(LiftTask {
+                fn_id
+                callback_idx: cb_idx
+                effect_idx: 0
+                captures: caps.clone()
+                param_count: 2
+                is_effect: false
+                is_ref_update: true
+            })
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .RefUpdate
+                a: dst
+                b: ref_reg
+                c: env_reg
+                imm: fn_id
+            })
+            .Ok(dst)
+        }
+        .FiberFork => {
+            let caps = collect_effect_captures(c, ast, e.first_effect)?
+            reject_effect_assign(
+                ast,
+                e.first_effect,
+                caps,
+                "Fiber.fork",
+                "forked effects capture outer locals by value",
+            )?
+            let lifted = lift_effect_fn(mut c, ast, e.first_effect, caps)?
+            let fn_id = lifted.0
+            let env_reg = lifted.1
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .FiberFork
+                a: dst
+                b: env_reg
+                c: 0
+                imm: fn_id
+            })
+            .Ok(dst)
+        }
+        .FiberJoin => {
+            let fiber_reg = compile_expr(mut c, ast, e.expr)?
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .FiberJoin, a: dst, b: fiber_reg, c: 0, imm: 0 })
+            .Ok(dst)
+        }
+        .FiberInterrupt => {
+            let fiber_reg = compile_expr(mut c, ast, e.expr)?
+            let _ = c.emit(Inst { op: .FiberInterrupt, a: fiber_reg, b: 0, c: 0, imm: 0 })
+            .Ok(c.load_const(Value.Unit)?)
+        }
+        .Race => {
+            let caps_a = collect_effect_captures(c, ast, e.first_effect)?
+            reject_effect_assign(
+                ast,
+                e.first_effect,
+                caps_a,
+                "Effect.race",
+                "racing effects capture outer locals by value",
+            )?
+            let caps_b = collect_effect_captures(c, ast, e.second_effect)?
+            reject_effect_assign(
+                ast,
+                e.second_effect,
+                caps_b,
+                "Effect.race",
+                "racing effects capture outer locals by value",
+            )?
+            let lifted_a = lift_effect_fn(mut c, ast, e.first_effect, caps_a)?
+            let fn_a = lifted_a.0
+            let env_a = lifted_a.1
+            let lifted_b = lift_effect_fn(mut c, ast, e.second_effect, caps_b)?
+            let fn_b = lifted_b.0
+            let env_b = lifted_b.1
+            let fibers_reg = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .ArrNew, a: fibers_reg, b: 0, c: 0, imm: 0 })
+            let fiber_a = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .FiberFork
+                a: fiber_a
+                b: env_a
+                c: 0
+                imm: fn_a
+            })
+            let _ = c.emit(Inst { op: .ArrPush, a: fibers_reg, b: fiber_a, c: 0, imm: 0 })
+            let fiber_b = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .FiberFork
+                a: fiber_b
+                b: env_b
+                c: 0
+                imm: fn_b
+            })
+            let _ = c.emit(Inst { op: .ArrPush, a: fibers_reg, b: fiber_b, c: 0, imm: 0 })
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .Race, a: dst, b: fibers_reg, c: 0, imm: 0 })
+            .Ok(dst)
+        }
+        .Timeout => {
+            let caps = collect_effect_captures(c, ast, e.first_effect)?
+            reject_effect_assign(
+                ast,
+                e.first_effect,
+                caps,
+                "Effect.timeout",
+                "timed effects capture outer locals by value",
+            )?
+            let lifted = lift_effect_fn(mut c, ast, e.first_effect, caps)?
+            let fn_id = lifted.0
+            let env_reg = lifted.1
+            let duration_reg = compile_expr(mut c, ast, e.expr)?
+            let fiber_reg = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .FiberFork
+                a: fiber_reg
+                b: env_reg
+                c: 0
+                imm: fn_id
+            })
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .Timeout
+                a: dst
+                b: fiber_reg
+                c: duration_reg
+                imm: 0
+            })
+            .Ok(dst)
+        }
+        .Sleep => {
+            let ms_reg = compile_expr(mut c, ast, e.expr)?
+            let _ = c.emit(Inst { op: .Sleep, a: ms_reg, b: 0, c: 0, imm: 0 })
+            .Ok(c.load_const(Value.Unit)?)
+        }
     }
 }
 
@@ -1892,8 +2162,9 @@ priv fn compile_lifted_body(
             mutable: false
         })
     }
+    let env_slot: u16 = if task.is_ref_update { 1 } else { 2 }
     let env_reg = c.alloc_reg()?
-    let _ = c.emit(Inst { op: .Move, a: env_reg, b: 2, c: 0, imm: 0 })
+    let _ = c.emit(Inst { op: .Move, a: env_reg, b: env_slot, c: 0, imm: 0 })
     let ci: u64 = 0
     while ci < task.captures.len() {
         let spec = match task.captures.get_cloned(ci) {
@@ -2103,11 +2374,32 @@ priv fn find_capture_assign_in_effect(
                 .Ok(.None)
             }
         }
+        .RefUpdate => {
+            if e.second_kind == SecondKind.Callback {
+                find_capture_assign_in_callback(ast, e.second_idx, captures, depth + 1)
+            } else {
+                .Ok(.None)
+            }
+        }
+        .FiberFork => find_capture_assign_in_effect(ast, e.first_effect, captures, depth + 1),
+        .Race => {
+            match find_capture_assign_in_effect(ast, e.first_effect, captures, depth + 1)? {
+                .Some(sp) => .Ok(.Some(sp))
+                .None => find_capture_assign_in_effect(ast, e.second_effect, captures, depth + 1)
+            }
+        }
+        .Timeout => find_capture_assign_in_effect(ast, e.first_effect, captures, depth + 1),
         .Succeed
         | .Fail
         | .ConsoleLog
         | .ClockNow
-        | .ToolCall => .Ok(.None),
+        | .ToolCall
+        | .RefMake
+        | .RefGet
+        | .RefSet
+        | .FiberJoin
+        | .FiberInterrupt
+        | .Sleep => .Ok(.None),
     }
 }
 
@@ -2185,6 +2477,7 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
                 captures: Vec.new()
                 param_count: 1
                 is_effect: false
+                is_ref_update: false
             }
         }
         let entry_pc = c.code.len().to_u32()
@@ -2294,6 +2587,8 @@ test "compile_m1 rejects an unbound local identifier with E_SYNTAX" {
         second_idx: 0
         concurrency_expr: 0
         has_concurrency: false
+        expr2: 0
+        second_effect: 0
     })
     let entry = match effects.get_cloned(0) {
         .Some(e) => e
@@ -2310,6 +2605,8 @@ test "compile_m1 rejects an unbound local identifier with E_SYNTAX" {
             second_idx: 0
             concurrency_expr: 0
             has_concurrency: false
+            expr2: 0
+            second_effect: 0
         }
     }
     let ast = ProgramAst {
@@ -2317,6 +2614,8 @@ test "compile_m1 rejects an unbound local identifier with E_SYNTAX" {
         tools: Vec.new()
         imported_console: false
         imported_clock: false
+        imported_ref: false
+        imported_fiber: false
         imported_tools: Vec.new()
         has_export_default: false
         entry_effect: entry
@@ -2387,12 +2686,16 @@ test "compile_m1 rejects programs exceeding maximum register count" {
         second_idx: 0
         concurrency_expr: 0
         has_concurrency: false
+        expr2: 0
+        second_effect: 0
     }
     let ast = ProgramAst {
         services: Vec.new()
         tools: Vec.new()
         imported_console: false
         imported_clock: false
+        imported_ref: false
+        imported_fiber: false
         imported_tools: Vec.new()
         has_export_default: false
         entry_effect: entry

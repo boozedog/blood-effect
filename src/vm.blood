@@ -105,6 +105,33 @@ struct JobSpec {
     job_arr: u32
 }
 
+@repr(u8)
+@derive(Copy, Eq)
+priv enum WaitKind {
+    None
+    Join
+    Race
+    Timeout
+}
+
+priv struct RaceGroup {
+    active: bool
+    parent: u32
+    handles: Vec<u32>
+    count: u32
+    dst: u16
+    terminal_count: u32
+    has_fail: bool
+    fail_pos: u32
+    fail_payload: Value
+}
+
+@derive(Copy)
+priv struct RefUpdateState {
+    ref_idx: u32
+    frame_depth: u32
+}
+
 struct Fiber {
     state: FiberState
     fn_id: u32
@@ -122,11 +149,21 @@ struct Fiber {
     pending_tool_id: u32
     pending_args: Value
     await_group: i64
+    owner_group: i64
     job_index: u32
     result: Value
     error_pending: bool
     interrupted: bool
     resume_failure: Option<Value>
+    wake_at: u64
+    wait_kind: WaitKind
+    waiting_on: u32
+    waiting_dst: u16
+    race_gid: i64
+    timeout_deadline: u64
+    timeout_has_deadline: bool
+    joiners: Vec<u32>
+    ref_updates: Vec<RefUpdateState>
 }
 
 /// Result of one `step` or `resume_tools` call. `logs` is the delta since the
@@ -158,6 +195,10 @@ pub struct StrArena {
 
 pub struct ErrorArena {
     pub entries: Vec<Value>
+}
+
+pub struct RefArena {
+    pub cells: Vec<Value>
 }
 
 @derive(Copy)
@@ -214,6 +255,7 @@ priv struct Frame {
     reg_count: u16
     handler_base: u32
     sync_cb: bool
+    ref_update: bool
 }
 
 /// Single-fiber M1 VM. All variable-size guest data is held in flat arenas.
@@ -221,6 +263,7 @@ pub struct Vm {
     pub program: Program
     pub strings: StrArena
     pub errors: ErrorArena
+    pub refs: RefArena
     pub arrays: ArrayArena
     pub objects: ObjectArena
     pub array_ops: Vec<ArrayOpState>
@@ -243,6 +286,8 @@ pub struct Vm {
     pub service_kinds: Vec<u8>
     fibers: Vec<Fiber>
     groups: Vec<AwaitGroup>
+    race_groups: Vec<RaceGroup>
+    ref_updates: Vec<RefUpdateState>
     pub live_fibers: u32
     active_fiber: u32
 }
@@ -346,6 +391,7 @@ pub fn Vm.new(program: Program) -> Vm {
         program: program.clone()
         strings: StrArena { bytes, spans }
         errors: ErrorArena { entries: Vec.new() }
+        refs: RefArena { cells: Vec.new() }
         arrays: ArrayArena { elems: Vec.new(), spans: Vec.new() }
         objects: ObjectArena { entries: Vec.new(), spans: Vec.new() }
         array_ops: Vec.new()
@@ -368,6 +414,8 @@ pub fn Vm.new(program: Program) -> Vm {
         service_kinds
         fibers: Vec.new()
         groups: Vec.new()
+        race_groups: Vec.new()
+        ref_updates: Vec.new()
         live_fibers: 0
         active_fiber: std.u32.MAX
     }
@@ -967,8 +1015,8 @@ priv fn append_value_to_string(
             .Ok(())
         }
         .Object { .. } => builder_push_str(mut b, budget.max_bytes, "[object Object]"),
-        .Ref { .. } => builder_push_str(mut b, budget.max_bytes, "[object Object]"),
-        .Fiber { .. } => builder_push_str(mut b, budget.max_bytes, "[object Object]"),
+        .Ref { .. } => builder_push_str(mut b, budget.max_bytes, "[object Ref]"),
+        .Fiber { .. } => builder_push_str(mut b, budget.max_bytes, "[object Fiber]"),
         .Error { .. } => builder_push_str(mut b, budget.max_bytes, "[object Object]")
     }
 }
@@ -1407,6 +1455,19 @@ priv fn dispatch_failure(mut vm: Vm, payload: Value) -> Option<u32> {
                     .None => {}
                 }
             }
+            let clean_refs = true
+            while clean_refs && vm.ref_updates.len() > 0 {
+                let n = vm.ref_updates.len()
+                let st = match vm.ref_updates.get_cloned(n - 1) {
+                    .Some(st) => st
+                    .None => RefUpdateState { ref_idx: 0, frame_depth: std.u32.MAX }
+                }
+                if st.frame_depth.to_u64() > target_depth {
+                    vm.ref_updates.truncate(n - 1)
+                } else {
+                    clean_refs = false
+                }
+            }
             let clean_ops = true
             while clean_ops && vm.array_ops.len() > 0 {
                 let n = vm.array_ops.len()
@@ -1464,14 +1525,89 @@ priv fn limit_status(mut vm: Vm, kind: LimitKind) -> VmStatus {
     VmStatus.LimitExceeded { limit: kind, logs: take_logs(mut vm) }
 }
 
+@derive(Copy)
+priv struct WireCheck {
+    nodes_left: u32
+}
+
+priv fn value_has_internal(
+    vm: Vm,
+    v: Value,
+    depth: u32,
+    mut budget: WireCheck,
+) -> bool {
+    if depth > 128 || budget.nodes_left == 0 {
+        return false
+    }
+    budget.nodes_left -= 1
+    match v {
+        .Ref { .. } | .Fiber { .. } => true,
+        .Error { idx } => match vm.errors.entries.get_cloned(idx.to_u64()) {
+            .Some(inner) => value_has_internal(vm, inner, depth + 1, mut budget),
+            .None => false
+        },
+        .Array { idx } => {
+            let sp = match vm.arrays.spans.get_cloned(idx.to_u64()) {
+                .Some(sp) => sp
+                .None => return false
+            }
+            let i: u64 = 0
+            while i < sp.len.to_u64() {
+                let elem = match vm.arrays.elems.get_cloned(sp.off.to_u64() + i) {
+                    .Some(e) => e
+                    .None => Value.Unit
+                }
+                if value_has_internal(vm, elem, depth + 1, mut budget) {
+                    return true
+                }
+                i += 1
+            }
+            false
+        }
+        .Object { idx } => {
+            let total = match vm.object_len(idx) {
+                .Some(n) => n
+                .None => return false
+            }
+            let i: u32 = 0
+            while i < total {
+                match vm.object_entry(idx, i) {
+                    .Some(e) => {
+                        if value_has_internal(vm, e.value, depth + 1, mut budget) {
+                            return true
+                        }
+                    }
+                    .None => {}
+                }
+                i += 1
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn finish_done(mut vm: Vm, value: Value) -> VmStatus {
+    if value_has_internal(vm, value, 0, mut WireCheck { nodes_left: 100_000 }) {
+        match make_runtime_error(mut vm, "TypeError: Ref and Fiber values cannot cross the host boundary") {
+            .Ok(err) => return finish_failed(mut vm, err)
+            .Err(kind) => return limit_status(mut vm, kind)
+        }
+    }
     vm.state = VmState.Done
     VmStatus.Done { value, logs: take_logs(mut vm) }
 }
 
 priv fn finish_failed(mut vm: Vm, error: Value) -> VmStatus {
+    let final_error = error
+    if value_has_internal(vm, error, 0, mut WireCheck { nodes_left: 100_000 }) {
+        match make_runtime_error(mut vm, "TypeError: Ref and Fiber values cannot cross the host boundary") {
+            .Ok(err) => final_error = err
+            .Err(kind) => return limit_status(mut vm, kind)
+        }
+    }
     vm.state = VmState.Failed
-    VmStatus.Failed { error, logs: take_logs(mut vm) }
+    VmStatus.Failed { error: final_error, logs: take_logs(mut vm) }
 }
 
 priv fn slice_done(value: Value) -> VmStatus {
@@ -1669,6 +1805,7 @@ priv fn spawn_job(
         reg_count: callee.reg_count
         handler_base: 0
         sync_cb: false
+        ref_update: false
     })
     if vm.fibers.len() >= std.u32.MAX.to_u64() {
         return .Err(OpFail.Limit { kind: .Memory })
@@ -1691,11 +1828,21 @@ priv fn spawn_job(
         pending_tool_id: 0
         pending_args: Value.Unit
         await_group: -1
+        owner_group: group_id.to_i64()
         job_index
         result: Value.Unit
         error_pending: false
         interrupted: false
         resume_failure: .None
+        wake_at: 0
+        wait_kind: .None
+        waiting_on: std.u32.MAX
+        waiting_dst: 0
+        race_gid: -1
+        timeout_deadline: 0
+        timeout_has_deadline: false
+        joiners: Vec.new()
+        ref_updates: Vec.new()
     })
     vm.live_fibers += 1
     {
@@ -1758,69 +1905,582 @@ priv fn spawn_initial_jobs(
     .Ok(())
 }
 
-priv fn interrupt_fiber(mut vm: Vm, idx: u32) {
-    let i = idx.to_u64()
-    if i >= vm.fibers.len() {
+priv fn alloc_race_group(mut vm: Vm, move group: RaceGroup) -> Result<u32, LimitKind> {
+    let handle_cost = match try { group.handles.len().checked_mul(4u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    let race_cost = match try { handle_cost.checked_add(64u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    charge_memory(mut vm, race_cost)?
+    let i: u64 = 0
+    while i < vm.race_groups.len() {
+        let inactive = match vm.race_groups.get_view(i) {
+            .Some(g) => !g.active
+            .None => false
+        }
+        if inactive {
+            let view = std.Vec.view_of_mut(mut vm.race_groups)
+            view[i] = group
+            return .Ok(i.to_u32())
+        }
+        i += 1
+    }
+    let idx = vm.race_groups.len().to_u32()
+    vm.race_groups.push(group)
+    .Ok(idx)
+}
+
+priv fn get_race_group(vm: Vm, gid: u32) -> Option<RaceGroup> {
+    vm.race_groups.get_cloned(gid.to_u64())
+}
+
+priv fn set_race_group(mut vm: Vm, gid: u32, move group: RaceGroup) {
+    let i = gid.to_u64()
+    if i < vm.race_groups.len() {
+        let view = std.Vec.view_of_mut(mut vm.race_groups)
+        view[i] = group
+    }
+}
+
+priv fn deactivate_race_group(mut vm: Vm, gid: u32) {
+    match get_race_group(vm, gid) {
+        .Some(g) => {
+            let mut_g = g
+            mut_g.active = false
+            set_race_group(mut vm, gid, mut_g)
+        }
+        .None => {}
+    }
+}
+
+priv fn interrupt_payload(mut vm: Vm) -> Result<Value, LimitKind> {
+    make_runtime_error(mut vm, "InterruptError: interrupted")
+}
+
+priv fn timeout_payload(mut vm: Vm) -> Result<Value, LimitKind> {
+    make_runtime_error(mut vm, "TimeoutError: timeout")
+}
+
+priv fn time_add_saturating(a: u64, b: u64) -> u64 {
+    let cap = std.i64.MAX.to_u64()
+    if a >= cap || b >= cap - a {
+        cap
+    } else {
+        a + b
+    }
+}
+
+priv fn duration_ms(v: Value) -> Result<u64, OpFail> {
+    match v {
+        .Int { value } => {
+            if value <= 0 {
+                .Ok(0)
+            } else {
+                .Ok(value.to_u64())
+            }
+        }
+        .Float { value } => {
+            if std.f64.is_nan(value) || std.f64.is_infinite(value) {
+                return .Err(OpFail.Type { message: "TypeError: duration must be a finite number" })
+            }
+            if value <= 0.0 {
+                return .Ok(0)
+            }
+            if value > 9007199254740991.0 {
+                .Ok(9007199254740991u64)
+            } else {
+                .Ok(std.f64.trunc(value).to_u64())
+            }
+        }
+        _ => .Err(OpFail.Type { message: "TypeError: duration must be a number" }),
+    }
+}
+
+priv fn in_sync_callback(vm: Vm) -> bool {
+    if vm.ref_updates.len() > 0 {
+        return true
+    }
+    has_sync_array_callback(vm)
+}
+
+priv fn clear_fiber_wait(mut vm: Vm, fi: u64) {
+    if fi < vm.fibers.len() {
+        let fview = std.Vec.view_of_mut(mut vm.fibers)
+        fview[fi].wait_kind = .None
+        fview[fi].waiting_on = std.u32.MAX
+        fview[fi].waiting_dst = 0
+        fview[fi].race_gid = -1
+        fview[fi].timeout_deadline = 0
+        fview[fi].timeout_has_deadline = false
+        fview[fi].wake_at = 0
+    }
+}
+
+priv fn add_joiner(mut vm: Vm, target_idx: u32, joiner_idx: u32) {
+    let ti = target_idx.to_u64()
+    if ti >= vm.fibers.len() {
         return
     }
-    let state = {
-        let fview = std.Vec.view_of(vm.fibers)
-        fview[i].state
+    let fview = std.Vec.view_of_mut(mut vm.fibers)
+    let n = fview[ti].joiners.len()
+    let seen = false
+    let j: u64 = 0
+    while j < n {
+        match fview[ti].joiners.get_cloned(j) {
+            .Some(v) => if v == joiner_idx { seen = true }
+            .None => {}
+        }
+        j += 1
     }
-    if !fiber_state_live(state) {
+    if !seen {
+        fview[ti].joiners.push(joiner_idx)
+    }
+}
+
+priv fn wake_joiners(mut vm: Vm, target_idx: u32, done: bool, payload: Value) {
+    let ti = target_idx.to_u64()
+    if ti >= vm.fibers.len() {
         return
     }
-    let kids = {
+    let joiners = {
         let fview = std.Vec.view_of(vm.fibers)
-        fview[i].children.clone()
-    }
-    let k = kids.len()
-    while k > 0 {
-        let kid = match kids.get_cloned(k - 1) {
-            .Some(v) => v
-            .None => std.u32.MAX
-        }
-        if kid != std.u32.MAX {
-            interrupt_fiber(mut vm, kid)
-        }
-        k -= 1
-    }
-    let ag = {
-        let fview = std.Vec.view_of(vm.fibers)
-        fview[i].await_group
-    }
-    if idx == vm.active_fiber {
-        vm.regs.clear()
-        vm.frames.clear()
-        vm.handlers.clear()
-        vm.array_ops.clear()
-        vm.pending_error = .None
-        vm.frame_base = 0
-        vm.pc = 0
-        vm.active_fiber = std.u32.MAX
+        fview[ti].joiners.clone()
     }
     {
         let fview = std.Vec.view_of_mut(mut vm.fibers)
-        fview[i].state = .Interrupted
-        fview[i].interrupted = true
-        fview[i].pending_call_id = 0
-        fview[i].pending_dst = 0
-        fview[i].pending_tool_id = 0
-        fview[i].pending_args = Value.Unit
-        fview[i].resume_failure = .None
-        fview[i].pending_error = .None
-        fview[i].regs.clear()
-        fview[i].frames.clear()
-        fview[i].handlers.clear()
-        fview[i].array_ops.clear()
-        fview[i].await_group = -1
+        fview[ti].joiners.clear()
     }
-    if ag >= 0 {
-        deactivate_group(mut vm, ag.to_u32())
+    let j: u64 = 0
+    while j < joiners.len() {
+        let joiner = match joiners.get_cloned(j) {
+            .Some(v) => v
+            .None => std.u32.MAX
+        }
+        if joiner != std.u32.MAX {
+            let ji = joiner.to_u64()
+            if ji < vm.fibers.len() {
+                let mut_handle = false
+                {
+                    let fview = std.Vec.view_of(vm.fibers)
+                    let st = fview[ji].state
+                    let wk = fview[ji].wait_kind
+                    let wo = fview[ji].waiting_on
+                    mut_handle = st == FiberState.WaitingFiber
+                        && (wk == WaitKind.Join || wk == WaitKind.Timeout)
+                        && wo == target_idx
+                }
+                if mut_handle {
+                    if done {
+                        let base = {
+                            let fview = std.Vec.view_of(vm.fibers)
+                            fview[ji].frame_base
+                        }
+                        let dst = {
+                            let fview = std.Vec.view_of(vm.fibers)
+                            fview[ji].waiting_dst
+                        }
+                        fiber_write_reg(mut vm, joiner, base, dst, payload)
+                        {
+                            let fview = std.Vec.view_of_mut(mut vm.fibers)
+                            fview[ji].state = FiberState.Runnable
+                        }
+                    } else {
+                        let fview = std.Vec.view_of_mut(mut vm.fibers)
+                        fview[ji].state = FiberState.Runnable
+                        fview[ji].resume_failure = .Some(payload)
+                    }
+                    clear_fiber_wait(mut vm, ji)
+                }
+            }
+        }
+        j += 1
     }
-    if vm.live_fibers > 0 {
-        vm.live_fibers -= 1
+}
+
+priv fn notify_race_groups(
+    mut vm: Vm,
+    child_idx: u32,
+    done: bool,
+    payload: Value,
+) -> Result<(), LimitKind> {
+    let gid: u64 = 0
+    while gid < vm.race_groups.len() {
+        match get_race_group(vm, gid.to_u32()) {
+            .Some(g) => {
+                if g.active {
+                    let pos_found = Option<u32>.None
+                    let p: u32 = 0
+                    while p < g.count {
+                        match g.handles.get_cloned(p.to_u64()) {
+                            .Some(idx) => {
+                                if idx == child_idx {
+                                    match pos_found {
+                                        .None => pos_found = .Some(p)
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        p += 1
+                    }
+                    match pos_found {
+                        .None => {}
+                        .Some(pos) => {
+                            if done {
+                                let count = g.count
+                                let parent_u32 = g.parent
+                                let dst = g.dst
+                                let handles_snapshot = g.handles.clone()
+                                let mut_g = g
+                                mut_g.active = false
+                                set_race_group(mut vm, gid.to_u32(), mut_g)
+                                let mut_left = count
+                                while mut_left > 0 {
+                                    mut_left -= 1
+                                    if mut_left != pos {
+                                        match handles_snapshot.get_cloned(mut_left.to_u64()) {
+                                            .Some(idx) => match interrupt_fiber(mut vm, idx) {
+                                                .Ok(_) => {}
+                                                .Err(kind) => return .Err(kind)
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                }
+                                let parent = parent_u32.to_u64()
+                                if parent < vm.fibers.len() {
+                                    let base = {
+                                        let fview = std.Vec.view_of(vm.fibers)
+                                        fview[parent].frame_base
+                                    }
+                                    let waiting = {
+                                        let fview = std.Vec.view_of(vm.fibers)
+                                        fview[parent].state == FiberState.WaitingFiber
+                                            && fview[parent].wait_kind == WaitKind.Race
+                                            && fview[parent].race_gid == gid.to_i64()
+                                    }
+                                    if waiting {
+                                        fiber_write_reg(mut vm, parent_u32, base, dst, payload)
+                                        {
+                                            let fview = std.Vec.view_of_mut(mut vm.fibers)
+                                            fview[parent].state = FiberState.Runnable
+                                        }
+                                        clear_fiber_wait(mut vm, parent)
+                                    }
+                                }
+                            } else {
+                                let mut_g = g
+                                if mut_g.terminal_count < std.u32.MAX {
+                                    mut_g.terminal_count += 1
+                                }
+                                if !mut_g.has_fail || pos < mut_g.fail_pos {
+                                    mut_g.has_fail = true
+                                    mut_g.fail_pos = pos
+                                    mut_g.fail_payload = payload
+                                }
+                                if mut_g.terminal_count >= mut_g.count {
+                                    mut_g.active = false
+                                    let parent_u32 = mut_g.parent
+                                    let fail_payload = mut_g.fail_payload
+                                    set_race_group(mut vm, gid.to_u32(), mut_g)
+                                    let parent = parent_u32.to_u64()
+                                    if parent < vm.fibers.len() {
+                                        let waiting = {
+                                            let fview = std.Vec.view_of(vm.fibers)
+                                            fview[parent].state == FiberState.WaitingFiber
+                                                && fview[parent].wait_kind == WaitKind.Race
+                                                && fview[parent].race_gid == gid.to_i64()
+                                        }
+                                        if waiting {
+                                            let fview = std.Vec.view_of_mut(mut vm.fibers)
+                                            fview[parent].state = FiberState.Runnable
+                                            fview[parent].resume_failure = .Some(fail_payload)
+                                            clear_fiber_wait(mut vm, parent)
+                                        }
+                                    }
+                                } else {
+                                    set_race_group(mut vm, gid.to_u32(), mut_g)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        gid += 1
     }
+    .Ok(())
+}
+
+priv fn spawn_fork(
+    mut vm: Vm,
+    parent: u32,
+    fn_id: u32,
+    env: Value,
+) -> Result<u32, OpFail> {
+    if vm.live_fibers >= vm.limits.max_fibers {
+        return .Err(OpFail.Limit { kind: .Fibers })
+    }
+    let callee = match vm.program.functions.get_cloned(fn_id.to_u64()) {
+        .Some(f) => f
+        .None => return .Err(OpFail.Type { message: "TypeError: invalid fork target" })
+    }
+    if callee.param_count != 1 {
+        return .Err(OpFail.Type { message: "TypeError: fork target must take one parameter" })
+    }
+    let reg_count = callee.reg_count.to_u64()
+    let handler_cap = handler_prealloc_capacity(vm)
+    let handler_cost = match try { handler_cap.checked_mul(12u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+    }
+    let cost = match try { reg_count.checked_mul(mem_size_of_value())? } {
+        .Ok(v) => match try { v.checked_add(64u64)? } {
+            .Ok(v) => match try { v.checked_add(handler_cost)? } {
+                .Ok(v) => v
+                .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+            }
+            .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+        }
+        .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+    }
+    match charge_memory(mut vm, cost) {
+        .Ok(_) => {}
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    if vm.fibers.len() >= std.u32.MAX.to_u64() {
+        return .Err(OpFail.Limit { kind: .Memory })
+    }
+    let regs: Vec<Value> = Vec.with_capacity(reg_count)
+    let ri: u64 = 0
+    while ri < reg_count {
+        regs.push(Value.Unit)
+        ri += 1
+    }
+    if reg_count > 0 {
+        let rview = std.Vec.view_of_mut(mut regs)
+        rview[0] = env
+    }
+    let handlers: Vec<HandlerEntry> = Vec.with_capacity(handler_cap)
+    let frames: Vec<Frame> = Vec.with_capacity(1)
+    frames.push(Frame {
+        fn_id
+        ret_pc: 0
+        ret_dst: 0
+        base: 0
+        reg_count: callee.reg_count
+        handler_base: 0
+        sync_cb: false
+        ref_update: false
+    })
+    let idx = vm.fibers.len().to_u32()
+    vm.fibers.push(Fiber {
+        state: .Runnable
+        fn_id
+        parent: parent.to_i64()
+        children: Vec.new()
+        regs
+        frames
+        handlers
+        array_ops: Vec.new()
+        pending_error: .None
+        frame_base: 0
+        pc: callee.entry_pc
+        pending_call_id: 0
+        pending_dst: 0
+        pending_tool_id: 0
+        pending_args: Value.Unit
+        await_group: -1
+        owner_group: -1
+        job_index: 0
+        result: Value.Unit
+        error_pending: false
+        interrupted: false
+        resume_failure: .None
+        wake_at: 0
+        wait_kind: .None
+        waiting_on: std.u32.MAX
+        waiting_dst: 0
+        race_gid: -1
+        timeout_deadline: 0
+        timeout_has_deadline: false
+        joiners: Vec.new()
+        ref_updates: Vec.new()
+    })
+    vm.live_fibers += 1
+    {
+        let fview = std.Vec.view_of_mut(mut vm.fibers)
+        let pi = parent.to_u64()
+        if pi < fview.len() {
+            fview[pi].children.push(idx)
+        }
+    }
+    .Ok(idx)
+}
+
+priv fn fiber_has_live_joiner(vm: Vm, target_idx: u32) -> bool {
+    let ti = target_idx.to_u64()
+    if ti >= vm.fibers.len() {
+        return false
+    }
+    let fview = std.Vec.view_of(vm.fibers)
+    let joiners = fview[ti].joiners
+    let j: u64 = 0
+    while j < joiners.len() {
+        match joiners.get_cloned(j) {
+            .Some(joiner) => {
+                let ji = joiner.to_u64()
+                if ji < vm.fibers.len() {
+                    let st = fview[ji].state
+                    let wk = fview[ji].wait_kind
+                    let wo = fview[ji].waiting_on
+                    if st == FiberState.WaitingFiber
+                        && (wk == WaitKind.Join || wk == WaitKind.Timeout)
+                        && wo == target_idx
+                    {
+                        return true
+                    }
+                }
+            }
+            .None => {}
+        }
+        j += 1
+    }
+    false
+}
+
+priv fn race_has_fiber(vm: Vm, idx: u32) -> bool {
+    let rview = std.Vec.view_of(vm.race_groups)
+    let gi: u64 = 0
+    while gi < rview.len() {
+        let g = rview[gi]
+        if g.active {
+            let h: u64 = 0
+            while h < g.handles.len() {
+                match g.handles.get_cloned(h) {
+                    .Some(fi) => {
+                        if fi == idx {
+                            return true
+                        }
+                    }
+                    .None => {}
+                }
+                h += 1
+            }
+        }
+        gi += 1
+    }
+    false
+}
+
+priv fn interrupt_fiber(mut vm: Vm, root_idx: u32) -> Result<(), LimitKind> {
+    let work: Vec<u32> = Vec.new()
+    work.push(root_idx)
+    let w: u64 = 0
+    while w < work.len() {
+        let idx = match work.get_cloned(w) {
+            .Some(v) => v
+            .None => std.u32.MAX
+        }
+        w += 1
+        let i = idx.to_u64()
+        if i >= vm.fibers.len() {
+            continue
+        }
+        let state = {
+            let fview = std.Vec.view_of(vm.fibers)
+            fview[i].state
+        }
+        if !fiber_state_live(state) {
+            continue
+        }
+        let kids = {
+            let fview = std.Vec.view_of(vm.fibers)
+            fview[i].children.clone()
+        }
+        let ag = {
+            let fview = std.Vec.view_of(vm.fibers)
+            fview[i].await_group
+        }
+        let rg = {
+            let fview = std.Vec.view_of(vm.fibers)
+            fview[i].race_gid
+        }
+        if ag >= 0 {
+            deactivate_group(mut vm, ag.to_u32())
+        }
+        if rg >= 0 {
+            deactivate_race_group(mut vm, rg.to_u32())
+        }
+        clear_fiber_wait(mut vm, i)
+        {
+            let fview = std.Vec.view_of_mut(mut vm.fibers)
+            fview[i].state = FiberState.Interrupted
+            fview[i].interrupted = true
+            fview[i].await_group = -1
+        }
+        let k = kids.len()
+        while k > 0 {
+            k -= 1
+            match kids.get_cloned(k) {
+                .Some(kid) => work.push(kid)
+                .None => {}
+            }
+        }
+        if idx == vm.active_fiber {
+            vm.regs.clear()
+            vm.frames.clear()
+            vm.handlers.clear()
+            vm.array_ops.clear()
+            vm.ref_updates.clear()
+            vm.pending_error = .None
+            vm.frame_base = 0
+            vm.pc = 0
+            vm.active_fiber = std.u32.MAX
+        }
+        {
+            let fview = std.Vec.view_of_mut(mut vm.fibers)
+            fview[i].pending_call_id = 0
+            fview[i].pending_dst = 0
+            fview[i].pending_tool_id = 0
+            fview[i].pending_args = Value.Unit
+            fview[i].resume_failure = .None
+            fview[i].pending_error = .None
+            fview[i].regs.clear()
+            fview[i].frames.clear()
+            fview[i].handlers.clear()
+            fview[i].array_ops.clear()
+            fview[i].ref_updates.clear()
+            fview[i].await_group = -1
+            fview[i].race_gid = -1
+        }
+        if vm.live_fibers > 0 {
+            vm.live_fibers -= 1
+        }
+        let need_joiners = fiber_has_live_joiner(vm, idx)
+        let need_race = race_has_fiber(vm, idx)
+        if need_joiners || need_race {
+            let payload = match interrupt_payload(mut vm) {
+                .Ok(v) => v
+                .Err(kind) => return .Err(kind)
+            }
+            if need_joiners {
+                wake_joiners(mut vm, idx, false, payload)
+            }
+            if need_race {
+                match notify_race_groups(mut vm, idx, false, payload) {
+                    .Ok(_) => {}
+                    .Err(kind) => return .Err(kind)
+                }
+            }
+        }
+    }
+    .Ok(())
 }
 
 /// Clears pending tool call metadata on every fiber (used on terminal errors).
@@ -1897,6 +2557,7 @@ priv fn fiber_store_active(mut vm: Vm, idx: u32) {
     std.mem.swap(mut vm.handlers, mut fview[i].handlers)
     std.mem.swap(mut vm.array_ops, mut fview[i].array_ops)
     std.mem.swap(mut vm.pending_error, mut fview[i].pending_error)
+    std.mem.swap(mut vm.ref_updates, mut fview[i].ref_updates)
     fview[i].frame_base = vm.frame_base
     fview[i].pc = vm.pc
 }
@@ -1920,6 +2581,7 @@ priv fn fiber_load_active(mut vm: Vm, idx: u32) {
         std.mem.swap(mut vm.handlers, mut fview[i].handlers)
         std.mem.swap(mut vm.array_ops, mut fview[i].array_ops)
         std.mem.swap(mut vm.pending_error, mut fview[i].pending_error)
+        std.mem.swap(mut vm.ref_updates, mut fview[i].ref_updates)
     }
     vm.frame_base = fb
     vm.pc = p
@@ -1931,6 +2593,7 @@ priv fn discard_active_state(mut vm: Vm) {
     vm.frames.clear()
     vm.handlers.clear()
     vm.array_ops.clear()
+    vm.ref_updates.clear()
     vm.pending_error = .None
     vm.frame_base = 0
     vm.pc = 0
@@ -2010,6 +2673,7 @@ priv fn push_sync_callback_frame(
         reg_count: callee.reg_count
         handler_base: vm.handlers.len().to_u32()
         sync_cb: true
+        ref_update: false
     })
     vm.frame_base = new_base
     .Ok(callee.entry_pc)
@@ -2428,6 +3092,59 @@ priv fn route_failure_outcome(mut vm: Vm, failure: OpFail, pc: u32) -> RouteOutc
     }
 }
 
+priv fn fiber_handle_idx(v: Value, message: str) -> Result<u32, OpFail> {
+    match v {
+        .Fiber { idx } => .Ok(idx),
+        _ => .Err(OpFail.Type { message: message.clone() }),
+    }
+}
+
+priv fn validate_race_array(vm: Vm, fibers_v: Value, active: u32) -> Result<u32, OpFail> {
+    let arr_idx = match fibers_v {
+        .Array { idx } => idx
+        _ => return .Err(OpFail.Type { message: "TypeError: Effect.race expects an array of fibers" })
+    }
+    let count = match vm.array_len(arr_idx) {
+        .Some(len) => len
+        .None => return .Err(OpFail.Type { message: "TypeError: invalid fibers array handle" })
+    }
+    if count == 0 {
+        return .Err(OpFail.Type { message: "TypeError: Effect.race requires at least one fiber" })
+    }
+    let i: u32 = 0
+    while i < count {
+        let fv = match vm.array_get(arr_idx, i.to_u64()) {
+            .Some(v) => v
+            .None => Value.Unit
+        }
+        let fidx = fiber_handle_idx(fv, "TypeError: Effect.race expects Fiber handles")?
+        if fidx.to_u64() >= vm.fibers.len() {
+            return .Err(OpFail.Type { message: "TypeError: invalid fiber handle" })
+        }
+        if fidx == active {
+            return .Err(OpFail.Type { message: "TypeError: cannot race the current fiber" })
+        }
+        let j: u32 = 0
+        while j < i {
+            let ov = match vm.array_get(arr_idx, j.to_u64()) {
+                .Some(v) => v
+                .None => Value.Unit
+            }
+            match ov {
+                .Fiber { idx: other } => {
+                    if other == fidx {
+                        return .Err(OpFail.Type { message: "TypeError: duplicate fiber in Effect.race" })
+                    }
+                }
+                _ => {}
+            }
+            j += 1
+        }
+        i += 1
+    }
+    .Ok(count)
+}
+
 priv fn route_message_outcome(mut vm: Vm, message: str, pc: u32) -> RouteOutcome {
     match route_runtime_message(mut vm, message) {
         .Handler { target } => .Continue { target }
@@ -2632,6 +3349,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     reg_count: callee.reg_count
                     handler_base: vm.handlers.len().to_u32()
                     sync_cb: false
+                    ref_update: false
                 })
                 vm.frame_base = new_base
                 vm.pc = callee.entry_pc
@@ -2660,13 +3378,36 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 }
                 let finished = match vm.frames.get_cloned(depth - 1) {
                     .Some(f) => f
-                    .None => Frame { fn_id: 0, ret_pc: 0, ret_dst: 0, base: 0, reg_count: 0, handler_base: 0, sync_cb: false }
+                    .None => Frame { fn_id: 0, ret_pc: 0, ret_dst: 0, base: 0, reg_count: 0, handler_base: 0, sync_cb: false, ref_update: false }
                 }
                 vm.frames.truncate(depth - 1)
                 if vm.handlers.len() > finished.handler_base.to_u64() {
                     vm.handlers.truncate(finished.handler_base.to_u64())
                 }
                 vm.frame_base = callee_frame.base
+                if finished.ref_update {
+                    zero_regs(mut vm, finished.base, finished.reg_count)
+                    let nrefs = vm.ref_updates.len()
+                    if nrefs == 0 {
+                        match route_message_outcome(mut vm, "TypeError: missing Ref.update state", pc) {
+                            .Continue { target } => continue(target),
+                            .Stop { status } => return status,
+                        }
+                    }
+                    let st = match vm.ref_updates.get_cloned(nrefs - 1) {
+                        .Some(st) => st
+                        .None => RefUpdateState { ref_idx: 0, frame_depth: 0 }
+                    }
+                    vm.ref_updates.truncate(nrefs - 1)
+                    let ci = st.ref_idx.to_u64()
+                    if ci < vm.refs.cells.len() {
+                        let view = std.Vec.view_of_mut(mut vm.refs.cells)
+                        view[ci] = value
+                    }
+                    write_reg(mut vm, callee_frame.base, finished.ret_dst, value)
+                    vm.pc = finished.ret_pc
+                    continue(finished.ret_pc)
+                }
                 if finished.sync_cb {
                     zero_regs(mut vm, finished.base, finished.reg_count)
                     let nops = vm.array_ops.len()
@@ -2913,17 +3654,21 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 }
             }
             .CallTool => {
-                if has_sync_array_callback(vm) {
-                    match route_runtime_message(mut vm, "TypeError: tool calls are not allowed in synchronous array callbacks") {
-                        .Handler { target } => continue(target),
-                        .Failed { error } => {
-                            vm.pc = pc
-                            return slice_failed(error)
-                        }
-                        .Limit { kind } => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
-                        }
+                if in_sync_callback(vm) {
+                    match route_message_outcome(mut vm, "TypeError: tool calls are not allowed in synchronous callbacks", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let call_args: Value = if inst.c == 1 {
+                    read_reg(vm, base, inst.b)
+                } else {
+                    Value.Unit
+                }
+                if value_has_internal(vm, call_args, 0, mut WireCheck { nodes_left: 100_000 }) {
+                    match route_message_outcome(mut vm, "TypeError: Ref and Fiber values cannot cross the host boundary", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
                     }
                 }
                 if vm.tool_calls_used >= vm.limits.max_tool_calls {
@@ -2940,11 +3685,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 vm.tool_calls_used += 1
                 let call_id = vm.next_call_id
                 vm.next_call_id += 1
-                let args: Value = if inst.c == 1 {
-                    read_reg(vm, base, inst.b)
-                } else {
-                    Value.Unit
-                }
+                let args: Value = call_args
                 let af = vm.active_fiber.to_u64()
                 {
                     let fview = std.Vec.view_of_mut(mut vm.fibers)
@@ -2975,10 +3716,10 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         .Stop { status } => return status,
                     }
                 }
-                if has_sync_array_callback(vm) {
-                    match route_message_outcome(mut vm, "TypeError: fork is not allowed in synchronous array callbacks", pc) {
-                        .Continue { target } => continue(target),
-                        .Stop { status } => return status,
+                if in_sync_callback(vm) {
+                    match route_message_outcome(mut vm, "TypeError: fork is not allowed in synchronous callbacks", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
                     }
                 }
                 let jobs_v = read_reg(vm, base, inst.b)
@@ -3077,6 +3818,12 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 continue(pc + 1)
             }
             .AwaitAll => {
+                if in_sync_callback(vm) {
+                    match route_message_outcome(mut vm, "TypeError: await is not allowed in synchronous callbacks", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
                 let af = vm.active_fiber.to_u64()
                 let group_id: i64 = {
                     let fview = std.Vec.view_of(vm.fibers)
@@ -3650,6 +4397,619 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                 }
             }
+            .RefNew => {
+                let initial = read_reg(vm, base, inst.b)
+                if vm.refs.cells.len() >= std.u32.MAX.to_u64() {
+                    vm.pc = pc
+                    return limit_status(mut vm, .Memory)
+                }
+                match charge_memory(mut vm, 16u64) {
+                    .Ok(_) => {}
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                let ridx = vm.refs.cells.len().to_u32()
+                vm.refs.cells.push(initial)
+                write_reg(mut vm, base, inst.a, Value.Ref { idx: ridx })
+                continue(pc + 1)
+            }
+            .RefGet => {
+                let rv = read_reg(vm, base, inst.b)
+                let ridx = match rv {
+                    .Ref { idx } => idx
+                    _ => {
+                        match route_message_outcome(mut vm, "TypeError: Ref.get expects a Ref", pc) {
+                            .Continue { target } => continue(target)
+                            .Stop { status } => return status
+                        }
+                    }
+                }
+                let val = match vm.refs.cells.get_cloned(ridx.to_u64()) {
+                    .Some(v) => v
+                    .None => {
+                        match route_message_outcome(mut vm, "TypeError: invalid ref handle", pc) {
+                            .Continue { target } => continue(target)
+                            .Stop { status } => return status
+                        }
+                    }
+                }
+                write_reg(mut vm, base, inst.a, val)
+                continue(pc + 1)
+            }
+            .RefSet => {
+                let rv = read_reg(vm, base, inst.a)
+                let val = read_reg(vm, base, inst.b)
+                let ridx = match rv {
+                    .Ref { idx } => idx
+                    _ => {
+                        match route_message_outcome(mut vm, "TypeError: Ref.set expects a Ref", pc) {
+                            .Continue { target } => continue(target)
+                            .Stop { status } => return status
+                        }
+                    }
+                }
+                if ridx.to_u64() >= vm.refs.cells.len() {
+                    match route_message_outcome(mut vm, "TypeError: invalid ref handle", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let view = std.Vec.view_of_mut(mut vm.refs.cells)
+                view[ridx.to_u64()] = val
+                continue(pc + 1)
+            }
+            .RefUpdate => {
+                let rv = read_reg(vm, base, inst.b)
+                let env_v = read_reg(vm, base, inst.c)
+                let ridx = match rv {
+                    .Ref { idx } => idx
+                    _ => {
+                        match route_message_outcome(mut vm, "TypeError: Ref.update expects a Ref", pc) {
+                            .Continue { target } => continue(target)
+                            .Stop { status } => return status
+                        }
+                    }
+                }
+                let old = match vm.refs.cells.get_cloned(ridx.to_u64()) {
+                    .Some(v) => v
+                    .None => {
+                        match route_message_outcome(mut vm, "TypeError: invalid ref handle", pc) {
+                            .Continue { target } => continue(target)
+                            .Stop { status } => return status
+                        }
+                    }
+                }
+                let callee = match vm.program.functions.get_cloned(inst.imm.to_u64()) {
+                    .Some(f) => f
+                    .None => {
+                        match route_message_outcome(mut vm, "TypeError: invalid Ref.update target", pc) {
+                            .Continue { target } => continue(target)
+                            .Stop { status } => return status
+                        }
+                    }
+                }
+                if callee.param_count != 2 {
+                    match route_message_outcome(mut vm, "TypeError: Ref.update callback must take two parameters", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let cur = match vm.frames.get_cloned(vm.frames.len() - 1) {
+                    .Some(f) => f
+                    .None => {
+                        match route_message_outcome(mut vm, "TypeError: missing call frame", pc) {
+                            .Continue { target } => continue(target)
+                            .Stop { status } => return status
+                        }
+                    }
+                }
+                if vm.frames.len() >= vm.limits.max_call_depth.to_u64() {
+                    vm.pc = pc
+                    return limit_status(mut vm, .CallDepth)
+                }
+                let caller_base = cur.base
+                let new_base = match try {
+                    std.u32.checked_add(caller_base, cur.reg_count.to_u32())?
+                } {
+                    .Ok(v) => v
+                    .Err(_) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, .Memory)
+                    }
+                }
+                let need_end = new_base.to_u64() + callee.reg_count.to_u64()
+                let extra = if need_end > vm.regs.len() {
+                    (need_end - vm.regs.len()) * mem_size_of_value()
+                } else {
+                    0
+                }
+                match charge_memory(mut vm, extra) {
+                    .Ok(_) => {}
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                let spare = if need_end > vm.regs.len() {
+                    need_end - vm.regs.len()
+                } else {
+                    0
+                }
+                std.Vec.reserve(mut vm.regs, spare)
+                let sp: u64 = 0
+                while sp < spare {
+                    vm.regs.push(Value.Unit)
+                    sp += 1
+                }
+                let zero_i: u16 = 0
+                while zero_i < callee.reg_count {
+                    write_reg(mut vm, new_base, zero_i, Value.Unit)
+                    zero_i += 1
+                }
+                write_reg(mut vm, new_base, 0, old)
+                write_reg(mut vm, new_base, 1, env_v)
+                vm.frames.push(Frame {
+                    fn_id: inst.imm
+                    ret_pc: pc + 1
+                    ret_dst: inst.a
+                    base: new_base
+                    reg_count: callee.reg_count
+                    handler_base: vm.handlers.len().to_u32()
+                    sync_cb: false
+                    ref_update: true
+                })
+                vm.ref_updates.push(RefUpdateState {
+                    ref_idx: ridx
+                    frame_depth: vm.frames.len().to_u32()
+                })
+                vm.frame_base = new_base
+                vm.pc = callee.entry_pc
+                continue(callee.entry_pc)
+            }
+            .FiberFork => {
+                if in_sync_callback(vm) {
+                    match route_message_outcome(mut vm, "TypeError: fork is not allowed in synchronous callbacks", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let env_v = read_reg(vm, base, inst.b)
+                let parent = vm.active_fiber
+                match spawn_fork(mut vm, parent, inst.imm, env_v) {
+                    .Ok(idx) => {
+                        write_reg(mut vm, base, inst.a, Value.Fiber { idx })
+                    }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                continue(pc + 1)
+            }
+            .FiberJoin => {
+                if in_sync_callback(vm) {
+                    match route_message_outcome(mut vm, "TypeError: join is not allowed in synchronous callbacks", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let fv = read_reg(vm, base, inst.b)
+                let tidx = match fiber_handle_idx(fv, "TypeError: Fiber.join expects a Fiber") {
+                    .Ok(idx) => idx
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                if tidx.to_u64() >= vm.fibers.len() {
+                    match route_message_outcome(mut vm, "TypeError: invalid fiber handle", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                if tidx == vm.active_fiber {
+                    match route_message_outcome(mut vm, "TypeError: cannot join the current fiber", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let tstate = match vm.fibers.get_cloned(tidx.to_u64()) {
+                    .Some(f) => f.state
+                    .None => FiberState.Interrupted
+                }
+                if tstate == FiberState.Done {
+                    let val = match vm.fibers.get_cloned(tidx.to_u64()) {
+                        .Some(f) => f.result
+                        .None => Value.Unit
+                    }
+                    write_reg(mut vm, base, inst.a, val)
+                    continue(pc + 1)
+                }
+                if tstate == FiberState.Failed {
+                    let payload = match vm.fibers.get_cloned(tidx.to_u64()) {
+                        .Some(f) => f.result
+                        .None => Value.Unit
+                    }
+                    match dispatch_failure(mut vm, payload) {
+                        .Some(target) => continue(target)
+                        .None => {
+                            vm.pc = pc
+                            return slice_failed(payload)
+                        }
+                    }
+                }
+                if tstate == FiberState.Interrupted {
+                    let payload = match interrupt_payload(mut vm) {
+                        .Ok(v) => v
+                        .Err(kind) => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
+                    match dispatch_failure(mut vm, payload) {
+                        .Some(target) => continue(target)
+                        .None => {
+                            vm.pc = pc
+                            return slice_failed(payload)
+                        }
+                    }
+                }
+                let af = vm.active_fiber
+                add_joiner(mut vm, tidx, af)
+                let ai = af.to_u64()
+                if ai < vm.fibers.len() {
+                    let fview = std.Vec.view_of_mut(mut vm.fibers)
+                    fview[ai].state = FiberState.WaitingFiber
+                    fview[ai].wait_kind = WaitKind.Join
+                    fview[ai].waiting_on = tidx
+                    fview[ai].waiting_dst = inst.a
+                    fview[ai].timeout_has_deadline = false
+                    fview[ai].race_gid = -1
+                }
+                vm.pc = pc + 1
+                return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
+            }
+            .FiberInterrupt => {
+                if in_sync_callback(vm) {
+                    match route_message_outcome(mut vm, "TypeError: interrupt is not allowed in synchronous callbacks", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let fv = read_reg(vm, base, inst.a)
+                let tidx = match fiber_handle_idx(fv, "TypeError: Fiber.interrupt expects a Fiber") {
+                    .Ok(idx) => idx
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                if tidx.to_u64() >= vm.fibers.len() {
+                    match route_message_outcome(mut vm, "TypeError: invalid fiber handle", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                if tidx == vm.active_fiber {
+                    match route_message_outcome(mut vm, "TypeError: cannot interrupt the current fiber", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                match interrupt_fiber(mut vm, tidx) {
+                    .Ok(_) => {}
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                continue(pc + 1)
+            }
+            .Race => {
+                if in_sync_callback(vm) {
+                    match route_message_outcome(mut vm, "TypeError: race is not allowed in synchronous callbacks", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let fibers_v = read_reg(vm, base, inst.b)
+                let count = match validate_race_array(vm, fibers_v, vm.active_fiber) {
+                    .Ok(c) => c
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let arr_idx = match fibers_v {
+                    .Array { idx } => idx
+                    _ => 0
+                }
+                let handles: Vec<u32> = Vec.with_capacity(count.to_u64())
+                let hi: u32 = 0
+                while hi < count {
+                    match vm.array_get(arr_idx, hi.to_u64()) {
+                        .Some(.Fiber { idx }) => handles.push(idx)
+                        .Some(_) => handles.push(std.u32.MAX)
+                        .None => handles.push(std.u32.MAX)
+                    }
+                    hi += 1
+                }
+                let winner_pos: Option<u32> = .None
+                let terminal_count: u32 = 0
+                let has_fail = false
+                let fail_pos: u32 = 0
+                let fail_payload: Value = Value.Unit
+                let i: u32 = 0
+                while i < count {
+                    let fidx = match handles.get_cloned(i.to_u64()) {
+                        .Some(v) => v
+                        .None => std.u32.MAX
+                    }
+                    let state = match vm.fibers.get_cloned(fidx.to_u64()) {
+                        .Some(f) => f.state
+                        .None => FiberState.Runnable
+                    }
+                    if state == FiberState.Done {
+                        match winner_pos {
+                            .None => winner_pos = .Some(i)
+                            _ => {}
+                        }
+                    } else if state == FiberState.Failed {
+                        terminal_count += 1
+                        let payload = match vm.fibers.get_cloned(fidx.to_u64()) {
+                            .Some(f) => f.result
+                            .None => Value.Unit
+                        }
+                        if !has_fail || i < fail_pos {
+                            has_fail = true
+                            fail_pos = i
+                            fail_payload = payload
+                        }
+                    } else if state == FiberState.Interrupted {
+                        terminal_count += 1
+                        if !has_fail || i < fail_pos {
+                            let payload = match interrupt_payload(mut vm) {
+                                .Ok(v) => v
+                                .Err(kind) => {
+                                    vm.pc = pc
+                                    return limit_status(mut vm, kind)
+                                }
+                            }
+                            has_fail = true
+                            fail_pos = i
+                            fail_payload = payload
+                        }
+                    }
+                    i += 1
+                }
+                match winner_pos {
+                    .Some(wpos) => {
+                        let lp = count
+                        while lp > 0 {
+                            lp -= 1
+                            if lp != wpos {
+                                match handles.get_cloned(lp.to_u64()) {
+                                    .Some(idx) => match interrupt_fiber(mut vm, idx) {
+                                        .Ok(_) => {}
+                                        .Err(kind) => {
+                                            vm.pc = pc
+                                            return limit_status(mut vm, kind)
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        let wf = match handles.get_cloned(wpos.to_u64()) {
+                            .Some(idx) => idx
+                            .None => 0
+                        }
+                        let wval = match vm.fibers.get_cloned(wf.to_u64()) {
+                            .Some(f) => f.result
+                            .None => Value.Unit
+                        }
+                        write_reg(mut vm, base, inst.a, wval)
+                        continue(pc + 1)
+                    }
+                    .None => {
+                        if terminal_count >= count {
+                            match dispatch_failure(mut vm, fail_payload) {
+                                .Some(target) => continue(target)
+                                .None => {
+                                    vm.pc = pc
+                                    return slice_failed(fail_payload)
+                                }
+                            }
+                        }
+                        let gid = match alloc_race_group(mut vm, RaceGroup {
+                            active: true
+                            parent: vm.active_fiber
+                            handles
+                            count
+                            dst: inst.a
+                            terminal_count
+                            has_fail
+                            fail_pos
+                            fail_payload
+                        }) {
+                            .Ok(g) => g
+                            .Err(kind) => {
+                                vm.pc = pc
+                                return limit_status(mut vm, kind)
+                            }
+                        }
+                        let af = vm.active_fiber.to_u64()
+                        if af < vm.fibers.len() {
+                            let fview = std.Vec.view_of_mut(mut vm.fibers)
+                            fview[af].state = FiberState.WaitingFiber
+                            fview[af].wait_kind = WaitKind.Race
+                            fview[af].race_gid = gid.to_i64()
+                            fview[af].waiting_on = std.u32.MAX
+                            fview[af].waiting_dst = inst.a
+                            fview[af].timeout_has_deadline = false
+                        }
+                        vm.pc = pc + 1
+                        return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
+                    }
+                }
+            }
+            .Timeout => {
+                if in_sync_callback(vm) {
+                    match route_message_outcome(mut vm, "TypeError: timeout is not allowed in synchronous callbacks", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let fv = read_reg(vm, base, inst.b)
+                let tidx = match fiber_handle_idx(fv, "TypeError: Effect.timeout expects a Fiber") {
+                    .Ok(idx) => idx
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                if tidx.to_u64() >= vm.fibers.len() {
+                    match route_message_outcome(mut vm, "TypeError: invalid fiber handle", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                if tidx == vm.active_fiber {
+                    match route_message_outcome(mut vm, "TypeError: cannot timeout the current fiber", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let dur_v = read_reg(vm, base, inst.c)
+                let ms = match duration_ms(dur_v) {
+                    .Ok(m) => m
+                    .Err(failure) => {
+                        match interrupt_fiber(mut vm, tidx) {
+                            .Ok(_) => {}
+                            .Err(kind) => {
+                                vm.pc = pc
+                                return limit_status(mut vm, kind)
+                            }
+                        }
+                        match route_failure_outcome(mut vm, failure, pc) {
+                            .Continue { target } => continue(target)
+                            .Stop { status } => return status
+                        }
+                    }
+                }
+                let tstate = match vm.fibers.get_cloned(tidx.to_u64()) {
+                    .Some(f) => f.state
+                    .None => FiberState.Interrupted
+                }
+                if tstate == FiberState.Done {
+                    let val = match vm.fibers.get_cloned(tidx.to_u64()) {
+                        .Some(f) => f.result
+                        .None => Value.Unit
+                    }
+                    write_reg(mut vm, base, inst.a, val)
+                    continue(pc + 1)
+                }
+                if tstate == FiberState.Failed {
+                    let payload = match vm.fibers.get_cloned(tidx.to_u64()) {
+                        .Some(f) => f.result
+                        .None => Value.Unit
+                    }
+                    match dispatch_failure(mut vm, payload) {
+                        .Some(target) => continue(target)
+                        .None => {
+                            vm.pc = pc
+                            return slice_failed(payload)
+                        }
+                    }
+                }
+                if tstate == FiberState.Interrupted {
+                    let payload = match interrupt_payload(mut vm) {
+                        .Ok(v) => v
+                        .Err(kind) => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
+                    match dispatch_failure(mut vm, payload) {
+                        .Some(target) => continue(target)
+                        .None => {
+                            vm.pc = pc
+                            return slice_failed(payload)
+                        }
+                    }
+                }
+                if ms == 0 {
+                    match interrupt_fiber(mut vm, tidx) {
+                        .Ok(_) => {}
+                        .Err(kind) => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
+                    let payload = match timeout_payload(mut vm) {
+                        .Ok(v) => v
+                        .Err(kind) => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
+                    match dispatch_failure(mut vm, payload) {
+                        .Some(target) => continue(target)
+                        .None => {
+                            vm.pc = pc
+                            return slice_failed(payload)
+                        }
+                    }
+                }
+                let af = vm.active_fiber.to_u64()
+                add_joiner(mut vm, tidx, vm.active_fiber)
+                let deadline = time_add_saturating(vm.virtual_time_ms, ms)
+                if af < vm.fibers.len() {
+                    let fview = std.Vec.view_of_mut(mut vm.fibers)
+                    fview[af].state = FiberState.WaitingFiber
+                    fview[af].wait_kind = WaitKind.Timeout
+                    fview[af].waiting_on = tidx
+                    fview[af].waiting_dst = inst.a
+                    fview[af].timeout_deadline = deadline
+                    fview[af].timeout_has_deadline = true
+                    fview[af].race_gid = -1
+                }
+                vm.pc = pc + 1
+                return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
+            }
+            .Sleep => {
+                if in_sync_callback(vm) {
+                    match route_message_outcome(mut vm, "TypeError: sleep is not allowed in synchronous callbacks", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let ms_v = read_reg(vm, base, inst.a)
+                let ms = match duration_ms(ms_v) {
+                    .Ok(m) => m
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                if ms == 0 {
+                    continue(pc + 1)
+                }
+                let wake = time_add_saturating(vm.virtual_time_ms, ms)
+                let af = vm.active_fiber.to_u64()
+                if af < vm.fibers.len() {
+                    let fview = std.Vec.view_of_mut(mut vm.fibers)
+                    fview[af].state = FiberState.WaitingTimer
+                    fview[af].wake_at = wake
+                    fview[af].wait_kind = .None
+                    fview[af].race_gid = -1
+                    fview[af].timeout_has_deadline = false
+                }
+                vm.pc = pc + 1
+                return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
+            }
             .Halt => {
                 vm.pc = pc
                 return slice_done(Value.Unit)
@@ -3683,63 +5043,77 @@ priv fn find_pending_fiber(vm: Vm, call_id: u64) -> Option<u32> {
     .None
 }
 
-priv fn handle_child_failed_group(mut vm: Vm, child_idx: u32, payload: Value) {
+priv fn handle_child_failed_group(
+    mut vm: Vm,
+    child_idx: u32,
+    payload: Value,
+) -> Result<(), LimitKind> {
     let ci = child_idx.to_u64()
     if ci >= vm.fibers.len() {
-        return
+        return .Ok(())
     }
     let parent_i64 = {
         let fview = std.Vec.view_of(vm.fibers)
         fview[ci].parent
     }
     if parent_i64 < 0 {
-        return
+        return .Ok(())
     }
     let parent = parent_i64.to_u32()
     let pi = parent.to_u64()
     if pi >= vm.fibers.len() {
-        return
+        return .Ok(())
     }
     let parent_state = {
         let fview = std.Vec.view_of(vm.fibers)
         fview[pi].state
     }
     if !fiber_state_live(parent_state) {
-        return
+        return .Ok(())
     }
     let gid_i64 = {
         let fview = std.Vec.view_of(vm.fibers)
         fview[pi].await_group
     }
     if gid_i64 < 0 {
-        return
+        return .Ok(())
+    }
+    let child_owner = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[ci].owner_group
+    }
+    if child_owner != gid_i64 {
+        return .Ok(())
     }
     let gid = gid_i64.to_u32()
     let group = match get_group(vm, gid) {
         .Some(g) => g
-        .None => return
+        .None => return .Ok(())
     }
     if !group.active || group.failed {
-        return
+        return .Ok(())
     }
     let mut_g = group
     mut_g.failed = true
     mut_g.failure_payload = payload
     set_group(mut vm, gid, mut_g)
-    let kids = {
-        let fview = std.Vec.view_of(vm.fibers)
-        fview[pi].children.clone()
-    }
-    let k = kids.len()
-    while k > 0 {
-        let kid = match kids.get_cloned(k - 1) {
-            .Some(v) => v
-            .None => std.u32.MAX
+    let n = vm.fibers.len()
+    let k: u64 = 0
+    while k < n {
+        let is_sibling = {
+            let fview = std.Vec.view_of(vm.fibers)
+            k != ci
+                && fview[k].parent == parent_i64
+                && fview[k].owner_group == gid_i64
+                && fiber_state_live(fview[k].state)
         }
-        if kid != std.u32.MAX && kid != child_idx {
-            interrupt_fiber(mut vm, kid)
+        if is_sibling {
+            match interrupt_fiber(mut vm, k.to_u32()) {
+                .Ok(_) => {}
+                .Err(kind) => return .Err(kind)
+            }
         }
-        k -= 1
+        k += 1
     }
     {
         let fview = std.Vec.view_of_mut(mut vm.fibers)
@@ -3756,6 +5130,7 @@ priv fn handle_child_failed_group(mut vm: Vm, child_idx: u32, payload: Value) {
         }
     }
     deactivate_group(mut vm, gid)
+    .Ok(())
 }
 
 priv fn handle_child_done(
@@ -3772,6 +5147,10 @@ priv fn handle_child_done(
         let fview = std.Vec.view_of(vm.fibers)
         fview[ci].job_index
     }
+    let child_owner = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[ci].owner_group
+    }
     {
         let fview = std.Vec.view_of_mut(mut vm.fibers)
         fview[ci].state = FiberState.Done
@@ -3782,6 +5161,11 @@ priv fn handle_child_done(
         vm.live_fibers -= 1
     }
     discard_active_state(mut vm)
+    wake_joiners(mut vm, child_idx, true, value)
+    match notify_race_groups(mut vm, child_idx, true, value) {
+        .Ok(_) => {}
+        .Err(kind) => return .Err(limit_status(mut vm, kind))
+    }
     let parent_i64 = {
         let fview = std.Vec.view_of(vm.fibers)
         fview[ci].parent
@@ -3799,6 +5183,9 @@ priv fn handle_child_done(
         fview[pi].await_group
     }
     if gid_i64 < 0 {
+        return .Ok(())
+    }
+    if child_owner != gid_i64 {
         return .Ok(())
     }
     let gid = gid_i64.to_u32()
@@ -3895,12 +5282,23 @@ priv fn finish_active_failure(
     payload: Value,
 ) -> Option<VmStatus> {
     if idx == 0 {
+        let root_rg = {
+            let fview = std.Vec.view_of(vm.fibers)
+            if fview.len() > 0 { fview[0].race_gid } else { -1 }
+        }
+        if root_rg >= 0 {
+            deactivate_race_group(mut vm, root_rg.to_u32())
+        }
         let n = vm.fibers.len()
         let i = n
         while i > 1 {
-            interrupt_fiber(mut vm, (i - 1).to_u32())
+            match interrupt_fiber(mut vm, (i - 1).to_u32()) {
+                .Ok(_) => {}
+                .Err(kind) => return .Some(limit_status(mut vm, kind))
+            }
             i -= 1
         }
+        discard_active_state(mut vm)
         {
             let fview = std.Vec.view_of_mut(mut vm.fibers)
             if fview.len() > 0 {
@@ -3921,6 +5319,10 @@ priv fn finish_active_failure(
         let fview = std.Vec.view_of(vm.fibers)
         fview[ci].await_group
     }
+    let own_rg = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[ci].race_gid
+    }
     if ci < vm.fibers.len() {
         let fview = std.Vec.view_of_mut(mut vm.fibers)
         fview[ci].state = FiberState.Failed
@@ -3939,15 +5341,29 @@ priv fn finish_active_failure(
             .None => std.u32.MAX
         }
         if kid != std.u32.MAX {
-            interrupt_fiber(mut vm, kid)
+            match interrupt_fiber(mut vm, kid) {
+                .Ok(_) => {}
+                .Err(kind) => return .Some(limit_status(mut vm, kind))
+            }
         }
         k -= 1
     }
     if own_gid >= 0 {
         deactivate_group(mut vm, own_gid.to_u32())
     }
+    if own_rg >= 0 {
+        deactivate_race_group(mut vm, own_rg.to_u32())
+    }
     discard_active_state(mut vm)
-    handle_child_failed_group(mut vm, idx, payload)
+    wake_joiners(mut vm, idx, false, payload)
+    match notify_race_groups(mut vm, idx, false, payload) {
+        .Ok(_) => {}
+        .Err(kind) => return .Some(limit_status(mut vm, kind))
+    }
+    match handle_child_failed_group(mut vm, idx, payload) {
+        .Ok(_) => {}
+        .Err(kind) => return .Some(limit_status(mut vm, kind))
+    }
     .None
 }
 
@@ -3979,6 +5395,93 @@ priv fn build_need_tools_batch(vm: Vm, ids: Vec<u64>) -> Vec<ToolRequest> {
         k += 1
     }
     batch
+}
+
+priv fn pump_timers(mut vm: Vm) -> Result<bool, LimitKind> {
+    let found = false
+    let min_time: u64 = 0
+    let i: u64 = 0
+    while i < vm.fibers.len() {
+        let is_timer = false
+        let t: u64 = 0
+        {
+            let fview = std.Vec.view_of(vm.fibers)
+            if fview[i].state == FiberState.WaitingTimer {
+                is_timer = true
+                t = fview[i].wake_at
+            } else if fview[i].state == FiberState.WaitingFiber
+                && fview[i].wait_kind == WaitKind.Timeout
+                && fview[i].timeout_has_deadline
+            {
+                is_timer = true
+                t = fview[i].timeout_deadline
+            }
+        }
+        if is_timer {
+            if !found || t < min_time {
+                found = true
+                min_time = t
+            }
+        }
+        i += 1
+    }
+    if !found {
+        return .Ok(false)
+    }
+    if min_time > vm.virtual_time_ms {
+        vm.virtual_time_ms = min_time
+    }
+    let ti: u64 = 0
+    while ti < vm.fibers.len() {
+        let due = false
+        {
+            let fview = std.Vec.view_of(vm.fibers)
+            due = fview[ti].state == FiberState.WaitingTimer
+                && fview[ti].wake_at <= vm.virtual_time_ms
+        }
+        if due {
+            let fview = std.Vec.view_of_mut(mut vm.fibers)
+            fview[ti].state = FiberState.Runnable
+            fview[ti].wake_at = 0
+        }
+        ti += 1
+    }
+    let di: u64 = 0
+    while di < vm.fibers.len() {
+        let due = false
+        let target: u32 = std.u32.MAX
+        {
+            let fview = std.Vec.view_of(vm.fibers)
+            if fview[di].state == FiberState.WaitingFiber
+                && fview[di].wait_kind == WaitKind.Timeout
+                && fview[di].timeout_has_deadline
+                && fview[di].timeout_deadline <= vm.virtual_time_ms
+            {
+                due = true
+                target = fview[di].waiting_on
+            }
+        }
+        if due {
+            let payload = match timeout_payload(mut vm) {
+                .Ok(v) => v
+                .Err(kind) => return .Err(kind)
+            }
+            {
+                let fview = std.Vec.view_of_mut(mut vm.fibers)
+                fview[di].state = FiberState.Runnable
+                fview[di].resume_failure = .Some(payload)
+            }
+            clear_fiber_wait(mut vm, di)
+            if target != std.u32.MAX {
+                match interrupt_fiber(mut vm, target) {
+                    .Ok(_) => {}
+                    .Err(kind) => return .Err(kind)
+                }
+            }
+        }
+        di += 1
+    }
+    .Ok(true)
 }
 
 priv fn quiesce(mut vm: Vm) -> VmStatus {
@@ -4013,9 +5516,13 @@ priv fn quiesce(mut vm: Vm) -> VmStatus {
             let n = vm.fibers.len()
             let i = n
             while i > 1 {
-                interrupt_fiber(mut vm, (i - 1).to_u32())
+                match interrupt_fiber(mut vm, (i - 1).to_u32()) {
+                    .Ok(_) => {}
+                    .Err(kind) => return limit_status(mut vm, kind)
+                }
                 i -= 1
             }
+            discard_active_state(mut vm)
             if vm.fibers.len() > 0 {
                 let fview = std.Vec.view_of_mut(mut vm.fibers)
                 fview[0].state = FiberState.Failed
@@ -4086,6 +5593,15 @@ priv fn scheduler(mut vm: Vm) -> VmStatus {
                         }
                         .Done { value, .. } => {
                             if idx == 0 {
+                                let n = vm.fibers.len()
+                                let ri = n
+                                while ri > 1 {
+                                    match interrupt_fiber(mut vm, (ri - 1).to_u32()) {
+                                        .Ok(_) => {}
+                                        .Err(kind) => return limit_status(mut vm, kind)
+                                    }
+                                    ri -= 1
+                                }
                                 {
                                     let fview = std.Vec.view_of_mut(mut vm.fibers)
                                     if fview.len() > 0 {
@@ -4117,7 +5633,29 @@ priv fn scheduler(mut vm: Vm) -> VmStatus {
                     }
                 }
             }
-            .None => return quiesce(mut vm),
+            .None => {
+                let ids = vm.pending_call_ids()
+                if ids.len() > 0 {
+                    return quiesce(mut vm)
+                }
+                let root_state = {
+                    let fview = std.Vec.view_of(vm.fibers)
+                    if fview.len() > 0 {
+                        fview[0].state
+                    } else {
+                        FiberState.Done
+                    }
+                }
+                if root_state != FiberState.Done && root_state != FiberState.Failed {
+                    match pump_timers(mut vm) {
+                        .Ok(true) => {}
+                        .Ok(false) => return quiesce(mut vm)
+                        .Err(kind) => return limit_status(mut vm, kind)
+                    }
+                } else {
+                    return quiesce(mut vm)
+                }
+            }
         }
     }
     quiesce(mut vm)
@@ -4175,6 +5713,7 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
             reg_count: root_regs
             handler_base: vm.handlers.len().to_u32()
             sync_cb: false
+            ref_update: false
         })
     }
     vm.frame_base = 0
@@ -4202,11 +5741,21 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
         pending_tool_id: 0
         pending_args: Value.Unit
         await_group: -1
+        owner_group: -1
         job_index: 0
         result: Value.Unit
         error_pending: false
         interrupted: false
         resume_failure: .None
+        wake_at: 0
+        wait_kind: .None
+        waiting_on: std.u32.MAX
+        waiting_dst: 0
+        race_gid: -1
+        timeout_deadline: 0
+        timeout_has_deadline: false
+        joiners: Vec.new()
+        ref_updates: Vec.new()
     })
     vm.live_fibers = 1
     vm.active_fiber = 0

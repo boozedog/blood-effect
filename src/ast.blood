@@ -144,6 +144,16 @@ pub enum EffectKind {
     OrElse
     All
     ForEach
+    RefMake
+    RefGet
+    RefSet
+    RefUpdate
+    FiberFork
+    FiberJoin
+    FiberInterrupt
+    Race
+    Timeout
+    Sleep
 }
 
 /// Kind of the second argument of a combinator effect.
@@ -196,6 +206,8 @@ pub struct EffectExpr {
     pub second_idx: u32
     pub concurrency_expr: u32
     pub has_concurrency: bool
+    pub expr2: u32
+    pub second_effect: u32
 }
 
 /// Flat index-arena program produced by the M1 parser.
@@ -204,6 +216,8 @@ pub struct ProgramAst {
     pub tools: Vec<str>
     pub imported_console: bool
     pub imported_clock: bool
+    pub imported_ref: bool
+    pub imported_fiber: bool
     pub imported_tools: Vec<u32>
     pub has_export_default: bool
     pub entry_effect: EffectExpr
