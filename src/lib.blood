@@ -24,11 +24,53 @@ pub fn check_m1(source: str, services: [str], tools: [str]) -> Result<ProgramAst
     parse_m1(source, Registry { services: svc, tools: reg_tools })
 }
 
+/// Compiles and verifies an M1 source string against service/tool name lists.
+pub fn compile_m1_source(source: str, services: [str], tools: [str]) -> Result<Program, Diagnostic> {
+    let svc: Vec<str> = Vec.new()
+    for s in services {
+        svc.push(s.clone())
+    }
+    let reg_tools: Vec<str> = Vec.new()
+    for t in tools {
+        reg_tools.push(t.clone())
+    }
+    compile_source_m1(source, Registry { services: svc, tools: reg_tools })
+}
+
+/// Result of compiling and stepping an M1 source string once.
+pub struct M1Outcome {
+    pub vm: Option<Vm>
+    pub status: VmStatus
+}
+
+/// Compiles and runs an M1 source string with the supplied limits.
+pub fn run_m1_source(
+    source: str,
+    services: [str],
+    tools: [str],
+    limits: Limits,
+) -> M1Outcome {
+    match compile_m1_source(source, services, tools) {
+        .Ok(program) => {
+            let vm = Vm.new(program)
+            let status = vm.step(limits)
+            M1Outcome { vm: .Some(vm), status }
+        }
+        .Err(d) => M1Outcome {
+            vm: .None
+            status: VmStatus.Rejected { error: d, logs: Vec.new() }
+        }
+    }
+}
+
 /// Convenience wrapper returning the diagnostic JSON on rejection and an empty
 /// string on success.
 pub fn check_m1_json_error(source: str, services: [str], tools: [str]) -> str {
     match check_m1(source, services, tools) {
-        .Ok(_) => ""
+        .Ok(ast) => match compile_m1(ast) {
+            .Ok(_) => ""
+            .Err(d) => format_diagnostic_json(d)
+        }
         .Err(d) => format_diagnostic_json(d)
     }
 }
@@ -111,6 +153,145 @@ pub fn check_m1_json_export(
         i += 1
     }
     n.to_u32()
+}
+
+priv fn write_text_output(mut out: [u8], text: str) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let copy_len = std.num.min(n, out.len())
+    let i: u64 = 0
+    while i < copy_len {
+        let b = bytes.get_cloned(i) ?? 0
+        out[i] = b
+        i += 1
+    }
+    n.to_u32()
+}
+
+/// Compiles and verifies an M1 program from UTF-8 byte arguments. Returns 0
+/// on success; on rejection writes a Diagnostic JSON into `out` and returns
+/// the required byte count.
+@export("blood_effect_verify_m1")
+pub fn verify_m1_export(source: [u8], services: [u8], tools: [u8], mut out: [u8]) -> u32 {
+    let src = match decode_utf8(source) {
+        .Ok(s) => s
+        .Err(d) => return write_diag_output(mut out, d)
+    }
+    let svc = match registry_list(services) {
+        .Ok(s) => s
+        .Err(d) => return write_diag_output(mut out, d)
+    }
+    let reg_tools = match registry_list(tools) {
+        .Ok(t) => t
+        .Err(d) => return write_diag_output(mut out, d)
+    }
+    match compile_m1_source(src, svc, reg_tools) {
+        .Ok(program) => match verify_program(program) {
+            .Ok(_) => 0
+            .Err(d) => write_diag_output(mut out, d)
+        }
+        .Err(d) => write_diag_output(mut out, d)
+    }
+}
+
+priv fn summarize_status(vm: Vm, status: VmStatus) -> str {
+    match status {
+        .Done { value, .. } => match value {
+            .Str { idx } => match vm.get_str(idx) {
+                .Some(s) => {
+                    let out = std.text.with_capacity(32 + s.len())
+                    out.push("done: ")
+                    out.push(s)
+                    out
+                }
+                .None => "done"
+            }
+            _ => "done"
+        }
+        .Failed { error, .. } => {
+            let out = std.text.with_capacity(32)
+            out.push("failed: ")
+            match error {
+                .Error { idx } => match vm.get_error(idx) {
+                    .Some(inner) => match inner {
+                        .Str { idx: sidx } => match vm.get_str(sidx) {
+                            .Some(msg) => out.push(msg)
+                            .None => out.push("error")
+                        }
+                        _ => out.push("error")
+                    }
+                    .None => out.push("error")
+                }
+                .Str { idx } => match vm.get_str(idx) {
+                    .Some(msg) => out.push(msg)
+                    .None => out.push("error")
+                }
+                _ => out.push("error")
+            }
+            out
+        }
+        .Rejected { error, .. } => format_diagnostic_json(error)
+        .LimitExceeded { limit, .. } => {
+            let out = std.text.with_capacity(32)
+            out.push("limit_exceeded: ")
+            out.push(limit.as_str())
+            out
+        }
+        .NeedTools { .. } => "need_tools"
+    }
+}
+
+priv fn run_direct(source: str, services: [str], tools: [str]) -> str {
+    let outcome = run_m1_source(source, services, tools, Limits.default_limits())
+    let M1Outcome { vm, status } = outcome
+    match vm {
+        .Some(running) => {
+            let final_status = match status {
+                .NeedTools { batch, .. } => {
+                    let msg_idx = match running.intern_str("tool execution unavailable") {
+                        .Ok(i) => i
+                        .Err(_) => 0
+                    }
+                    let results: Vec<ToolResult> = Vec.new()
+                    for req in batch {
+                        results.push(ToolResult {
+                            call_id: req.call_id
+                            ok: false
+                            payload: Value.Str { idx: msg_idx }
+                        })
+                    }
+                    running.resume_tools(results.view_of())
+                }
+                other => other
+            }
+            summarize_status(running, final_status)
+        }
+        .None => match status {
+            .Rejected { error, .. } => format_diagnostic_json(error)
+            _ => "rejected"
+        }
+    }
+}
+
+/// Compiles and runs an M1 program with default limits. Host tool calls are
+/// auto-failed because this direct entry has no host tool channel; writes a
+/// short UTF-8 status summary into `out` and returns its required byte count.
+@export("blood_effect_run_m1")
+pub fn run_m1_export(source: [u8], services: [u8], tools: [u8], mut out: [u8]) -> u32 {
+    let src = match decode_utf8(source) {
+        .Ok(s) => s
+        .Err(d) => return write_diag_output(mut out, d)
+    }
+    let svc = match registry_list(services) {
+        .Ok(s) => s
+        .Err(d) => return write_diag_output(mut out, d)
+    }
+    let reg_tools = match registry_list(tools) {
+        .Ok(t) => t
+        .Err(d) => return write_diag_output(mut out, d)
+    }
+    let summary = run_direct(src, svc, reg_tools)
+    write_text_output(mut out, summary)
 }
 
 test "abi version" {

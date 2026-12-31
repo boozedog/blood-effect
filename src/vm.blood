@@ -1,0 +1,1835 @@
+namespace blood_effect
+
+/// Sandbox limits supplied to `Vm.step` and retained across `resume_tools`.
+@derive(Copy)
+pub struct Limits {
+    pub fuel: u64
+    pub max_memory_bytes: u64
+    pub max_fibers: u32
+    pub max_tool_calls: u64
+    pub max_output_bytes: u64
+    pub max_call_depth: u32
+}
+
+pub fn Limits.default_limits() -> Limits {
+    Limits {
+        fuel: 10_000_000
+        max_memory_bytes: 16_777_216
+        max_fibers: 64
+        max_tool_calls: 256
+        max_output_bytes: 65_536
+        max_call_depth: 64
+    }
+}
+
+@repr(u8)
+@derive(Copy, Eq)
+pub enum LimitKind {
+    Fuel
+    Memory
+    Fibers
+    ToolCalls
+    OutputBytes
+    CallDepth
+}
+
+pub fn LimitKind.as_str(kind: LimitKind) -> str {
+    match kind {
+        .Fuel => "fuel"
+        .Memory => "memory"
+        .Fibers => "fibers"
+        .ToolCalls => "tool_calls"
+        .OutputBytes => "output_bytes"
+        .CallDepth => "call_depth"
+    }
+}
+
+/// One pending host tool request.
+pub struct ToolRequest {
+    pub call_id: u64
+    pub tool_id: u32
+    pub tool: str
+    pub args: Value
+}
+
+/// One host tool result matched by `call_id`.
+@derive(Copy)
+pub struct ToolResult {
+    pub call_id: u64
+    pub ok: bool
+    pub payload: Value
+}
+
+/// Result of one `step` or `resume_tools` call. `logs` is the delta since the
+/// previous status return.
+pub enum VmStatus {
+    Done { value: Value, logs: Vec<str> }
+    Failed { error: Value, logs: Vec<str> }
+    Rejected { error: Diagnostic, logs: Vec<str> }
+    LimitExceeded { limit: LimitKind, logs: Vec<str> }
+    NeedTools { batch: Vec<ToolRequest>, logs: Vec<str> }
+}
+
+@repr(u8)
+@derive(Copy, Eq)
+pub enum VmState {
+    Ready
+    Running
+    NeedTools
+    Done
+    Failed
+    LimitExceeded
+    Rejected
+}
+
+pub struct StrArena {
+    pub bytes: Vec<u8>
+    pub spans: Vec<StrSpan>
+}
+
+pub struct ErrorArena {
+    pub entries: Vec<Value>
+}
+
+@derive(Copy)
+priv struct Frame {
+    fn_id: u32
+    ret_pc: u32
+    ret_dst: u16
+    base: u32
+    reg_count: u16
+}
+
+/// Single-fiber M1 VM. All variable-size guest data is held in flat arenas.
+pub struct Vm {
+    pub program: Program
+    pub strings: StrArena
+    pub errors: ErrorArena
+    pub regs: Vec<Value>
+    pub frames: Vec<Frame>
+    pub frame_base: u32
+    pub pc: u32
+    pub limits: Limits
+    pub fuel_remaining: u64
+    pub memory_bytes: u64
+    pub tool_calls_used: u64
+    pub output_bytes: u64
+    pub logs: Vec<str>
+    pub log_delta_start: u64
+    pub next_call_id: u64
+    pub pending_call: Option<ToolRequest>
+    pub state: VmState
+    pub virtual_time_ms: u64
+    pub service_kinds: Vec<u8>
+}
+
+priv enum OpFail {
+    Type { message: str }
+    Limit { kind: LimitKind }
+}
+
+priv fn handle_state_diag(op: str) -> Diagnostic {
+    diag(
+        .HandleState,
+        "invalid handle state for $op",
+        "use step on a new handle and resume_tools only after need_tools",
+        zero_span(),
+    )
+}
+
+priv fn protocol_diag(message: str) -> Diagnostic {
+    diag(
+        .Protocol,
+        message,
+        "results must match every pending call_id exactly once",
+        zero_span(),
+    )
+}
+
+priv fn invalid_program_diag(message: str) -> Diagnostic {
+    diag(
+        .InvalidProgram,
+        message,
+        "bytecode must be produced by the compiler and pass verification",
+        zero_span(),
+    )
+}
+
+priv fn mem_size_of_value() -> u64 {
+    16
+}
+
+priv fn mem_size_of_inst() -> u64 {
+    16
+}
+
+priv fn program_memory(p: Program) -> u64 {
+    let total = p.code.len() * mem_size_of_inst()
+    total += p.const_pool.len() * mem_size_of_value()
+    total += p.strings.len()
+    total += p.string_spans.len() * 8
+    for s in p.services {
+        total += s.len() + 16
+    }
+    for t in p.tools {
+        total += t.len() + 16
+    }
+    total += p.functions.len() * 16
+    total
+}
+
+/// Creates a fresh VM handle for a compiled program. Limits are supplied on
+/// the first `step`; string payloads may be interned before that with default
+/// limits.
+pub fn Vm.new(program: Program) -> Vm {
+    let bytes: Vec<u8> = Vec.with_capacity(program.strings.len())
+    for b in program.strings {
+        bytes.push(b)
+    }
+    let spans: Vec<StrSpan> = Vec.with_capacity(program.string_spans.len())
+    for sp in program.string_spans {
+        spans.push(sp)
+    }
+    let root_regs: u64 = match program.functions.get_cloned(0) {
+        .Some(f) => f.reg_count.to_u64()
+        .None => 0
+    }
+    let regs: Vec<Value> = Vec.with_capacity(root_regs)
+    let i: u64 = 0
+    while i < root_regs {
+        regs.push(Value.Unit)
+        i += 1
+    }
+    let service_kinds: Vec<u8> = Vec.new()
+    for s in program.services {
+        let kind: u8 = if s == "Console.log" {
+            1
+        } else if s == "Clock.now" {
+            2
+        } else {
+            0
+        }
+        service_kinds.push(kind)
+    }
+    Vm {
+        program: program.clone()
+        strings: StrArena { bytes, spans }
+        errors: ErrorArena { entries: Vec.new() }
+        regs
+        frames: Vec.new()
+        frame_base: 0
+        pc: 0
+        limits: Limits.default_limits()
+        fuel_remaining: 0
+        memory_bytes: 0
+        tool_calls_used: 0
+        output_bytes: 0
+        logs: Vec.new()
+        log_delta_start: 0
+        next_call_id: 1
+        pending_call: .None
+        state: VmState.Ready
+        virtual_time_ms: 0
+        service_kinds
+    }
+}
+
+/// Reads an owned copy of a runtime string handle.
+pub fn Vm.get_str(vm: Vm, idx: u32) -> Option<str> {
+    match vm.strings.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => {
+            let off = sp.off.to_u64()
+            let end = off + sp.len.to_u64()
+            if end > vm.strings.bytes.len() {
+                return .None
+            }
+            let view = std.Vec.view_range(vm.strings.bytes, off, end)
+            .Some(std.text.from_utf8_lossy(view))
+        }
+        .None => .None
+    }
+}
+
+/// Reads an owned copy of an error-arena entry.
+pub fn Vm.get_error(vm: Vm, idx: u32) -> Option<Value> {
+    vm.errors.entries.get_cloned(idx.to_u64())
+}
+
+/// Appends a runtime string to the arena, charging UTF-8 bytes plus span
+/// before mutating. Returns `Err(Memory)` when the limit would be exceeded.
+pub fn Vm.intern_str(mut vm: Vm, s: str) -> Result<u32, LimitKind> {
+    let len = s.len()
+    if len > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let off = vm.strings.bytes.len()
+    if off + len > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let cost = len + 8
+    let next_mem = vm.memory_bytes + cost
+    if next_mem > vm.limits.max_memory_bytes {
+        return .Err(.Memory)
+    }
+    let idx = vm.strings.spans.len().to_u32()
+    vm.memory_bytes = next_mem
+    std.Vec.push_str(mut vm.strings.bytes, s)
+    vm.strings.spans.push(StrSpan { off: off.to_u32(), len: len.to_u32() })
+    .Ok(idx)
+}
+
+priv fn take_logs(mut vm: Vm) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = vm.logs.len()
+    let i = vm.log_delta_start
+    while i < n {
+        match vm.logs.get_view(i) {
+            .Some(s) => out.push(s.to_owned())
+            .None => {}
+        }
+        i += 1
+    }
+    vm.log_delta_start = n
+    out
+}
+
+priv fn read_reg(vm: Vm, base: u32, idx: u16) -> Value {
+    let at = base.to_u64() + idx.to_u64()
+    match vm.regs.get_cloned(at) {
+        .Some(v) => v
+        .None => Value.Unit
+    }
+}
+
+priv fn write_reg(mut vm: Vm, base: u32, idx: u16, value: Value) {
+    let at = base.to_u64() + idx.to_u64()
+    if at < vm.regs.len() {
+        let view = std.Vec.view_of_mut(mut vm.regs)
+        view[at] = value
+    }
+}
+
+priv fn str_len_of(vm: Vm, idx: u32) -> u64 {
+    match vm.strings.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => sp.len.to_u64()
+        .None => 0
+    }
+}
+
+priv fn str_eq_idx(vm: Vm, a: u32, b: u32) -> bool {
+    if a == b {
+        return true
+    }
+    let sa = vm.get_str(a)
+    let sb = vm.get_str(b)
+    match (sa, sb) {
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
+priv fn str_cmp(a: str, b: str) -> i64 {
+    let la = a.len()
+    let lb = b.len()
+    let n = std.num.min(la, lb)
+    let i: u64 = 0
+    while i < n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x < y {
+            return -1
+        }
+        if x > y {
+            return 1
+        }
+        i += 1
+    }
+    if la < lb {
+        -1
+    } else if la > lb {
+        1
+    } else {
+        0
+    }
+}
+
+priv fn format_float(x: f64) -> str {
+    if std.f64.is_nan(x) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(x) {
+        if x > 0.0 {
+            return "Infinity"
+        }
+        return "-Infinity"
+    }
+    if x == 0.0 {
+        return "0"
+    }
+    let out = std.text.with_capacity(24)
+    out.push_f64_shortest(x)
+    out
+}
+
+priv fn value_to_string(vm: Vm, v: Value) -> str {
+    match v {
+        .Unit => "undefined"
+        .Null => "null"
+        .Bool { value } => {
+            if value {
+                "true"
+            } else {
+                "false"
+            }
+        }
+        .Int { value } => {
+            let out = std.text.with_capacity(24)
+            out.push_i64(value)
+            out
+        }
+        .Float { value } => format_float(value)
+        .Str { idx } => match vm.get_str(idx) {
+            .Some(s) => s
+            .None => ""
+        }
+        .Array { .. } => ""
+        .Object { .. } => "[object Object]"
+        .Ref { .. } => "[object Object]"
+        .Fiber { .. } => "[object Object]"
+        .Error { .. } => "[object Object]"
+    }
+}
+
+priv fn truthy(vm: Vm, v: Value) -> bool {
+    match v {
+        .Unit => false
+        .Null => false
+        .Bool { value } => value
+        .Int { value } => value != 0
+        .Float { value } => value != 0.0 && !std.f64.is_nan(value)
+        .Str { idx } => str_len_of(vm, idx) > 0
+        _ => true
+    }
+}
+
+priv fn value_is_number(v: Value) -> bool {
+    match v {
+        .Int { .. } => true
+        .Float { .. } => true
+        _ => false
+    }
+}
+
+priv fn value_to_f64(v: Value) -> f64 {
+    match v {
+        .Int { value } => std.i64.to_f64(value)
+        .Float { value } => value
+        _ => 0.0
+    }
+}
+
+priv fn neg_zero() -> f64 {
+    std.f64.from_bits(9223372036854775808u64)
+}
+
+priv fn two_pow_63() -> f64 {
+    -std.i64.to_f64(std.i64.MIN)
+}
+
+priv fn is_negative_sign(x: f64) -> bool {
+    std.f64.to_bits(x) >= 9223372036854775808u64
+}
+
+priv fn f64_remainder(x: f64, y: f64) -> f64 {
+    if std.f64.is_nan(x)
+        || std.f64.is_nan(y)
+        || std.f64.is_infinite(x)
+        || y == 0.0
+    {
+        return std.f64.NAN
+    }
+    if std.f64.is_infinite(y) {
+        return x
+    }
+    if x == 0.0 {
+        return x
+    }
+    let q = std.f64.trunc(x / y)
+    let r = x - q * y
+    if r == 0.0 {
+        if is_negative_sign(x) {
+            return neg_zero()
+        }
+        return 0.0
+    }
+    r
+}
+
+priv fn concat_strings(mut vm: Vm, a: str, b: str) -> Result<Value, OpFail> {
+    let out = std.text.with_capacity(a.len() + b.len())
+    out.push(a)
+    out.push(b)
+    match vm.intern_str(out) {
+        .Ok(idx) => .Ok(Value.Str { idx })
+        .Err(kind) => .Err(OpFail.Limit { kind })
+    }
+}
+
+priv fn eval_add(mut vm: Vm, lhs: Value, rhs: Value) -> Result<Value, OpFail> {
+    let lhs_str = match lhs {
+        .Str { .. } => true
+        _ => false
+    }
+    let rhs_str = match rhs {
+        .Str { .. } => true
+        _ => false
+    }
+    if lhs_str || rhs_str {
+        let a = value_to_string(vm, lhs)
+        let b = value_to_string(vm, rhs)
+        return concat_strings(mut vm, a, b)
+    }
+    match (lhs, rhs) {
+        (.Int { value: a }, .Int { value: b }) => {
+            match try { std.i64.checked_add(a, b)? } {
+                .Ok(v) => .Ok(Value.Int { value: v })
+                .Err(_) => {
+                    let fa = std.i64.to_f64(a)
+                    let fb = std.i64.to_f64(b)
+                    .Ok(Value.Float { value: fa + fb })
+                }
+            }
+        }
+        (.Float { .. }, _) | (_, .Float { .. }) => {
+            if value_is_number(lhs) && value_is_number(rhs) {
+                let fa = value_to_f64(lhs)
+                let fb = value_to_f64(rhs)
+                .Ok(Value.Float { value: fa + fb })
+            } else {
+                .Err(OpFail.Type { message: "TypeError: invalid operands for +" })
+            }
+        }
+        _ => .Err(OpFail.Type { message: "TypeError: invalid operands for +" })
+    }
+}
+
+priv fn eval_sub(lhs: Value, rhs: Value) -> Result<Value, OpFail> {
+    match (lhs, rhs) {
+        (.Int { value: a }, .Int { value: b }) => {
+            match try { std.i64.checked_sub(a, b)? } {
+                .Ok(v) => .Ok(Value.Int { value: v })
+                .Err(_) => {
+                    let fa = std.i64.to_f64(a)
+                    let fb = std.i64.to_f64(b)
+                    .Ok(Value.Float { value: fa - fb })
+                }
+            }
+        }
+        _ => {
+            if value_is_number(lhs) && value_is_number(rhs) {
+                let fa = value_to_f64(lhs)
+                let fb = value_to_f64(rhs)
+                .Ok(Value.Float { value: fa - fb })
+            } else {
+                .Err(OpFail.Type { message: "TypeError: invalid operands for -" })
+            }
+        }
+    }
+}
+
+priv fn eval_mul(lhs: Value, rhs: Value) -> Result<Value, OpFail> {
+    match (lhs, rhs) {
+        (.Int { value: a }, .Int { value: b }) => {
+            match try { std.i64.checked_mul(a, b)? } {
+                .Ok(v) => .Ok(Value.Int { value: v })
+                .Err(_) => {
+                    let fa = std.i64.to_f64(a)
+                    let fb = std.i64.to_f64(b)
+                    .Ok(Value.Float { value: fa * fb })
+                }
+            }
+        }
+        _ => {
+            if value_is_number(lhs) && value_is_number(rhs) {
+                let fa = value_to_f64(lhs)
+                let fb = value_to_f64(rhs)
+                .Ok(Value.Float { value: fa * fb })
+            } else {
+                .Err(OpFail.Type { message: "TypeError: invalid operands for *" })
+            }
+        }
+    }
+}
+
+priv fn eval_div(lhs: Value, rhs: Value) -> Result<Value, OpFail> {
+    match (lhs, rhs) {
+        (.Int { value: a }, .Int { value: b }) => {
+            if b == 0 {
+                let fa = std.i64.to_f64(a)
+                let fb = std.i64.to_f64(b)
+                return .Ok(Value.Float { value: fa / fb })
+            }
+            if a == std.i64.MIN && b == -1 {
+                return .Ok(Value.Float { value: two_pow_63() })
+            }
+            let rem = a % b
+            if rem == 0 {
+                .Ok(Value.Int { value: a / b })
+            } else {
+                let fa = std.i64.to_f64(a)
+                let fb = std.i64.to_f64(b)
+                .Ok(Value.Float { value: fa / fb })
+            }
+        }
+        _ => {
+            if value_is_number(lhs) && value_is_number(rhs) {
+                let fa = value_to_f64(lhs)
+                let fb = value_to_f64(rhs)
+                .Ok(Value.Float { value: fa / fb })
+            } else {
+                .Err(OpFail.Type { message: "TypeError: invalid operands for /" })
+            }
+        }
+    }
+}
+
+priv fn eval_mod(lhs: Value, rhs: Value) -> Result<Value, OpFail> {
+    match (lhs, rhs) {
+        (.Int { value: a }, .Int { value: b }) => {
+            if b == 0 {
+                return .Ok(Value.Float { value: std.f64.NAN })
+            }
+            if a == std.i64.MIN && b == -1 {
+                return .Ok(Value.Float { value: neg_zero() })
+            }
+            .Ok(Value.Int { value: a % b })
+        }
+        _ => {
+            if value_is_number(lhs) && value_is_number(rhs) {
+                let fa = value_to_f64(lhs)
+                let fb = value_to_f64(rhs)
+                .Ok(Value.Float { value: f64_remainder(fa, fb) })
+            } else {
+                .Err(OpFail.Type { message: "TypeError: invalid operands for %" })
+            }
+        }
+    }
+}
+
+priv fn numeric_compare(op: Op, fa: f64, fb: f64) -> bool {
+    match op {
+        .Lt => fa < fb
+        .Le => fa <= fb
+        .Gt => fa > fb
+        .Ge => fa >= fb
+        _ => false
+    }
+}
+
+priv fn eval_compare(mut vm: Vm, op: Op, lhs: Value, rhs: Value) -> Result<Value, OpFail> {
+    match (lhs, rhs) {
+        (.Int { value: a }, .Int { value: b }) => {
+            let result = match op {
+                .Lt => a < b
+                .Le => a <= b
+                .Gt => a > b
+                .Ge => a >= b
+                _ => false
+            }
+            .Ok(Value.Bool { value: result })
+        }
+        (.Str { idx: a }, .Str { idx: b }) => {
+            let sa = match vm.get_str(a) {
+                .Some(s) => s
+                .None => ""
+            }
+            let sb = match vm.get_str(b) {
+                .Some(s) => s
+                .None => ""
+            }
+            let c = str_cmp(sa, sb)
+            let result = match op {
+                .Lt => c < 0
+                .Le => c <= 0
+                .Gt => c > 0
+                .Ge => c >= 0
+                _ => false
+            }
+            .Ok(Value.Bool { value: result })
+        }
+        _ => {
+            if value_is_number(lhs) && value_is_number(rhs) {
+                let fa = value_to_f64(lhs)
+                let fb = value_to_f64(rhs)
+                .Ok(Value.Bool { value: numeric_compare(op, fa, fb) })
+            } else {
+                .Err(OpFail.Type { message: "TypeError: invalid operands for comparison" })
+            }
+        }
+    }
+}
+
+priv fn eval_equality(vm: Vm, lhs: Value, rhs: Value) -> bool {
+    match (lhs, rhs) {
+        (.Int { value: a }, .Int { value: b }) => a == b
+        (.Float { value: a }, .Float { value: b }) => a == b
+        (.Int { value: a }, .Float { value: b }) => std.i64.to_f64(a) == b
+        (.Float { value: a }, .Int { value: b }) => a == std.i64.to_f64(b)
+        (.Bool { value: a }, .Bool { value: b }) => a == b
+        (.Unit, .Unit) => true
+        (.Null, .Null) => true
+        (.Str { idx: a }, .Str { idx: b }) => str_eq_idx(vm, a, b)
+        (.Array { idx: a }, .Array { idx: b }) => a == b
+        (.Object { idx: a }, .Object { idx: b }) => a == b
+        (.Ref { idx: a }, .Ref { idx: b }) => a == b
+        (.Fiber { idx: a }, .Fiber { idx: b }) => a == b
+        (.Error { idx: a }, .Error { idx: b }) => a == b
+        _ => false
+    }
+}
+
+priv fn eval_unary(op: Op, v: Value) -> Result<Value, OpFail> {
+    match op {
+        .Not => .Ok(Value.Bool { value: !truthy_simple(v) }),
+        .Neg => match v {
+            .Int { value: i } => {
+                if i == 0 {
+                    .Ok(Value.Float { value: neg_zero() })
+                } else if i == std.i64.MIN {
+                    .Ok(Value.Float { value: two_pow_63() })
+                } else {
+                    .Ok(Value.Int { value: -i })
+                }
+            }
+            .Float { value: x } => .Ok(Value.Float { value: -x }),
+            _ => .Err(OpFail.Type { message: "TypeError: invalid operand for unary -" })
+        },
+        _ => .Err(OpFail.Type { message: "TypeError: invalid unary operator" })
+    }
+}
+
+priv fn truthy_simple(v: Value) -> bool {
+    match v {
+        .Unit => false
+        .Null => false
+        .Bool { value } => value
+        .Int { value } => value != 0
+        .Float { value } => value != 0.0 && !std.f64.is_nan(value)
+        .Str { .. } => true
+        _ => true
+    }
+}
+
+priv fn eval_binary(mut vm: Vm, op: Op, lhs: Value, rhs: Value) -> Result<Value, OpFail> {
+    match op {
+        .Add => eval_add(mut vm, lhs, rhs)
+        .Sub => eval_sub(lhs, rhs)
+        .Mul => eval_mul(lhs, rhs)
+        .Div => eval_div(lhs, rhs)
+        .Mod => eval_mod(lhs, rhs)
+        .StrConcat => {
+            let a = value_to_string(vm, lhs)
+            let b = value_to_string(vm, rhs)
+            concat_strings(mut vm, a, b)
+        }
+        .Eq => .Ok(Value.Bool { value: eval_equality(vm, lhs, rhs) }),
+        .Ne => .Ok(Value.Bool { value: !eval_equality(vm, lhs, rhs) }),
+        .Lt | .Le | .Gt | .Ge => eval_compare(mut vm, op, lhs, rhs),
+        _ => .Err(OpFail.Type { message: "TypeError: invalid binary operator" })
+    }
+}
+
+priv fn fail_runtime(mut vm: Vm, message: str) -> VmStatus {
+    let len = message.len()
+    let cost = len + 8 + 20
+    let next_mem = vm.memory_bytes + cost
+    if next_mem > vm.limits.max_memory_bytes {
+        vm.state = VmState.LimitExceeded
+        return VmStatus.LimitExceeded { limit: .Memory, logs: take_logs(mut vm) }
+    }
+    let off = vm.strings.bytes.len().to_u32()
+    let idx = vm.strings.spans.len().to_u32()
+    let err_idx = vm.errors.entries.len().to_u32()
+    vm.memory_bytes = next_mem
+    std.Vec.push_str(mut vm.strings.bytes, message)
+    vm.strings.spans.push(StrSpan { off, len: len.to_u32() })
+    vm.errors.entries.push(Value.Str { idx })
+    vm.state = VmState.Failed
+    VmStatus.Failed { error: Value.Error { idx: err_idx }, logs: take_logs(mut vm) }
+}
+
+priv fn fail_op(mut vm: Vm, failure: OpFail) -> VmStatus {
+    match failure {
+        .Type { message } => fail_runtime(mut vm, message)
+        .Limit { kind } => {
+            vm.state = VmState.LimitExceeded
+            VmStatus.LimitExceeded { limit: kind, logs: take_logs(mut vm) }
+        }
+    }
+}
+
+priv fn limit_status(mut vm: Vm, kind: LimitKind) -> VmStatus {
+    vm.state = VmState.LimitExceeded
+    VmStatus.LimitExceeded { limit: kind, logs: take_logs(mut vm) }
+}
+
+priv fn finish_done(mut vm: Vm, value: Value) -> VmStatus {
+    vm.state = VmState.Done
+    VmStatus.Done { value, logs: take_logs(mut vm) }
+}
+
+priv fn finish_failed(mut vm: Vm, error: Value) -> VmStatus {
+    vm.state = VmState.Failed
+    VmStatus.Failed { error, logs: take_logs(mut vm) }
+}
+
+priv fn run(mut vm: Vm) -> VmStatus {
+    loop (pc: u32 = vm.pc) {
+        if vm.fuel_remaining == 0 {
+            vm.pc = pc
+            return limit_status(mut vm, .Fuel)
+        }
+        vm.fuel_remaining -= 1
+        let inst = match vm.program.code.get_cloned(pc.to_u64()) {
+            .Some(i) => i
+            .None => {
+                vm.pc = pc
+                vm.state = VmState.Rejected
+                return VmStatus.Rejected {
+                    error: invalid_program_diag("PC is out of bounds")
+                    logs: take_logs(mut vm)
+                }
+            }
+        }
+        let base = vm.frame_base
+        match inst.op {
+            .LdConst => {
+                let v = match vm.program.const_pool.get_cloned(inst.imm.to_u64()) {
+                    .Some(v) => v
+                    .None => Value.Unit
+                }
+                write_reg(mut vm, base, inst.a, v)
+                continue(pc + 1)
+            }
+            .Move => {
+                let v = read_reg(vm, base, inst.b)
+                write_reg(mut vm, base, inst.a, v)
+                continue(pc + 1)
+            }
+            .Add | .Sub | .Mul | .Div | .Mod | .StrConcat | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+                let lhs = read_reg(vm, base, inst.b)
+                let rhs = read_reg(vm, base, inst.c)
+                match eval_binary(mut vm, inst.op, lhs, rhs) {
+                    .Ok(v) => {
+                        write_reg(mut vm, base, inst.a, v)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => {
+                        vm.pc = pc
+                        return fail_op(mut vm, failure)
+                    }
+                }
+            }
+            .Neg | .Not => {
+                let src = read_reg(vm, base, inst.b)
+                match eval_unary(inst.op, src) {
+                    .Ok(v) => {
+                        write_reg(mut vm, base, inst.a, v)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => {
+                        vm.pc = pc
+                        return fail_op(mut vm, failure)
+                    }
+                }
+            }
+            .Jmp => continue(inst.imm),
+            .JmpIfFalse => {
+                let cond = read_reg(vm, base, inst.a)
+                if !truthy(vm, cond) {
+                    continue(inst.imm)
+                }
+                continue(pc + 1)
+            }
+            .JmpIfTrue => {
+                let cond = read_reg(vm, base, inst.a)
+                if truthy(vm, cond) {
+                    continue(inst.imm)
+                }
+                continue(pc + 1)
+            }
+            .CallFn => {
+                let callee = match vm.program.functions.get_cloned(inst.imm.to_u64()) {
+                    .Some(f) => f
+                    .None => {
+                        vm.pc = pc
+                        return fail_runtime(mut vm, "TypeError: invalid call target")
+                    }
+                }
+                let cur = match vm.frames.get_cloned(vm.frames.len() - 1) {
+                    .Some(f) => f
+                    .None => {
+                        vm.pc = pc
+                        return fail_runtime(mut vm, "TypeError: missing call frame")
+                    }
+                }
+                if inst.c != callee.param_count {
+                    vm.pc = pc
+                    return fail_runtime(mut vm, "TypeError: argument count mismatch")
+                }
+                if vm.frames.len() >= vm.limits.max_call_depth.to_u64() {
+                    vm.pc = pc
+                    return limit_status(mut vm, .CallDepth)
+                }
+                let caller_base = cur.base
+                let new_base = caller_base + cur.reg_count.to_u32()
+                let need_end = new_base.to_u64() + callee.reg_count.to_u64()
+                let extra = if need_end > vm.regs.len() {
+                    (need_end - vm.regs.len()) * mem_size_of_value()
+                } else {
+                    0
+                }
+                let next_mem = vm.memory_bytes + extra
+                if next_mem > vm.limits.max_memory_bytes {
+                    vm.pc = pc
+                    return limit_status(mut vm, .Memory)
+                }
+                vm.memory_bytes = next_mem
+                let spare = if need_end > vm.regs.len() {
+                    need_end - vm.regs.len()
+                } else {
+                    0
+                }
+                std.Vec.reserve(mut vm.regs, spare)
+                for _ in 0..spare {
+                    vm.regs.push(Value.Unit)
+                }
+                let i: u16 = 0
+                while i < inst.c {
+                    let arg = read_reg(vm, caller_base, inst.b + i)
+                    write_reg(mut vm, new_base, i, arg)
+                    i += 1
+                }
+                vm.frames.push(Frame {
+                    fn_id: inst.imm
+                    ret_pc: pc + 1
+                    ret_dst: inst.a
+                    base: new_base
+                    reg_count: callee.reg_count
+                })
+                vm.frame_base = new_base
+                vm.pc = callee.entry_pc
+                continue(callee.entry_pc)
+            }
+            .Ret => {
+                let value = read_reg(vm, base, inst.a)
+                let depth = vm.frames.len()
+                if depth <= 1 {
+                    vm.pc = pc
+                    return finish_done(mut vm, value)
+                }
+                let callee_frame = match vm.frames.get_cloned(depth - 2) {
+                    .Some(f) => f
+                    .None => {
+                        vm.pc = pc
+                        return fail_runtime(mut vm, "TypeError: missing caller frame")
+                    }
+                }
+                let finished = match vm.frames.get_cloned(depth - 1) {
+                    .Some(f) => f
+                    .None => Frame { fn_id: 0, ret_pc: 0, ret_dst: 0, base: 0, reg_count: 0 }
+                }
+                vm.frames.truncate(depth - 1)
+                vm.frame_base = callee_frame.base
+                write_reg(mut vm, callee_frame.base, finished.ret_dst, value)
+                vm.pc = finished.ret_pc
+                continue(finished.ret_pc)
+            }
+            .Succeed => {
+                let value = read_reg(vm, base, inst.a)
+                vm.pc = pc
+                return finish_done(mut vm, value)
+            }
+            .Fail => {
+                let value = read_reg(vm, base, inst.a)
+                vm.pc = pc
+                return finish_failed(mut vm, value)
+            }
+            .CallSvc => {
+                let kind = match vm.service_kinds.get_cloned(inst.imm.to_u64()) {
+                    .Some(k) => k
+                    .None => 0
+                }
+                if kind == 1 {
+                    let out = std.text.with_capacity(32)
+                    let argc = inst.c.to_u64()
+                    let i: u64 = 0
+                    while i < argc {
+                        if i > 0 {
+                            out.push(" ")
+                        }
+                        let arg = read_reg(vm, base, (inst.b.to_u64() + i).to_u16())
+                        let text = value_to_string(vm, arg)
+                        out.push(text)
+                        i += 1
+                    }
+                    let len = out.len()
+                    let next_mem = vm.memory_bytes + len
+                    if next_mem > vm.limits.max_memory_bytes {
+                        vm.pc = pc
+                        return limit_status(mut vm, .Memory)
+                    }
+                    let next_out = vm.output_bytes + len
+                    if next_out > vm.limits.max_output_bytes {
+                        vm.pc = pc
+                        return limit_status(mut vm, .OutputBytes)
+                    }
+                    vm.memory_bytes = next_mem
+                    vm.output_bytes = next_out
+                    vm.logs.push(out)
+                    write_reg(mut vm, base, inst.a, Value.Unit)
+                    continue(pc + 1)
+                }
+                if kind == 2 {
+                    let now = vm.virtual_time_ms.to_i64()
+                    write_reg(mut vm, base, inst.a, Value.Int { value: now })
+                    continue(pc + 1)
+                }
+                vm.pc = pc
+                return fail_runtime(mut vm, "TypeError: unknown service")
+            }
+            .CallTool => {
+                if vm.tool_calls_used >= vm.limits.max_tool_calls {
+                    vm.pc = pc
+                    return limit_status(mut vm, .ToolCalls)
+                }
+                let pending_cost = 32
+                let next_mem = vm.memory_bytes + pending_cost
+                if next_mem > vm.limits.max_memory_bytes {
+                    vm.pc = pc
+                    return limit_status(mut vm, .Memory)
+                }
+                vm.memory_bytes = next_mem
+                vm.tool_calls_used += 1
+                let call_id = vm.next_call_id
+                vm.next_call_id += 1
+                let args: Value = if inst.c == 1 {
+                    read_reg(vm, base, inst.b)
+                } else {
+                    Value.Unit
+                }
+                let tool_name = match vm.program.tools.get_cloned(inst.imm.to_u64()) {
+                    .Some(t) => t
+                    .None => ""
+                }
+                let request = ToolRequest {
+                    call_id
+                    tool_id: inst.imm
+                    tool: tool_name
+                    args
+                }
+                vm.pending_call = .Some(request.clone())
+                vm.state = VmState.NeedTools
+                vm.pc = pc
+                let batch: Vec<ToolRequest> = Vec.new()
+                batch.push(request)
+                return VmStatus.NeedTools { batch, logs: take_logs(mut vm) }
+            }
+            .Halt => {
+                vm.pc = pc
+                return finish_done(mut vm, Value.Unit)
+            }
+        }
+    }
+}
+
+/// Starts a fresh handle with the supplied limits and runs to a terminal
+/// status or `NeedTools`.
+pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
+    if vm.state != VmState.Ready {
+        return VmStatus.Rejected {
+            error: handle_state_diag("step")
+            logs: take_logs(mut vm)
+        }
+    }
+    vm.limits = limits
+    vm.fuel_remaining = limits.fuel
+    match verify_program(vm.program) {
+        .Err(d) => {
+            vm.state = VmState.Rejected
+            return VmStatus.Rejected { error: d, logs: take_logs(mut vm) }
+        }
+        .Ok(_) => {}
+    }
+    if limits.max_fibers == 0 {
+        return limit_status(mut vm, .Fibers)
+    }
+    let root_regs = match vm.program.functions.get_cloned(0) {
+        .Some(f) => f.reg_count
+        .None => 0
+    }
+    let init_cost = program_memory(vm.program) + 64 + vm.regs.len() * mem_size_of_value()
+    let next_mem = vm.memory_bytes + init_cost
+    if next_mem > limits.max_memory_bytes {
+        return limit_status(mut vm, .Memory)
+    }
+    vm.memory_bytes = next_mem
+    if vm.frames.is_empty() {
+        vm.frames.push(Frame {
+            fn_id: 0
+            ret_pc: 0
+            ret_dst: 0
+            base: 0
+            reg_count: root_regs
+        })
+    }
+    vm.frame_base = 0
+    let entry_pc = match vm.program.functions.get_cloned(0) {
+        .Some(f) => f.entry_pc
+        .None => 0
+    }
+    vm.pc = entry_pc
+    vm.state = VmState.Running
+    run(mut vm)
+}
+
+/// Resumes a suspended handle with one result per pending tool call. Bad
+/// state yields `E_HANDLE_STATE`; missing, duplicate, or unknown call IDs yield
+/// `E_PROTOCOL` without consuming the pending call.
+pub fn Vm.resume_tools(mut vm: Vm, results: [ToolResult]) -> VmStatus {
+    if vm.state != VmState.NeedTools {
+        return VmStatus.Rejected {
+            error: handle_state_diag("resume_tools")
+            logs: take_logs(mut vm)
+        }
+    }
+    let pending = match vm.pending_call {
+        .Some(p) => p
+        .None => {
+            return VmStatus.Rejected {
+                error: handle_state_diag("resume_tools")
+                logs: take_logs(mut vm)
+            }
+        }
+    }
+    if results.len() != 1 {
+        return VmStatus.Rejected {
+            error: protocol_diag("results must contain exactly one entry per pending call")
+            logs: take_logs(mut vm)
+        }
+    }
+    let result = results[0]
+    if result.call_id != pending.call_id {
+        return VmStatus.Rejected {
+            error: protocol_diag("result call_id does not match the pending call")
+            logs: take_logs(mut vm)
+        }
+    }
+    let inst = match vm.program.code.get_cloned(vm.pc.to_u64()) {
+        .Some(i) => i
+        .None => {
+            vm.state = VmState.Rejected
+            return VmStatus.Rejected {
+                error: invalid_program_diag("suspended PC is out of bounds")
+                logs: take_logs(mut vm)
+            }
+        }
+    }
+    if inst.op != Op.CallTool {
+        vm.state = VmState.Rejected
+        return VmStatus.Rejected {
+            error: invalid_program_diag("suspended PC is not a CALL_TOOL")
+            logs: take_logs(mut vm)
+        }
+    }
+    vm.pending_call = .None
+    if !result.ok {
+        return finish_failed(mut vm, result.payload)
+    }
+    write_reg(mut vm, vm.frame_base, inst.a, result.payload)
+    vm.pc = vm.pc + 1
+    vm.state = VmState.Running
+    run(mut vm)
+}
+
+test "limits defaults and limit kind names" {
+    let d = Limits.default_limits()
+    assert d.fuel == 10_000_000
+    assert d.max_memory_bytes == 16_777_216
+    assert d.max_fibers == 64
+    assert d.max_tool_calls == 256
+    assert d.max_output_bytes == 65_536
+    assert d.max_call_depth == 64
+    assert LimitKind.Fuel.as_str() == "fuel"
+    assert LimitKind.Memory.as_str() == "memory"
+    assert LimitKind.Fibers.as_str() == "fibers"
+    assert LimitKind.ToolCalls.as_str() == "tool_calls"
+    assert LimitKind.OutputBytes.as_str() == "output_bytes"
+    assert LimitKind.CallDepth.as_str() == "call_depth"
+}
+
+test "succeed, fail, precedence and short-circuit operators" {
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1 + 2 * 3)", [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 7
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1 + 2 * 3 === 7 && !false || false)", [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(\"a\" && 5)", [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 5
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(0 || 9)", [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 9
+        _ => assert false
+    }
+    let fail_src = "import { Effect } from \"effect\"\nexport default Effect.fail(\"nope\")"
+    match compile_m1_source(fail_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Failed { error: .Str { idx }, .. } => assert vm.get_str(idx) == .Some("nope")
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "effect gen declarations, reassignment, if else if and block shadowing" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const x = 1
+    let out = 0
+    if (false) {
+        out = 100
+    } else if (true) {
+        const x = 2
+        out = out + x
+    } else {
+        out = 200
+    }
+    out = out + x
+    return out
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 3
+        _ => assert false
+    }
+
+    let nested = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    if (false) {
+        return 1
+    } else if (false) {
+        return 2
+    } else {
+        return 3
+    }
+})"#
+    match run_m1_source(nested, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 3
+        _ => assert false
+    }
+
+    let falloff = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const x = 1
+})"#
+    match run_m1_source(falloff, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Unit, .. }, .. } => {}
+        _ => assert false
+    }
+
+    let unbound = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    return missing
+})"#
+    match compile_m1_source(unbound, [], []) {
+        .Err(d) => assert d.code == DiagCode.Syntax
+        .Ok(_) => assert false
+    }
+}
+
+test "template literal expands utf-8 strings with string conversion" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const who = "世界"
+    const n = 1 + 2 * 3
+    return `héllo ${who} — ${n} — ${true} — ${null} — ${undefined}`
+})"#
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Str { idx }, .. } => {
+                    assert vm.get_str(idx) == .Some("héllo 世界 — 7 — true — null — undefined")
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "console log joins args and emits deltas; clock now is zero" {
+    let src = r#"import { Effect, Console, Clock } from "effect"
+Effect.gen(function* () {
+    let n = 1
+    n = n + 2
+    yield* Console.log("héllo", n, true, null, undefined)
+    yield* Clock.now
+    yield* Console.log("done")
+    return n
+})"#
+    match compile_m1_source(src, ["Console.log", "Clock.now"], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value: n }, logs } => {
+                    assert n == 3
+                    assert logs.len() == 2
+                    assert logs[0] == "héllo 3 true null undefined"
+                    assert logs[1] == "done"
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .CallSvc, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    let services: Vec<str> = Vec.new()
+    services.push("Clock.now")
+    let p = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(p)
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Int { value: n }, .. } => assert n == 0
+        _ => assert false
+    }
+}
+
+test "javascript arithmetic promotion and division edge cases" {
+    let sut = Limits.default_limits()
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(9223372036854775807 + 1)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert x == -std.i64.to_f64(std.i64.MIN)
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(9223372036854775807 * 2)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert x > 0.0
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(-9223372036854775807 - 1 - 1)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert x < 0.0
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(-(-9223372036854775807 - 1))", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert x == -std.i64.to_f64(std.i64.MIN)
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(-0)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert std.f64.to_bits(x) == 9223372036854775808u64
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed((-9223372036854775807 - 1) / -1)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert x == -std.i64.to_f64(std.i64.MIN)
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1 / 0)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert std.f64.is_infinite(x) && x > 0.0
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(-1 / 0)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert std.f64.is_infinite(x) && x < 0.0
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(0 / 0)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert std.f64.is_nan(x)
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(5 % 0)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert std.f64.is_nan(x)
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed((-9223372036854775807 - 1) % -1)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert std.f64.to_bits(x) == 9223372036854775808u64
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(5.5 % 2)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert x == 1.5
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(6 / 2)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 3
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1 / 2)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert x == 0.5
+        _ => assert false
+    }
+}
+
+test "javascript equality, comparisons, truthiness and type errors" {
+    let sut = Limits.default_limits()
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1 === 1.0)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(-0 === 0)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(undefined !== null && undefined === undefined)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed((0 / 0) === (0 / 0))", [], [], sut) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert !b
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed((0 / 0) !== (0 / 0))", [], [], sut) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed((0 / 0) < 1 || (0 / 0) >= 1)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert !b
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(\"a\" < \"b\" && \"b\" <= \"b\" && \"c\" > \"a\")", [], [], sut) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(!!(\"\" || 0 || null || undefined || false) === false && !!5 && !!\"/x\")", [], [], sut) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(\"a\" + 1 + true + null + undefined)", [], [], sut) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("a1truenullundefined")
+        }
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(\"a\" - 1)", [], [], sut) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(msg) => assert msg.contains("TypeError")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "tool calls suspend with need_tools and resume with results" {
+    let src = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    yield* search("alpha")
+    return 1
+})"#
+    match compile_m1_source(src, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, logs } => {
+                    assert logs.is_empty()
+                    assert batch.len() == 1
+                    assert batch[0].call_id == 1
+                    assert batch[0].tool_id == 0
+                    assert batch[0].tool == "search"
+                    match batch[0].args {
+                        .Str { idx } => assert vm.get_str(idx) == .Some("alpha")
+                        _ => assert false
+                    }
+                    match vm.resume_tools([]) {
+                        .Rejected { error, .. } => assert error.code == DiagCode.Protocol
+                        _ => assert false
+                    }
+                    let wrong = ToolResult { call_id: 2, ok: true, payload: Value.Unit }
+                    match vm.resume_tools([wrong]) {
+                        .Rejected { error, .. } => assert error.code == DiagCode.Protocol
+                        _ => assert false
+                    }
+                    let dup1 = ToolResult { call_id: 1, ok: true, payload: Value.Unit }
+                    let dup2 = ToolResult { call_id: 1, ok: true, payload: Value.Unit }
+                    match vm.resume_tools([dup1, dup2]) {
+                        .Rejected { error, .. } => assert error.code == DiagCode.Protocol
+                        _ => assert false
+                    }
+                    let ok = ToolResult { call_id: 1, ok: true, payload: Value.Int { value: 42 } }
+                    match vm.resume_tools([ok]) {
+                        .Done { value: .Int { value: n }, .. } => assert n == 1
+                        _ => assert false
+                    }
+                    match vm.resume_tools([ok]) {
+                        .Rejected { error, .. } => assert error.code == DiagCode.HandleState
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "tool result payload on success and failure" {
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .CallTool, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    let tools: Vec<str> = Vec.new()
+    tools.push("echo")
+    let p = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(p)
+    match vm.step(Limits.default_limits()) {
+        .NeedTools { batch, .. } => assert batch.len() == 1
+        _ => assert false
+    }
+    let ok = ToolResult { call_id: 1, ok: true, payload: Value.Int { value: 99 } }
+    match vm.resume_tools([ok]) {
+        .Done { value: .Int { value: n }, .. } => assert n == 99
+        _ => assert false
+    }
+
+    let fail_src = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    yield* search("x")
+    return 1
+})"#
+    match compile_m1_source(fail_src, [], ["search"]) {
+        .Ok(p2) => {
+            let vm2 = Vm.new(p2)
+            match vm2.step(Limits.default_limits()) {
+                .NeedTools { .. } => {}
+                _ => assert false
+            }
+            let sidx: u32 = match vm2.intern_str("timeout") {
+                .Ok(i) => i
+                .Err(_) => {
+                    assert false
+                    0
+                }
+            }
+            let fail = ToolResult { call_id: 1, ok: false, payload: Value.Str { idx: sidx } }
+            match vm2.resume_tools([fail]) {
+                .Failed { error: .Str { idx }, .. } => assert vm2.get_str(idx) == .Some("timeout")
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "sequential tool calls, log deltas and handle state checks" {
+    let src = r#"import { Effect, Console } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    yield* Console.log("before")
+    yield* search("one")
+    yield* search("two")
+    yield* Console.log("after")
+    return 7
+})"#
+    match compile_m1_source(src, ["Console.log"], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.resume_tools([]) {
+                .Rejected { error, .. } => assert error.code == DiagCode.HandleState
+                _ => assert false
+            }
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, logs } => {
+                    assert batch[0].call_id == 1
+                    assert logs.len() == 1
+                    assert logs[0] == "before"
+                    match vm.step(Limits.default_limits()) {
+                        .Rejected { error, .. } => assert error.code == DiagCode.HandleState
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+            let r1 = ToolResult { call_id: 1, ok: true, payload: Value.Unit }
+            match vm.resume_tools([r1]) {
+                .NeedTools { batch, logs } => {
+                    assert batch[0].call_id == 2
+                    match batch[0].args {
+                        .Str { idx } => assert vm.get_str(idx) == .Some("two")
+                        _ => assert false
+                    }
+                    assert logs.is_empty()
+                }
+                _ => assert false
+            }
+            let r2 = ToolResult { call_id: 2, ok: true, payload: Value.Unit }
+            match vm.resume_tools([r2]) {
+                .Done { value: .Int { value: n }, logs } => {
+                    assert n == 7
+                    assert logs.len() == 1
+                    assert logs[0] == "after"
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "fuel and tool call limits terminate cleanly and persist across resume" {
+    let ok = "import { Effect } from \"effect\"\nEffect.succeed(1)"
+    let d = Limits.default_limits()
+    d.fuel = 1
+    match run_m1_source(ok, [], [], d) {
+        M1Outcome { status: .LimitExceeded { limit: .Fuel, .. }, .. } => {}
+        _ => assert false
+    }
+    let d2 = Limits.default_limits()
+    d2.fuel = 2
+    match run_m1_source(ok, [], [], d2) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 1
+        _ => assert false
+    }
+
+    let src = r#"import { Effect, Console } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    yield* Console.log("a")
+    yield* search()
+    yield* Console.log("b")
+    return 1
+})"#
+    let d3 = Limits.default_limits()
+    d3.fuel = 4
+    match compile_m1_source(src, ["Console.log"], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(d3) {
+                .NeedTools { logs, .. } => {
+                    assert logs.len() == 1
+                    assert logs[0] == "a"
+                }
+                _ => assert false
+            }
+            let r = ToolResult { call_id: 1, ok: true, payload: Value.Unit }
+            match vm.resume_tools([r]) {
+                .LimitExceeded { limit: .Fuel, .. } => {}
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+
+    let two_tools = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    yield* search()
+    yield* search()
+    return 1
+})"#
+    let d4 = Limits.default_limits()
+    d4.max_tool_calls = 1
+    match compile_m1_source(two_tools, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(d4) {
+                .NeedTools { batch, .. } => assert batch[0].call_id == 1
+                _ => assert false
+            }
+            let r = ToolResult { call_id: 1, ok: true, payload: Value.Unit }
+            match vm.resume_tools([r]) {
+                .LimitExceeded { limit: .ToolCalls, .. } => {}
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "memory and output byte limits fail without partial mutation" {
+    let tiny = "import { Effect } from \"effect\"\nEffect.succeed(1)"
+    let d = Limits.default_limits()
+    d.max_memory_bytes = 1
+    match run_m1_source(tiny, [], [], d) {
+        M1Outcome { status: .LimitExceeded { limit: .Memory, .. }, .. } => {}
+        _ => assert false
+    }
+
+    let growing = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let s = "abcdefgh"
+    s = s + s
+    s = s + s
+    return s
+})"#
+    match compile_m1_source(growing, [], []) {
+        .Ok(p) => {
+            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * mem_size_of_value()
+            let d2 = Limits.default_limits()
+            d2.max_memory_bytes = base + 20
+            let vm = Vm.new(p)
+            match vm.step(d2) {
+                .LimitExceeded { limit: .Memory, .. } => {}
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+
+    let log_src = r#"import { Effect, Console } from "effect"
+Effect.gen(function* () {
+    yield* Console.log("abcd")
+    return 1
+})"#
+    let d3 = Limits.default_limits()
+    d3.max_output_bytes = 3
+    match run_m1_source(log_src, ["Console.log"], [], d3) {
+        M1Outcome { status: .LimitExceeded { limit: .OutputBytes, logs }, .. } => {
+            assert logs.is_empty()
+        }
+        _ => assert false
+    }
+
+    let utf8_log = r#"import { Effect, Console } from "effect"
+Effect.gen(function* () {
+    yield* Console.log("é")
+    return 1
+})"#
+    let d4 = Limits.default_limits()
+    d4.max_output_bytes = 1
+    match run_m1_source(utf8_log, ["Console.log"], [], d4) {
+        M1Outcome { status: .LimitExceeded { limit: .OutputBytes, .. }, .. } => {}
+        _ => assert false
+    }
+
+    let two_logs = r#"import { Effect, Console } from "effect"
+Effect.gen(function* () {
+    yield* Console.log("ab")
+    yield* Console.log("cd")
+    return 1
+})"#
+    let d5 = Limits.default_limits()
+    d5.max_output_bytes = 3
+    match run_m1_source(two_logs, ["Console.log"], [], d5) {
+        M1Outcome { status: .LimitExceeded { limit: .OutputBytes, logs }, .. } => {
+            assert logs.len() == 1
+            assert logs[0] == "ab"
+        }
+        _ => assert false
+    }
+
+    match compile_m1_source(tiny, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            vm.limits = Limits {
+                fuel: 100
+                max_memory_bytes: 0
+                max_fibers: 64
+                max_tool_calls: 256
+                max_output_bytes: 65_536
+                max_call_depth: 64
+            }
+            match vm.intern_str("x") {
+                .Err(.Memory) => {}
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "short-circuit operators do not mutate local bindings" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let a = 2
+    let b = 0
+    const x = a && 3
+    const y = b || 5
+    return a * 100 + b * 10 + x + y
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 208
+        _ => assert false
+    }
+}
+
+test "call frames, returns and call depth limit" {
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .CallFn, a: 1, b: 0, c: 1, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 3, reg_count: 1, param_count: 1, max_handler_depth: 0 })
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 5 })
+    let p = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(p)
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Int { value: n }, .. } => assert n == 5
+        _ => assert false
+    }
+
+    let code2: Vec<Inst> = Vec.new()
+    code2.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code2.push(Inst { op: .CallFn, a: 1, b: 0, c: 1, imm: 1 })
+    code2.push(Inst { op: .Succeed, a: 1, b: 0, c: 0, imm: 0 })
+    code2.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs2: Vec<FuncMeta> = Vec.new()
+    funcs2.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    funcs2.push(FuncMeta { entry_pc: 3, reg_count: 1, param_count: 1, max_handler_depth: 0 })
+    let pool2: Vec<Value> = Vec.new()
+    pool2.push(Value.Int { value: 5 })
+    let p2 = Program {
+        const_pool: pool2
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs2
+        code: code2
+    }
+    let d = Limits.default_limits()
+    d.max_call_depth = 1
+    let vm2 = Vm.new(p2)
+    match vm2.step(d) {
+        .LimitExceeded { limit: .CallDepth, .. } => {}
+        _ => assert false
+    }
+}
