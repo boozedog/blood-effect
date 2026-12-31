@@ -100,6 +100,50 @@ pub struct ErrorArena {
 }
 
 @derive(Copy)
+pub struct SpanRange {
+    pub off: u32
+    pub len: u32
+}
+
+pub struct ArrayArena {
+    pub elems: Vec<Value>
+    pub spans: Vec<SpanRange>
+}
+
+@derive(Copy)
+pub struct ObjEntry {
+    pub key: u32
+    pub value: Value
+}
+
+pub struct ObjectArena {
+    pub entries: Vec<ObjEntry>
+    pub spans: Vec<SpanRange>
+}
+
+@derive(Copy, Eq)
+priv enum ArrayOpKind {
+    Map
+    Filter
+    Find
+}
+
+@derive(Copy)
+priv struct ArrayOpState {
+    kind: ArrayOpKind
+    arr_idx: u32
+    arr_len: u32
+    next_index: u32
+    result_idx: u32
+    env: Value
+    fn_id: u32
+    found_val: Value
+    frame_depth: u32
+    ret_pc: u32
+    ret_dst: u16
+}
+
+@derive(Copy)
 priv struct Frame {
     fn_id: u32
     ret_pc: u32
@@ -107,6 +151,7 @@ priv struct Frame {
     base: u32
     reg_count: u16
     handler_base: u32
+    sync_cb: bool
 }
 
 /// Single-fiber M1 VM. All variable-size guest data is held in flat arenas.
@@ -114,6 +159,9 @@ pub struct Vm {
     pub program: Program
     pub strings: StrArena
     pub errors: ErrorArena
+    pub arrays: ArrayArena
+    pub objects: ObjectArena
+    pub array_ops: Vec<ArrayOpState>
     pub regs: Vec<Value>
     pub frames: Vec<Frame>
     pub handlers: Vec<HandlerEntry>
@@ -233,6 +281,9 @@ pub fn Vm.new(program: Program) -> Vm {
         program: program.clone()
         strings: StrArena { bytes, spans }
         errors: ErrorArena { entries: Vec.new() }
+        arrays: ArrayArena { elems: Vec.new(), spans: Vec.new() }
+        objects: ObjectArena { entries: Vec.new(), spans: Vec.new() }
+        array_ops: Vec.new()
         regs
         frames: Vec.new()
         handlers: Vec.new()
@@ -282,20 +333,381 @@ pub fn Vm.intern_str(mut vm: Vm, s: str) -> Result<u32, LimitKind> {
     if len > std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
+    if vm.strings.spans.len() >= std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
     let off = vm.strings.bytes.len()
-    if off + len > std.u32.MAX.to_u64() {
+    let end = match try { off.checked_add(len)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    if end > std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
-    let cost = len + 8
-    let next_mem = vm.memory_bytes + cost
-    if next_mem > vm.limits.max_memory_bytes {
-        return .Err(.Memory)
+    let cost = match try { len.checked_add(8u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
     }
+    charge_memory(mut vm, cost)?
     let idx = vm.strings.spans.len().to_u32()
-    vm.memory_bytes = next_mem
     std.Vec.push_str(mut vm.strings.bytes, s)
     vm.strings.spans.push(StrSpan { off: off.to_u32(), len: len.to_u32() })
     .Ok(idx)
+}
+
+priv fn charge_memory(mut vm: Vm, cost: u64) -> Result<(), LimitKind> {
+    let next = match try { std.u64.checked_add(vm.memory_bytes, cost)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    if next > vm.limits.max_memory_bytes {
+        return .Err(.Memory)
+    }
+    vm.memory_bytes = next
+    .Ok(())
+}
+
+/// Allocates a new dense array of `len` Unit slots, charging
+/// `len * 16 + 8` bytes before mutating either arena.
+pub fn Vm.array_alloc(mut vm: Vm, len: u32) -> Result<u32, LimitKind> {
+    let elem_cost = match try { len.to_u64().checked_mul(16u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    let cost = match try { elem_cost.checked_add(8u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    let off = vm.arrays.elems.len()
+    let end = match try { off.checked_add(len.to_u64())? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    if end > std.u32.MAX.to_u64() || vm.arrays.spans.len() >= std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    charge_memory(mut vm, cost)?
+    let idx = vm.arrays.spans.len().to_u32()
+    let mut_i: u32 = 0
+    while mut_i < len {
+        vm.arrays.elems.push(Value.Unit)
+        mut_i += 1
+    }
+    vm.arrays.spans.push(SpanRange { off: off.to_u32(), len })
+    .Ok(idx)
+}
+
+pub fn Vm.array_new(mut vm: Vm) -> Result<u32, LimitKind> {
+    vm.array_alloc(0)
+}
+
+pub fn Vm.array_len(vm: Vm, idx: u32) -> Option<u32> {
+    match vm.arrays.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => .Some(sp.len)
+        .None => .None
+    }
+}
+
+pub fn Vm.array_get(vm: Vm, idx: u32, pos: u64) -> Option<Value> {
+    let sp = match vm.arrays.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => sp
+        .None => return .None
+    }
+    if pos >= sp.len.to_u64() {
+        return .None
+    }
+    vm.arrays.elems.get_cloned(sp.off.to_u64() + pos)
+}
+
+/// Writes a slot of an already allocated span without charging memory.
+pub fn Vm.array_set_inbounds(mut vm: Vm, idx: u32, pos: u32, value: Value) {
+    let sp = match vm.arrays.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => sp
+        .None => return
+    }
+    if pos >= sp.len {
+        return
+    }
+    let at = sp.off.to_u64() + pos.to_u64()
+    if at < vm.arrays.elems.len() {
+        let view = std.Vec.view_of_mut(mut vm.arrays.elems)
+        view[at] = value
+    }
+}
+
+/// Appends one element, charging 16 bytes of growth before mutating.
+pub fn Vm.array_append_checked(mut vm: Vm, idx: u32, value: Value) -> Result<(), LimitKind> {
+    let sp = match vm.arrays.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => sp
+        .None => return .Err(.Memory)
+    }
+    let new_len = match try { sp.len.to_u64().checked_add(1u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    if new_len > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let old_end = match try { sp.off.to_u64().checked_add(sp.len.to_u64())? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    let contig = old_end == vm.arrays.elems.len()
+    let new_off = if contig {
+        sp.off.to_u64()
+    } else {
+        vm.arrays.elems.len()
+    }
+    let end = match try { new_off.checked_add(new_len)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    if end > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let cost = if contig {
+        16u64
+    } else {
+        match try { new_len.checked_mul(16u64)? } {
+            .Ok(v) => v
+            .Err(_) => return .Err(.Memory)
+        }
+    }
+    charge_memory(mut vm, cost)?
+    if contig {
+        vm.arrays.elems.push(value)
+    } else {
+        let i: u64 = 0
+        while i < sp.len.to_u64() {
+            let v = match vm.arrays.elems.get_cloned(sp.off.to_u64() + i) {
+                .Some(v) => v
+                .None => Value.Unit
+            }
+            vm.arrays.elems.push(v)
+            i += 1
+        }
+        vm.arrays.elems.push(value)
+    }
+    let view = std.Vec.view_of_mut(mut vm.arrays.spans)
+    view[idx.to_u64()].off = new_off.to_u32()
+    view[idx.to_u64()].len = new_len.to_u32()
+    .Ok(())
+}
+
+/// Sets one element, extending with Unit holes and charging growth atomically.
+pub fn Vm.array_set_checked(mut vm: Vm, idx: u32, pos: u64, value: Value) -> Result<(), LimitKind> {
+    let sp = match vm.arrays.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => sp
+        .None => return .Err(.Memory)
+    }
+    let needed = match try { pos.checked_add(1u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    let new_len = if needed > sp.len.to_u64() {
+        needed
+    } else {
+        sp.len.to_u64()
+    }
+    if new_len > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let delta = new_len - sp.len.to_u64()
+    if delta == 0 {
+        let at = sp.off.to_u64() + pos
+        if at < vm.arrays.elems.len() {
+            let view = std.Vec.view_of_mut(mut vm.arrays.elems)
+            view[at] = value
+        }
+        return .Ok(())
+    }
+    let old_end = match try { sp.off.to_u64().checked_add(sp.len.to_u64())? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    let contig = old_end == vm.arrays.elems.len()
+    let reloc_cost = match try { new_len.checked_mul(16u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    let grow_cost = match try { delta.checked_mul(16u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    let cost = if contig {
+        grow_cost
+    } else {
+        reloc_cost
+    }
+    let new_off = if contig {
+        sp.off.to_u64()
+    } else {
+        vm.arrays.elems.len()
+    }
+    let end = match try { new_off.checked_add(new_len)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    if end > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    charge_memory(mut vm, cost)?
+    if !contig {
+        let i: u64 = 0
+        while i < sp.len.to_u64() {
+            let v = match vm.arrays.elems.get_cloned(sp.off.to_u64() + i) {
+                .Some(v) => v
+                .None => Value.Unit
+            }
+            vm.arrays.elems.push(v)
+            i += 1
+        }
+    }
+    let holes: u64 = new_len - sp.len.to_u64()
+    let h: u64 = 0
+    while h < holes {
+        vm.arrays.elems.push(Value.Unit)
+        h += 1
+    }
+    let at = new_off + pos
+    if at < vm.arrays.elems.len() {
+        let view = std.Vec.view_of_mut(mut vm.arrays.elems)
+        view[at] = value
+    }
+    let sview = std.Vec.view_of_mut(mut vm.arrays.spans)
+    sview[idx.to_u64()].off = new_off.to_u32()
+    sview[idx.to_u64()].len = new_len.to_u32()
+    .Ok(())
+}
+
+pub fn Vm.object_new(mut vm: Vm) -> Result<u32, LimitKind> {
+    let off = vm.objects.entries.len()
+    if off > std.u32.MAX.to_u64() || vm.objects.spans.len() >= std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    charge_memory(mut vm, 8u64)?
+    let idx = vm.objects.spans.len().to_u32()
+    vm.objects.spans.push(SpanRange { off: off.to_u32(), len: 0 })
+    .Ok(idx)
+}
+
+pub fn Vm.object_len(vm: Vm, idx: u32) -> Option<u32> {
+    match vm.objects.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => .Some(sp.len)
+        .None => .None
+    }
+}
+
+pub fn Vm.object_entry(vm: Vm, idx: u32, pos: u32) -> Option<ObjEntry> {
+    let sp = match vm.objects.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => sp
+        .None => return .None
+    }
+    if pos >= sp.len {
+        return .None
+    }
+    vm.objects.entries.get_cloned(sp.off.to_u64() + pos.to_u64())
+}
+
+priv fn object_find_entry(vm: Vm, idx: u32, key: u32) -> Option<u64> {
+    let sp = match vm.objects.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => sp
+        .None => return .None
+    }
+    let i: u64 = 0
+    while i < sp.len.to_u64() {
+        let e = match vm.objects.entries.get_cloned(sp.off.to_u64() + i) {
+            .Some(e) => e
+            .None => ObjEntry { key: std.u32.MAX, value: Value.Unit }
+        }
+        if str_eq_idx(vm, e.key, key) {
+            return .Some(sp.off.to_u64() + i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn Vm.object_get_key(vm: Vm, idx: u32, key: u32) -> Option<Value> {
+    match object_find_entry(vm, idx, key) {
+        .Some(at) => match vm.objects.entries.get_cloned(at) {
+            .Some(e) => .Some(e.value)
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn Vm.object_has_key(vm: Vm, idx: u32, key: u32) -> bool {
+    object_find_entry(vm, idx, key).is_some()
+}
+
+/// Sets an object entry, updating existing keys in place (no charge) and
+/// charging 20 bytes before appending a new key.
+pub fn Vm.object_set_checked(mut vm: Vm, idx: u32, key: u32, value: Value) -> Result<(), LimitKind> {
+    let sp = match vm.objects.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => sp
+        .None => return .Err(.Memory)
+    }
+    match object_find_entry(vm, idx, key) {
+        .Some(at) => {
+            if at < vm.objects.entries.len() {
+                let view = std.Vec.view_of_mut(mut vm.objects.entries)
+                view[at].value = value
+            }
+            return .Ok(())
+        }
+        .None => {}
+    }
+    let new_len = match try { sp.len.to_u64().checked_add(1u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    if new_len > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let old_end = match try { sp.off.to_u64().checked_add(sp.len.to_u64())? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    let contig = old_end == vm.objects.entries.len()
+    let new_off = if contig {
+        sp.off.to_u64()
+    } else {
+        vm.objects.entries.len()
+    }
+    let end = match try { new_off.checked_add(new_len)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    if end > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let cost = if contig {
+        20u64
+    } else {
+        match try { new_len.checked_mul(20u64)? } {
+            .Ok(v) => v
+            .Err(_) => return .Err(.Memory)
+        }
+    }
+    charge_memory(mut vm, cost)?
+    if !contig {
+        let i: u64 = 0
+        while i < sp.len.to_u64() {
+            let e = match vm.objects.entries.get_cloned(sp.off.to_u64() + i) {
+                .Some(e) => e
+                .None => ObjEntry { key: std.u32.MAX, value: Value.Unit }
+            }
+            vm.objects.entries.push(e)
+            i += 1
+        }
+    }
+    vm.objects.entries.push(ObjEntry { key, value })
+    let view = std.Vec.view_of_mut(mut vm.objects.spans)
+    view[idx.to_u64()].off = new_off.to_u32()
+    view[idx.to_u64()].len = new_len.to_u32()
+    .Ok(())
 }
 
 priv fn handler_prealloc_capacity(vm: Vm) -> u64 {
@@ -403,33 +815,106 @@ priv fn format_float(x: f64) -> str {
     out
 }
 
-priv fn value_to_string(vm: Vm, v: Value) -> str {
+@derive(Copy)
+priv struct StrBudget {
+    nodes_left: u32
+    max_bytes: u64
+}
+
+priv fn builder_room(b: std.text.Builder, max_bytes: u64, need: u64) -> Result<(), LimitKind> {
+    if need > max_bytes || b.len() > max_bytes - need {
+        return .Err(.Memory)
+    }
+    .Ok(())
+}
+
+priv fn builder_push_str(
+    mut b: std.text.Builder,
+    max_bytes: u64,
+    s: str,
+) -> Result<(), LimitKind> {
+    builder_room(b, max_bytes, s.len())?
+    b.push_str(s)
+    .Ok(())
+}
+
+priv fn append_value_to_string(
+    vm: Vm,
+    v: Value,
+    depth: u32,
+    mut b: std.text.Builder,
+    mut budget: StrBudget,
+) -> Result<(), LimitKind> {
+    if budget.nodes_left == 0 {
+        return .Err(.Memory)
+    }
+    budget.nodes_left -= 1
     match v {
-        .Unit => "undefined"
-        .Null => "null"
+        .Unit => builder_push_str(mut b, budget.max_bytes, "undefined"),
+        .Null => builder_push_str(mut b, budget.max_bytes, "null"),
         .Bool { value } => {
             if value {
-                "true"
+                builder_push_str(mut b, budget.max_bytes, "true")
             } else {
-                "false"
+                builder_push_str(mut b, budget.max_bytes, "false")
             }
         }
         .Int { value } => {
-            let out = std.text.with_capacity(24)
-            out.push_i64(value)
-            out
+            builder_room(b, budget.max_bytes, 24)?
+            b.push_i64(value)
+            .Ok(())
         }
-        .Float { value } => format_float(value)
+        .Float { value } => {
+            let text = format_float(value)
+            builder_push_str(mut b, budget.max_bytes, text)
+        }
         .Str { idx } => match vm.get_str(idx) {
-            .Some(s) => s
-            .None => ""
+            .Some(s) => builder_push_str(mut b, budget.max_bytes, s),
+            .None => .Ok(())
         }
-        .Array { .. } => ""
-        .Object { .. } => "[object Object]"
-        .Ref { .. } => "[object Object]"
-        .Fiber { .. } => "[object Object]"
-        .Error { .. } => "[object Object]"
+        .Array { idx } => {
+            if depth >= 32 {
+                return .Ok(())
+            }
+            let sp = match vm.arrays.spans.get_cloned(idx.to_u64()) {
+                .Some(sp) => sp
+                .None => return .Ok(())
+            }
+            let i: u64 = 0
+            while i < sp.len.to_u64() {
+                if i > 0 {
+                    builder_push_str(mut b, budget.max_bytes, ",")?
+                }
+                let elem = match vm.arrays.elems.get_cloned(sp.off.to_u64() + i) {
+                    .Some(e) => e
+                    .None => Value.Unit
+                }
+                match elem {
+                    .Unit => {}
+                    .Null => {}
+                    _ => append_value_to_string(vm, elem, depth + 1, mut b, mut budget)?
+                }
+                i += 1
+            }
+            .Ok(())
+        }
+        .Object { .. } => builder_push_str(mut b, budget.max_bytes, "[object Object]"),
+        .Ref { .. } => builder_push_str(mut b, budget.max_bytes, "[object Object]"),
+        .Fiber { .. } => builder_push_str(mut b, budget.max_bytes, "[object Object]"),
+        .Error { .. } => builder_push_str(mut b, budget.max_bytes, "[object Object]")
     }
+}
+
+priv fn value_to_string(vm: Vm, v: Value) -> Result<str, LimitKind> {
+    let remaining = if vm.memory_bytes >= vm.limits.max_memory_bytes {
+        0u64
+    } else {
+        vm.limits.max_memory_bytes - vm.memory_bytes
+    }
+    let budget = StrBudget { nodes_left: 100_000, max_bytes: remaining }
+    let b = std.text.Builder.new()
+    append_value_to_string(vm, v, 0, mut b, mut budget)?
+    .Ok(b.finish())
 }
 
 priv fn truthy(vm: Vm, v: Value) -> bool {
@@ -517,8 +1002,14 @@ priv fn eval_add(mut vm: Vm, lhs: Value, rhs: Value) -> Result<Value, OpFail> {
         _ => false
     }
     if lhs_str || rhs_str {
-        let a = value_to_string(vm, lhs)
-        let b = value_to_string(vm, rhs)
+        let a = match value_to_string(vm, lhs) {
+            .Ok(s) => s
+            .Err(kind) => return .Err(OpFail.Limit { kind })
+        }
+        let b = match value_to_string(vm, rhs) {
+            .Ok(s) => s
+            .Err(kind) => return .Err(OpFail.Limit { kind })
+        }
         return concat_strings(mut vm, a, b)
     }
     match (lhs, rhs) {
@@ -748,8 +1239,14 @@ priv fn eval_binary(mut vm: Vm, op: Op, lhs: Value, rhs: Value) -> Result<Value,
         .Div => eval_div(lhs, rhs)
         .Mod => eval_mod(lhs, rhs)
         .StrConcat => {
-            let a = value_to_string(vm, lhs)
-            let b = value_to_string(vm, rhs)
+            let a = match value_to_string(vm, lhs) {
+                .Ok(s) => s
+                .Err(kind) => return .Err(OpFail.Limit { kind })
+            }
+            let b = match value_to_string(vm, rhs) {
+                .Ok(s) => s
+                .Err(kind) => return .Err(OpFail.Limit { kind })
+            }
             concat_strings(mut vm, a, b)
         }
         .Eq => .Ok(Value.Bool { value: eval_equality(vm, lhs, rhs) }),
@@ -761,18 +1258,33 @@ priv fn eval_binary(mut vm: Vm, op: Op, lhs: Value, rhs: Value) -> Result<Value,
 
 priv fn make_runtime_error(mut vm: Vm, message: str) -> Result<Value, LimitKind> {
     let len = message.len()
+    if len > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    if vm.strings.spans.len() >= std.u32.MAX.to_u64()
+        || vm.errors.entries.len() >= std.u32.MAX.to_u64()
+    {
+        return .Err(.Memory)
+    }
     let off = vm.strings.bytes.len()
-    if off + len > std.u32.MAX.to_u64() {
+    let end = match try { off.checked_add(len)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    if end > std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
-    let cost = len + 8 + 20
-    let next_mem = vm.memory_bytes + cost
-    if next_mem > vm.limits.max_memory_bytes {
-        return .Err(.Memory)
+    let cost = match try { len.checked_add(8u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
     }
+    let cost = match try { cost.checked_add(20u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    charge_memory(mut vm, cost)?
     let idx = vm.strings.spans.len().to_u32()
     let err_idx = vm.errors.entries.len().to_u32()
-    vm.memory_bytes = next_mem
     std.Vec.push_str(mut vm.strings.bytes, message)
     vm.strings.spans.push(StrSpan { off: off.to_u32(), len: len.to_u32() })
     vm.errors.entries.push(Value.Str { idx })
@@ -827,6 +1339,31 @@ priv fn dispatch_failure(mut vm: Vm, payload: Value) -> Option<u32> {
                     .None => {}
                 }
             }
+            let clean_ops = true
+            while clean_ops && vm.array_ops.len() > 0 {
+                let n = vm.array_ops.len()
+                let st = match vm.array_ops.get_cloned(n - 1) {
+                    .Some(st) => st
+                    .None => ArrayOpState {
+                        kind: .Map
+                        arr_idx: 0
+                        arr_len: 0
+                        next_index: 0
+                        result_idx: 0
+                        env: Value.Unit
+                        fn_id: 0
+                        found_val: Value.Unit
+                        frame_depth: std.u32.MAX
+                        ret_pc: 0
+                        ret_dst: 0
+                    }
+                }
+                if st.frame_depth.to_u64() > target_depth {
+                    vm.array_ops.truncate(n - 1)
+                } else {
+                    clean_ops = false
+                }
+            }
             vm.pc = h.handler_pc
             .Some(h.handler_pc)
         }
@@ -867,6 +1404,490 @@ priv fn finish_done(mut vm: Vm, value: Value) -> VmStatus {
 priv fn finish_failed(mut vm: Vm, error: Value) -> VmStatus {
     vm.state = VmState.Failed
     VmStatus.Failed { error, logs: take_logs(mut vm) }
+}
+
+priv fn zero_regs(mut vm: Vm, base: u32, count: u16) {
+    let i: u16 = 0
+    while i < count {
+        write_reg(mut vm, base, i, Value.Unit)
+        i += 1
+    }
+}
+
+priv fn push_sync_callback_frame(
+    mut vm: Vm,
+    fn_id: u32,
+    item: Value,
+    index: u32,
+    env: Value,
+    ret_pc: u32,
+    ret_dst: u16,
+) -> Result<u32, OpFail> {
+    let callee = match vm.program.functions.get_cloned(fn_id.to_u64()) {
+        .Some(f) => f
+        .None => return .Err(OpFail.Type { message: "TypeError: invalid callback target" })
+    }
+    if callee.param_count != 3 {
+        return .Err(OpFail.Type { message: "TypeError: array callback must take three parameters" })
+    }
+    if vm.frames.len() >= vm.limits.max_call_depth.to_u64() {
+        return .Err(OpFail.Limit { kind: .CallDepth })
+    }
+    let cur = match vm.frames.get_cloned(vm.frames.len() - 1) {
+        .Some(f) => f
+        .None => return .Err(OpFail.Type { message: "TypeError: missing call frame" })
+    }
+    let new_base = match try { std.u32.checked_add(cur.base, cur.reg_count.to_u32())? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+    }
+    let need_end = new_base.to_u64() + callee.reg_count.to_u64()
+    let extra = if need_end > vm.regs.len() {
+        match try { (need_end - vm.regs.len()).checked_mul(16u64)? } {
+            .Ok(v) => v
+            .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+        }
+    } else {
+        0
+    }
+    match charge_memory(mut vm, extra) {
+        .Ok(_) => {}
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    let spare = if need_end > vm.regs.len() {
+        need_end - vm.regs.len()
+    } else {
+        0
+    }
+    if spare > 0 {
+        std.Vec.reserve(mut vm.regs, spare)
+        let s: u64 = 0
+        while s < spare {
+            vm.regs.push(Value.Unit)
+            s += 1
+        }
+    }
+    zero_regs(mut vm, new_base, callee.reg_count)
+    write_reg(mut vm, new_base, 0, item)
+    write_reg(mut vm, new_base, 1, Value.Int { value: index.to_i64() })
+    write_reg(mut vm, new_base, 2, env)
+    vm.frames.push(Frame {
+        fn_id
+        ret_pc
+        ret_dst
+        base: new_base
+        reg_count: callee.reg_count
+        handler_base: vm.handlers.len().to_u32()
+        sync_cb: true
+    })
+    vm.frame_base = new_base
+    .Ok(callee.entry_pc)
+}
+
+priv fn object_get_name(vm: Vm, idx: u32, name: str) -> Option<Value> {
+    let sp = match vm.objects.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => sp
+        .None => return .None
+    }
+    let i: u64 = 0
+    while i < sp.len.to_u64() {
+        let e = match vm.objects.entries.get_cloned(sp.off.to_u64() + i) {
+            .Some(e) => e
+            .None => return .None
+        }
+        match vm.get_str(e.key) {
+            .Some(k) => {
+                if k == name {
+                    return .Some(e.value)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn eval_arr_len(mut vm: Vm, v: Value, strict_array: bool) -> Result<Value, OpFail> {
+    let _ = vm
+    if strict_array {
+        return match v {
+            .Array { idx } => match vm.array_len(idx) {
+                .Some(len) => .Ok(Value.Int { value: len.to_i64() })
+                .None => .Err(OpFail.Type { message: "TypeError: invalid array handle" })
+            }
+            _ => .Err(OpFail.Type { message: "TypeError: for..of requires an array" })
+        }
+    }
+    match v {
+        .Array { idx } => match vm.array_len(idx) {
+            .Some(len) => .Ok(Value.Int { value: len.to_i64() })
+            .None => .Err(OpFail.Type { message: "TypeError: invalid array handle" })
+        }
+        .Str { idx } => match vm.get_str(idx) {
+            .Some(s) => .Ok(Value.Int { value: std.text.char_count(s).to_i64() })
+            .None => .Ok(Value.Int { value: 0 })
+        }
+        .Object { idx } => {
+            let found = object_get_name(vm, idx, "length")
+            .Ok(match found {
+                .Some(found_v) => found_v
+                .None => Value.Unit
+            })
+        }
+        _ => .Err(OpFail.Type { message: "TypeError: property length requires an array, string, or object" })
+    }
+}
+
+priv fn eval_arr_get(vm: Vm, arr_v: Value, index_v: Value) -> Result<Value, OpFail> {
+    match arr_v {
+        .Object { idx } => match index_v {
+            .Str { idx: key_idx } => match vm.object_get_key(idx, key_idx) {
+                .Some(v) => .Ok(v)
+                .None => .Ok(Value.Unit)
+            }
+            _ => .Ok(Value.Unit)
+        }
+        .Array { idx } => {
+            let pos: Option<u64> = match index_v {
+                .Int { value } => {
+                    if value >= 0 {
+                        Option<u64>.Some(value.to_u64())
+                    } else {
+                        Option<u64>.None
+                    }
+                }
+                _ => Option<u64>.None
+            }
+            match pos {
+                .Some(p) => match vm.array_get(idx, p) {
+                    .Some(v) => .Ok(v)
+                    .None => .Ok(Value.Unit)
+                }
+                .None => .Ok(Value.Unit)
+            }
+        }
+        _ => .Err(OpFail.Type { message: "TypeError: index read requires an array or object" })
+    }
+}
+
+priv fn key_str(v: Value, message: str) -> Result<u32, OpFail> {
+    match v {
+        .Str { idx } => .Ok(idx)
+        _ => .Err(OpFail.Type { message: message.clone() })
+    }
+}
+
+priv fn eval_obj_get(vm: Vm, obj_v: Value, key_v: Value) -> Result<Value, OpFail> {
+    let obj_idx = match obj_v {
+        .Object { idx } => idx
+        _ => return .Err(OpFail.Type { message: "TypeError: field read requires an object" })
+    }
+    let key_idx = key_str(key_v, "TypeError: field name must be a string")?
+    match vm.object_get_key(obj_idx, key_idx) {
+        .Some(v) => .Ok(v)
+        .None => .Ok(Value.Unit)
+    }
+}
+
+priv fn eval_obj_has(vm: Vm, obj_v: Value, key_v: Value) -> Result<Value, OpFail> {
+    let obj_idx = match obj_v {
+        .Object { idx } => idx
+        _ => return .Err(OpFail.Type { message: "TypeError: property check requires an object" })
+    }
+    let key_idx = key_str(key_v, "TypeError: property name must be a string")?
+    .Ok(Value.Bool { value: vm.object_has_key(obj_idx, key_idx) })
+}
+
+priv fn eval_str_len(vm: Vm, v: Value) -> Result<Value, OpFail> {
+    let idx = match v {
+        .Str { idx } => idx
+        _ => return .Err(OpFail.Type { message: "TypeError: string length requires a string" })
+    }
+    match vm.get_str(idx) {
+        .Some(s) => .Ok(Value.Int { value: std.text.char_count(s).to_i64() })
+        .None => .Ok(Value.Int { value: 0 })
+    }
+}
+
+priv fn eval_str_includes(vm: Vm, hay_v: Value, needle_v: Value) -> Result<Value, OpFail> {
+    let hay_idx = match hay_v {
+        .Str { idx } => idx
+        _ => return .Err(OpFail.Type { message: "TypeError: includes requires a string" })
+    }
+    let needle_idx = match needle_v {
+        .Str { idx } => idx
+        _ => return .Err(OpFail.Type { message: "TypeError: includes argument must be a string" })
+    }
+    let hay = match vm.get_str(hay_idx) {
+        .Some(s) => s
+        .None => ""
+    }
+    let needle = match vm.get_str(needle_idx) {
+        .Some(s) => s
+        .None => ""
+    }
+    .Ok(Value.Bool { value: std.text.contains(hay, needle) })
+}
+
+priv fn is_unicode_ws(cp: u32) -> bool {
+    cp == 0x0009
+        || cp == 0x000A
+        || cp == 0x000B
+        || cp == 0x000C
+        || cp == 0x000D
+        || cp == 0x0020
+        || cp == 0x00A0
+        || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x2028
+        || cp == 0x2029
+        || cp == 0x202F
+        || cp == 0x205F
+        || cp == 0x3000
+        || cp == 0xFEFF
+}
+
+priv fn eval_str_trim(mut vm: Vm, v: Value) -> Result<Value, OpFail> {
+    let idx = match v {
+        .Str { idx } => idx
+        _ => return .Err(OpFail.Type { message: "TypeError: trim requires a string" })
+    }
+    let s = match vm.get_str(idx) {
+        .Some(s) => s
+        .None => ""
+    }
+    let n = s.len()
+    let start = n
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if !is_unicode_ws(d.c) {
+            if start == n {
+                start = i
+            }
+            end = i + d.len
+        }
+        i += d.len
+    }
+    let text = if start >= end {
+        ""
+    } else {
+        s[start..end]
+    }
+    match vm.intern_str(text) {
+        .Ok(new_idx) => .Ok(Value.Str { idx: new_idx })
+        .Err(kind) => .Err(OpFail.Limit { kind })
+    }
+}
+
+priv fn split_push_part(mut vm: Vm, arr_idx: u32, part: str) -> Result<(), LimitKind> {
+    let part_idx = vm.intern_str(part)?
+    vm.array_append_checked(arr_idx, Value.Str { idx: part_idx })
+}
+
+priv fn eval_str_split(mut vm: Vm, str_v: Value, sep_v: Value) -> Result<Value, OpFail> {
+    let idx = match str_v {
+        .Str { idx } => idx
+        _ => return .Err(OpFail.Type { message: "TypeError: split requires a string" })
+    }
+    let sep_idx = match sep_v {
+        .Str { idx } => idx
+        _ => return .Err(OpFail.Type { message: "TypeError: split separator must be a string" })
+    }
+    let s = match vm.get_str(idx) {
+        .Some(s) => s
+        .None => ""
+    }
+    let sep = match vm.get_str(sep_idx) {
+        .Some(s) => s
+        .None => ""
+    }
+    let arr_idx = match vm.array_new() {
+        .Ok(i) => i
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    let n = s.len()
+    if sep.len() == 0 {
+        let i: u64 = 0
+        while i < n {
+            let d = std.text.decode_char(s, i)
+            let part = s[i..(i + d.len)]
+            match split_push_part(mut vm, arr_idx, part) {
+                .Ok(_) => {}
+                .Err(kind) => return .Err(OpFail.Limit { kind })
+            }
+            i += d.len
+        }
+        return .Ok(Value.Array { idx: arr_idx })
+    }
+    let sep_len = sep.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        let matched = if i + sep_len <= n {
+            let ok = true
+            let k: u64 = 0
+            while k < sep_len && ok {
+                if s.byte(i + k) != sep.byte(k) {
+                    ok = false
+                }
+                k += 1
+            }
+            ok
+        } else {
+            false
+        }
+        if matched {
+            let part = s[start..i]
+            match split_push_part(mut vm, arr_idx, part) {
+                .Ok(_) => {}
+                .Err(kind) => return .Err(OpFail.Limit { kind })
+            }
+            i += sep_len
+            start = i
+        } else {
+            i += d.len
+        }
+    }
+    let tail = s[start..n]
+    match split_push_part(mut vm, arr_idx, tail) {
+        .Ok(_) => {}
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    .Ok(Value.Array { idx: arr_idx })
+}
+
+priv fn slice_index(v: Value, len: u64) -> Result<u64, OpFail> {
+    match v {
+        .Int { value } => {
+            if value >= 0 {
+                let p = value.to_u64()
+                if p > len {
+                    return .Ok(len)
+                }
+                return .Ok(p)
+            } else {
+                if value == std.i64.MIN {
+                    return .Ok(0)
+                }
+                let mag = (-value).to_u64()
+                if mag >= len {
+                    return .Ok(0)
+                }
+                return .Ok(len - mag)
+            }
+        }
+        .Float { value } => {
+            if std.f64.is_nan(value) {
+                return .Ok(0)
+            }
+            if std.f64.is_infinite(value) {
+                if value > 0.0 { return .Ok(len) }
+                return .Ok(0)
+            }
+            let t = std.f64.trunc(value)
+            if t < 0.0 {
+                let mag = -t
+                if mag >= std.i64.to_f64(len.to_i64()) {
+                    return .Ok(0)
+                }
+                let m = mag.to_u64()
+                if m >= len {
+                    return .Ok(0)
+                }
+                return .Ok(len - m)
+            } else {
+                if t >= std.i64.to_f64(len.to_i64()) {
+                    .Ok(len)
+                } else {
+                    .Ok(t.to_u64())
+                }
+            }
+        }
+        _ => .Err(OpFail.Type { message: "TypeError: slice index must be a number" })
+    }
+}
+
+priv fn eval_arr_slice(
+    mut vm: Vm,
+    arr_v: Value,
+    start_v: Value,
+    has_end: bool,
+    end_v: Value,
+) -> Result<Value, OpFail> {
+    let idx = match arr_v {
+        .Array { idx } => idx
+        _ => return .Err(OpFail.Type { message: "TypeError: slice requires an array" })
+    }
+    let sp = match vm.arrays.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => sp
+        .None => return .Err(OpFail.Type { message: "TypeError: invalid array handle" })
+    }
+    let len = sp.len.to_u64()
+    let start = slice_index(start_v, len)?
+    let end = if has_end {
+        slice_index(end_v, len)?
+    } else {
+        len
+    }
+    let new_len = if end > start {
+        end - start
+    } else {
+        0
+    }
+    if new_len > std.u32.MAX.to_u64() {
+        return .Err(OpFail.Limit { kind: .Memory })
+    }
+    let new_idx = match vm.array_alloc(new_len.to_u32()) {
+        .Ok(i) => i
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    let i: u64 = 0
+    while i < new_len {
+        let item = match vm.array_get(idx, start + i) {
+            .Some(v) => v
+            .None => Value.Unit
+        }
+        vm.array_set_inbounds(new_idx, i.to_u32(), item)
+        i += 1
+    }
+    .Ok(Value.Array { idx: new_idx })
+}
+
+priv enum RouteOutcome {
+    Continue { target: u32 }
+    Stop { status: VmStatus }
+}
+
+priv fn route_failure_outcome(mut vm: Vm, failure: OpFail, pc: u32) -> RouteOutcome {
+    match route_op_fail(mut vm, failure) {
+        .Handler { target } => .Continue { target }
+        .Failed { error } => {
+            vm.pc = pc
+            .Stop { status: finish_failed(mut vm, error) }
+        }
+        .Limit { kind } => {
+            vm.pc = pc
+            .Stop { status: limit_status(mut vm, kind) }
+        }
+    }
+}
+
+priv fn route_message_outcome(mut vm: Vm, message: str, pc: u32) -> RouteOutcome {
+    match route_runtime_message(mut vm, message) {
+        .Handler { target } => .Continue { target }
+        .Failed { error } => {
+            vm.pc = pc
+            .Stop { status: finish_failed(mut vm, error) }
+        }
+        .Limit { kind } => {
+            vm.pc = pc
+            .Stop { status: limit_status(mut vm, kind) }
+        }
+    }
 }
 
 priv fn run(mut vm: Vm) -> VmStatus {
@@ -1057,6 +2078,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     base: new_base
                     reg_count: callee.reg_count
                     handler_base: vm.handlers.len().to_u32()
+                    sync_cb: false
                 })
                 vm.frame_base = new_base
                 vm.pc = callee.entry_pc
@@ -1085,13 +2107,152 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 }
                 let finished = match vm.frames.get_cloned(depth - 1) {
                     .Some(f) => f
-                    .None => Frame { fn_id: 0, ret_pc: 0, ret_dst: 0, base: 0, reg_count: 0, handler_base: 0 }
+                    .None => Frame { fn_id: 0, ret_pc: 0, ret_dst: 0, base: 0, reg_count: 0, handler_base: 0, sync_cb: false }
                 }
                 vm.frames.truncate(depth - 1)
                 if vm.handlers.len() > finished.handler_base.to_u64() {
                     vm.handlers.truncate(finished.handler_base.to_u64())
                 }
                 vm.frame_base = callee_frame.base
+                if finished.sync_cb {
+                    zero_regs(mut vm, finished.base, finished.reg_count)
+                    let nops = vm.array_ops.len()
+                    if nops == 0 {
+                        match route_runtime_message(mut vm, "TypeError: missing array callback state") {
+                            .Handler { target } => continue(target),
+                            .Failed { error } => {
+                                vm.pc = pc
+                                return finish_failed(mut vm, error)
+                            }
+                            .Limit { kind } => {
+                                vm.pc = pc
+                                return limit_status(mut vm, kind)
+                            }
+                        }
+                    }
+                    let state = match vm.array_ops.get_cloned(nops - 1) {
+                        .Some(st) => st
+                        .None => ArrayOpState {
+                            kind: .Map
+                            arr_idx: 0
+                            arr_len: 0
+                            next_index: 0
+                            result_idx: 0
+                            env: Value.Unit
+                            fn_id: 0
+                            found_val: Value.Unit
+                            frame_depth: 0
+                            ret_pc: 0
+                            ret_dst: 0
+                        }
+                    }
+                    let cur_index = state.next_index
+                    let next_index = cur_index + 1
+                    let mut_finish = false
+                    let mut_result: Value = Value.Unit
+                    match state.kind {
+                        .Map => {
+                            match vm.array_set_checked(state.result_idx, cur_index.to_u64(), value) {
+                                .Ok(_) => {}
+                                .Err(kind) => {
+                                    vm.pc = pc
+                                    return limit_status(mut vm, kind)
+                                }
+                            }
+                            if next_index >= state.arr_len {
+                                mut_finish = true
+                                mut_result = Value.Array { idx: state.result_idx }
+                            }
+                        }
+                        .Filter => {
+                            if truthy(vm, value) {
+                                let item = match vm.array_get(state.arr_idx, cur_index.to_u64()) {
+                                    .Some(v) => v
+                                    .None => Value.Unit
+                                }
+                                match vm.array_append_checked(state.result_idx, item) {
+                                    .Ok(_) => {}
+                                    .Err(kind) => {
+                                        vm.pc = pc
+                                        return limit_status(mut vm, kind)
+                                    }
+                                }
+                            }
+                            if next_index >= state.arr_len {
+                                mut_finish = true
+                                mut_result = Value.Array { idx: state.result_idx }
+                            }
+                        }
+                        .Find => {
+                            if truthy(vm, value) {
+                                mut_finish = true
+                                mut_result = match vm.array_get(state.arr_idx, cur_index.to_u64()) {
+                                    .Some(v) => v
+                                    .None => Value.Unit
+                                }
+                            } else if next_index >= state.arr_len {
+                                mut_finish = true
+                                mut_result = Value.Unit
+                            }
+                        }
+                    }
+                    if mut_finish {
+                        vm.array_ops.truncate(nops - 1)
+                        write_reg(mut vm, callee_frame.base, state.ret_dst, mut_result)
+                        vm.pc = state.ret_pc
+                        continue(state.ret_pc)
+                    }
+                    let next_item = match vm.array_get(state.arr_idx, next_index.to_u64()) {
+                        .Some(v) => v
+                        .None => Value.Unit
+                    }
+                    let updated = ArrayOpState {
+                        kind: state.kind
+                        arr_idx: state.arr_idx
+                        arr_len: state.arr_len
+                        next_index
+                        result_idx: state.result_idx
+                        env: state.env
+                        fn_id: state.fn_id
+                        found_val: state.found_val
+                        frame_depth: state.frame_depth
+                        ret_pc: state.ret_pc
+                        ret_dst: state.ret_dst
+                    }
+                    {
+                        let view = std.Vec.view_of_mut(mut vm.array_ops)
+                        view[nops - 1] = updated
+                    }
+                    match push_sync_callback_frame(
+                        mut vm,
+                        state.fn_id,
+                        next_item,
+                        next_index,
+                        state.env,
+                        state.ret_pc,
+                        state.ret_dst,
+                    ) {
+                        .Ok(entry_pc) => {
+                            let view = std.Vec.view_of_mut(mut vm.array_ops)
+                            view[nops - 1].frame_depth = vm.frames.len().to_u32()
+                            continue(entry_pc)
+                        }
+                        .Err(failure) => {
+                            vm.array_ops.truncate(nops - 1)
+                            match route_op_fail(mut vm, failure) {
+                                .Handler { target } => continue(target),
+                                .Failed { error } => {
+                                    vm.pc = pc
+                                    return finish_failed(mut vm, error)
+                                }
+                                .Limit { kind } => {
+                                    vm.pc = pc
+                                    return limit_status(mut vm, kind)
+                                }
+                            }
+                        }
+                    }
+                }
                 write_reg(mut vm, callee_frame.base, finished.ret_dst, value)
                 vm.pc = finished.ret_pc
                 continue(finished.ret_pc)
@@ -1123,7 +2284,13 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     let pending_len: u64 = 0
                     while i < argc {
                         let arg = read_reg(vm, base, (inst.b.to_u64() + i).to_u16())
-                        let text = value_to_string(vm, arg)
+                        let text = match value_to_string(vm, arg) {
+                            .Ok(t) => t
+                            .Err(kind) => {
+                                vm.pc = pc
+                                return limit_status(mut vm, kind)
+                            }
+                        }
                         let sep: u64 = if i > 0 { 1 } else { 0 }
                         let next_len = pending_len + sep + text.len()
                         let next_mem = match try {
@@ -1186,6 +2353,19 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 }
             }
             .CallTool => {
+                if !vm.array_ops.is_empty() {
+                    match route_runtime_message(mut vm, "TypeError: tool calls are not allowed in synchronous array callbacks") {
+                        .Handler { target } => continue(target),
+                        .Failed { error } => {
+                            vm.pc = pc
+                            return finish_failed(mut vm, error)
+                        }
+                        .Limit { kind } => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
+                }
                 if vm.tool_calls_used >= vm.limits.max_tool_calls {
                     vm.pc = pc
                     return limit_status(mut vm, .ToolCalls)
@@ -1265,6 +2445,345 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 write_reg(mut vm, base, inst.a, bound)
                 continue(pc + 1)
             }
+            .ArrNew => {
+                match vm.array_new() {
+                    .Ok(idx) => {
+                        write_reg(mut vm, base, inst.a, Value.Array { idx })
+                        continue(pc + 1)
+                    }
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+            }
+            .ObjNew => {
+                match vm.object_new() {
+                    .Ok(idx) => {
+                        write_reg(mut vm, base, inst.a, Value.Object { idx })
+                        continue(pc + 1)
+                    }
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+            }
+            .ArrLen => {
+                let v = read_reg(vm, base, inst.b)
+                match eval_arr_len(mut vm, v, inst.imm == 1) {
+                    .Ok(result) => {
+                        write_reg(mut vm, base, inst.a, result)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target),
+                        .Stop { status } => return status,
+                    }
+                }
+            }
+            .StrLen => {
+                let v = read_reg(vm, base, inst.b)
+                match eval_str_len(vm, v) {
+                    .Ok(result) => {
+                        write_reg(mut vm, base, inst.a, result)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target),
+                        .Stop { status } => return status,
+                    }
+                }
+            }
+            .ArrGet => {
+                let arr_v = read_reg(vm, base, inst.b)
+                let index_v = read_reg(vm, base, inst.c)
+                match eval_arr_get(vm, arr_v, index_v) {
+                    .Ok(result) => {
+                        write_reg(mut vm, base, inst.a, result)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target),
+                        .Stop { status } => return status,
+                    }
+                }
+            }
+            .ArrSet => {
+                let arr_v = read_reg(vm, base, inst.a)
+                let index_v = read_reg(vm, base, inst.b)
+                let value = read_reg(vm, base, inst.c)
+                let idx = match arr_v {
+                    .Array { idx } => idx
+                    _ => {
+                        match route_message_outcome(mut vm, "TypeError: array assignment requires an array", pc) {
+                            .Continue { target } => continue(target),
+                            .Stop { status } => return status,
+                        }
+                    }
+                }
+                let pos = match index_v {
+                    .Int { value } => {
+                        if value >= 0 {
+                            value.to_u64()
+                        } else {
+                            match route_message_outcome(mut vm, "TypeError: array index must be a non-negative integer", pc) {
+                                .Continue { target } => continue(target),
+                                .Stop { status } => return status,
+                            }
+                        }
+                    }
+                    _ => {
+                        match route_message_outcome(mut vm, "TypeError: array index must be a non-negative integer", pc) {
+                            .Continue { target } => continue(target),
+                            .Stop { status } => return status,
+                        }
+                    }
+                }
+                match vm.array_set_checked(idx, pos, value) {
+                    .Ok(_) => continue(pc + 1)
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+            }
+            .ArrPush => {
+                let arr_v = read_reg(vm, base, inst.a)
+                let value = read_reg(vm, base, inst.b)
+                let idx = match arr_v {
+                    .Array { idx } => idx
+                    _ => {
+                        match route_message_outcome(mut vm, "TypeError: array push requires an array", pc) {
+                            .Continue { target } => continue(target),
+                            .Stop { status } => return status,
+                        }
+                    }
+                }
+                match vm.array_append_checked(idx, value) {
+                    .Ok(_) => continue(pc + 1)
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+            }
+            .ArrSlice => {
+                let argc = inst.c.to_u64()
+                let base_i = inst.b.to_u64()
+                let arr_v = read_reg(vm, base, (base_i).to_u16())
+                let start_v = read_reg(vm, base, (base_i + 1u64).to_u16())
+                let has_end = argc == 3
+                let end_v = if has_end {
+                    read_reg(vm, base, (base_i + 2u64).to_u16())
+                } else {
+                    Value.Unit
+                }
+                match eval_arr_slice(mut vm, arr_v, start_v, has_end, end_v) {
+                    .Ok(result) => {
+                        write_reg(mut vm, base, inst.a, result)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target),
+                        .Stop { status } => return status,
+                    }
+                }
+            }
+            .ArrMap | .ArrFilter | .ArrFind => {
+                let arr_v = read_reg(vm, base, inst.b)
+                let env_v = read_reg(vm, base, inst.c)
+                let arr_idx = match arr_v {
+                    .Array { idx } => idx
+                    _ => {
+                        match route_message_outcome(mut vm, "TypeError: array callback requires an array", pc) {
+                            .Continue { target } => continue(target),
+                            .Stop { status } => return status,
+                        }
+                    }
+                }
+                let arr_len = match vm.array_len(arr_idx) {
+                    .Some(len) => len
+                    .None => {
+                        match route_message_outcome(mut vm, "TypeError: invalid array handle", pc) {
+                            .Continue { target } => continue(target),
+                            .Stop { status } => return status,
+                        }
+                    }
+                }
+                let kind: ArrayOpKind = if inst.op == .ArrMap {
+                    .Map
+                } else if inst.op == .ArrFilter {
+                    .Filter
+                } else {
+                    .Find
+                }
+                let result_idx: u32 = if kind == .Find {
+                    0
+                } else if kind == .Map {
+                    match vm.array_alloc(arr_len) {
+                        .Ok(i) => i
+                        .Err(kind) => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
+                } else {
+                    match vm.array_new() {
+                        .Ok(i) => i
+                        .Err(kind) => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
+                }
+                if arr_len == 0 {
+                    let result = if kind == .Find {
+                        Value.Unit
+                    } else {
+                        Value.Array { idx: result_idx }
+                    }
+                    write_reg(mut vm, base, inst.a, result)
+                    continue(pc + 1)
+                }
+                let state = ArrayOpState {
+                    kind
+                    arr_idx
+                    arr_len
+                    next_index: 0
+                    result_idx
+                    env: env_v
+                    fn_id: inst.imm
+                    found_val: Value.Unit
+                    frame_depth: 0
+                    ret_pc: pc + 1
+                    ret_dst: inst.a
+                }
+                vm.array_ops.push(state)
+                let first_item = match vm.array_get(arr_idx, 0) {
+                    .Some(v) => v
+                    .None => Value.Unit
+                }
+                match push_sync_callback_frame(mut vm, inst.imm, first_item, 0, env_v, pc + 1, inst.a) {
+                    .Ok(entry_pc) => {
+                        let nops = vm.array_ops.len()
+                        if nops > 0 {
+                            let view = std.Vec.view_of_mut(mut vm.array_ops)
+                            view[nops - 1].frame_depth = vm.frames.len().to_u32()
+                        }
+                        continue(entry_pc)
+                    }
+                    .Err(failure) => {
+                        let nops = vm.array_ops.len()
+                        if nops > 0 {
+                            vm.array_ops.truncate(nops - 1)
+                        }
+                        match route_failure_outcome(mut vm, failure, pc) {
+                            .Continue { target } => continue(target),
+                            .Stop { status } => return status,
+                        }
+                    }
+                }
+            }
+            .ObjGet => {
+                let obj_v = read_reg(vm, base, inst.b)
+                let key_v = read_reg(vm, base, inst.c)
+                match eval_obj_get(vm, obj_v, key_v) {
+                    .Ok(result) => {
+                        write_reg(mut vm, base, inst.a, result)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target),
+                        .Stop { status } => return status,
+                    }
+                }
+            }
+            .ObjSet => {
+                let obj_v = read_reg(vm, base, inst.a)
+                let key_v = read_reg(vm, base, inst.b)
+                let value = read_reg(vm, base, inst.c)
+                let obj_idx = match obj_v {
+                    .Object { idx } => idx
+                    _ => {
+                        match route_message_outcome(mut vm, "TypeError: object assignment requires an object", pc) {
+                            .Continue { target } => continue(target),
+                            .Stop { status } => return status,
+                        }
+                    }
+                }
+                let key_idx = match key_v {
+                    .Str { idx } => idx
+                    _ => {
+                        match route_message_outcome(mut vm, "TypeError: object key must be a string", pc) {
+                            .Continue { target } => continue(target),
+                            .Stop { status } => return status,
+                        }
+                    }
+                }
+                match vm.object_set_checked(obj_idx, key_idx, value) {
+                    .Ok(_) => continue(pc + 1)
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+            }
+            .ObjHas => {
+                let obj_v = read_reg(vm, base, inst.b)
+                let key_v = read_reg(vm, base, inst.c)
+                match eval_obj_has(vm, obj_v, key_v) {
+                    .Ok(result) => {
+                        write_reg(mut vm, base, inst.a, result)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target),
+                        .Stop { status } => return status,
+                    }
+                }
+            }
+            .StrIncludes => {
+                let hay_v = read_reg(vm, base, inst.b)
+                let needle_v = read_reg(vm, base, inst.c)
+                match eval_str_includes(vm, hay_v, needle_v) {
+                    .Ok(result) => {
+                        write_reg(mut vm, base, inst.a, result)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target),
+                        .Stop { status } => return status,
+                    }
+                }
+            }
+            .StrTrim => {
+                let v = read_reg(vm, base, inst.b)
+                match eval_str_trim(mut vm, v) {
+                    .Ok(result) => {
+                        write_reg(mut vm, base, inst.a, result)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target),
+                        .Stop { status } => return status,
+                    }
+                }
+            }
+            .StrSplit => {
+                let str_v = read_reg(vm, base, inst.b)
+                let sep_v = read_reg(vm, base, inst.c)
+                match eval_str_split(mut vm, str_v, sep_v) {
+                    .Ok(result) => {
+                        write_reg(mut vm, base, inst.a, result)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target),
+                        .Stop { status } => return status,
+                    }
+                }
+            }
             .Halt => {
                 vm.pc = pc
                 return finish_done(mut vm, Value.Unit)
@@ -1325,6 +2844,7 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
             base: 0
             reg_count: root_regs
             handler_base: vm.handlers.len().to_u32()
+            sync_cb: false
         })
     }
     vm.frame_base = 0

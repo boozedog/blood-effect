@@ -1,12 +1,43 @@
 namespace blood_effect
 
-/// One scalar wire value decoded from a `resume` result.
-priv enum WireValue {
+/// One decoded wire node kind.
+@repr(u8)
+@derive(Copy, Eq)
+priv enum WireKind {
     Null
-    Bool { value: bool }
-    Int { value: i64 }
-    Float { value: f64 }
-    Str { value: str }
+    Bool
+    Int
+    Float
+    Str
+    Array
+    Object
+}
+
+priv struct WireNode {
+    kind: WireKind
+    b: bool
+    i: i64
+    f: f64
+    s: str
+    start: u32
+    len: u32
+}
+
+priv struct WireEntry {
+    key: str
+    node: u32
+}
+
+priv struct WireTree {
+    nodes: Vec<WireNode>
+    item_refs: Vec<u32>
+    entries: Vec<WireEntry>
+}
+
+/// One decoded wire payload stored as a flat node arena.
+priv struct WireValue {
+    tree: WireTree
+    root: u32
 }
 
 /// One decoded `resume` result matched by `call_id`.
@@ -52,15 +83,6 @@ priv fn bad_handle_diagnostic() -> Diagnostic {
 
 priv fn invalid_utf8_diagnostic() -> Diagnostic {
     diag(.InvalidUtf8, "invalid UTF-8 request", "requests must be valid UTF-8 JSON", zero_span())
-}
-
-priv fn nonscalar_diagnostic(what: str) -> Diagnostic {
-    diag(
-        .Protocol,
-        "non-scalar value not supported in M1 for ${what}",
-        "M1 wire values must be null, boolean, number, or string",
-        zero_span(),
-    )
 }
 
 priv fn json_kind(c: std.json.Cursor, what: str) -> Result<std.json.Kind, Diagnostic> {
@@ -204,7 +226,29 @@ priv fn u64_node(c: std.json.Cursor, what: str) -> Result<u64, Diagnostic> {
     }
 }
 
-priv fn decode_wire_number(c: std.json.Cursor, what: str) -> Result<WireValue, Diagnostic> {
+priv fn wire_push_node(mut tree: WireTree, node: WireNode) -> Result<u32, Diagnostic> {
+    if tree.nodes.len() >= std.u32.MAX.to_u64() {
+        return .Err(protocol_diagnostic("wire value exceeds node limit"))
+    }
+    let idx = tree.nodes.len().to_u32()
+    tree.nodes.push(node.clone())
+    .Ok(idx)
+}
+
+priv fn decode_raw_key(raw: [u8], what: str) -> Result<str, Diagnostic> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(34)
+    buf.push_bytes(raw)
+    buf.push_byte(34)
+    let view = buf.view_of()
+    let c = std.json.Cursor.new(view)
+    match try { c.as_str()? } {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err(protocol_diagnostic("invalid object key for ${what}"))
+    }
+}
+
+priv fn decode_wire_number(c: std.json.Cursor, what: str) -> Result<WireNode, Diagnostic> {
     let raw = match try { c.raw()? } {
         .Ok(bytes) => bytes
         .Err(_) => return .Err(protocol_diagnostic("malformed JSON number for ${what}"))
@@ -220,76 +264,225 @@ priv fn decode_wire_number(c: std.json.Cursor, what: str) -> Result<WireValue, D
     }
     if is_float {
         match try { c.as_f64()? } {
-            .Ok(f) => .Ok(WireValue.Float { value: f })
+            .Ok(f) => .Ok(WireNode {
+                kind: .Float
+                b: false
+                i: 0
+                f
+                s: ""
+                start: 0
+                len: 0
+            })
             .Err(_) => .Err(protocol_diagnostic("invalid JSON number for ${what}"))
         }
     } else {
         match try { c.as_i64()? } {
-            .Ok(n) => .Ok(WireValue.Int { value: n })
+            .Ok(n) => .Ok(WireNode {
+                kind: .Int
+                b: false
+                i: n
+                f: 0.0
+                s: ""
+                start: 0
+                len: 0
+            })
             .Err(_) => match try { c.as_f64()? } {
-                .Ok(f) => .Ok(WireValue.Float { value: f })
+                .Ok(f) => .Ok(WireNode {
+                    kind: .Float
+                    b: false
+                    i: 0
+                    f
+                    s: ""
+                    start: 0
+                    len: 0
+                })
                 .Err(_) => .Err(protocol_diagnostic("JSON number out of range for ${what}"))
             }
         }
     }
 }
 
-priv fn decode_wire_object(c: std.json.Cursor, what: str) -> Result<WireValue, Diagnostic> {
+priv fn decode_object_from_cursor(
+    mut tree: WireTree,
+    c: std.json.Cursor,
+    what: str,
+    depth: u32,
+) -> Result<u32, Diagnostic> {
     let it = c
-    let first = match try { it.next_field()? } {
-        .Ok(opt) => opt
-        .Err(_) => return .Err(protocol_diagnostic("malformed JSON object"))
+    let local_entries: Vec<WireEntry> = Vec.new()
+    loop {
+        let field = match try { it.next_field()? } {
+            .Ok(.Some(f)) => f
+            .Ok(.None) => break
+            .Err(_) => return .Err(protocol_diagnostic("malformed JSON object"))
+        }
+        let key = decode_raw_key(field.key_raw, what)?
+        let child = decode_wire_value_into(mut tree, field.value, what, depth + 1)?
+        local_entries.push(WireEntry { key, node: child })
     }
-    match first {
-        .None => .Err(nonscalar_diagnostic(what)),
-        .Some(field) => {
-            let is_int = std.json.key_eq(field.key_raw, "$$int")
-            let is_float = std.json.key_eq(field.key_raw, "$$float")
-            let decoded: Result<WireValue, Diagnostic> = if is_int {
-                let sv = string_node(field.value, what)?
-                match parse_i64_decimal(sv) {
-                    .Some(v) => .Ok(WireValue.Int { value: v })
-                    .None => .Err(protocol_diagnostic("invalid $$int decimal for ${what}"))
-                }
-            } else if is_float {
-                let sv = string_node(field.value, what)?
-                match float_from_tag(sv) {
-                    .Some(v) => .Ok(WireValue.Float { value: v })
-                    .None => .Err(protocol_diagnostic("invalid $$float tag for ${what}"))
-                }
-            } else {
-                .Err(nonscalar_diagnostic(what))
+    let start = tree.entries.len().to_u32()
+    for entry in local_entries {
+        tree.entries.push(entry.clone())
+    }
+    let len = tree.entries.len().to_u32() - start
+    wire_push_node(mut tree, WireNode {
+        kind: .Object
+        b: false
+        i: 0
+        f: 0.0
+        s: ""
+        start
+        len
+    })
+}
+
+priv fn decode_wire_value_into(
+    mut tree: WireTree,
+    c: std.json.Cursor,
+    what: str,
+    depth: u32,
+) -> Result<u32, Diagnostic> {
+    if depth > 64 {
+        return .Err(protocol_diagnostic("wire value nesting exceeds depth limit for ${what}"))
+    }
+    match json_kind(c, what)? {
+        .Null => {
+            match try { c.as_null()? } {
+                .Ok(_) => {}
+                .Err(_) => return .Err(protocol_diagnostic("invalid null for ${what}"))
             }
-            match decoded {
-                .Err(d) => .Err(d),
-                .Ok(value) => match try { it.next_field()? } {
-                    .Ok(.None) => .Ok(value)
-                    .Ok(.Some(_)) => .Err(nonscalar_diagnostic(what))
-                    .Err(_) => .Err(protocol_diagnostic("malformed JSON object"))
+            wire_push_node(mut tree, WireNode {
+                kind: .Null
+                b: false
+                i: 0
+                f: 0.0
+                s: ""
+                start: 0
+                len: 0
+            })
+        }
+        .Bool => {
+            let value = bool_node(c, what)?
+            wire_push_node(mut tree, WireNode {
+                kind: .Bool
+                b: value
+                i: 0
+                f: 0.0
+                s: ""
+                start: 0
+                len: 0
+            })
+        }
+        .Str => {
+            let value = string_node(c, what)?
+            wire_push_node(mut tree, WireNode {
+                kind: .Str
+                b: false
+                i: 0
+                f: 0.0
+                s: value
+                start: 0
+                len: 0
+            })
+        }
+        .Number => {
+            let node = decode_wire_number(c, what)?
+            wire_push_node(mut tree, node)
+        }
+        .Array => {
+            let it = c
+            let local_refs: Vec<u32> = Vec.new()
+            loop {
+                let elem = match try { it.next_elem()? } {
+                    .Ok(.Some(e)) => e
+                    .Ok(.None) => break
+                    .Err(_) => return .Err(protocol_diagnostic("malformed JSON array"))
+                }
+                let child = decode_wire_value_into(mut tree, elem, what, depth + 1)?
+                local_refs.push(child)
+            }
+            let start = tree.item_refs.len().to_u32()
+            for child in local_refs {
+                tree.item_refs.push(child)
+            }
+            let len = tree.item_refs.len().to_u32() - start
+            wire_push_node(mut tree, WireNode {
+                kind: .Array
+                b: false
+                i: 0
+                f: 0.0
+                s: ""
+                start
+                len
+            })
+        }
+        .Object => {
+            let probe = c
+            let first = match try { probe.next_field()? } {
+                .Ok(opt) => opt
+                .Err(_) => return .Err(protocol_diagnostic("malformed JSON object"))
+            }
+            match first {
+                .None => decode_object_from_cursor(mut tree, c, what, depth),
+                .Some(field) => {
+                    let second = match try { probe.next_field()? } {
+                        .Ok(opt) => opt
+                        .Err(_) => return .Err(protocol_diagnostic("malformed JSON object"))
+                    }
+                    let single = match second {
+                        .None => true
+                        .Some(_) => false
+                    }
+                    if single && std.json.key_eq(field.key_raw, "$$int") {
+                        let sv = string_node(field.value, what)?
+                        match parse_i64_decimal(sv) {
+                            .Some(v) => wire_push_node(mut tree, WireNode {
+                                kind: .Int
+                                b: false
+                                i: v
+                                f: 0.0
+                                s: ""
+                                start: 0
+                                len: 0
+                            })
+                            .None => .Err(protocol_diagnostic("invalid $$int decimal for ${what}"))
+                        }
+                    } else if single && std.json.key_eq(field.key_raw, "$$float") {
+                        let sv = string_node(field.value, what)?
+                        match float_from_tag(sv) {
+                            .Some(v) => wire_push_node(mut tree, WireNode {
+                                kind: .Float
+                                b: false
+                                i: 0
+                                f: v
+                                s: ""
+                                start: 0
+                                len: 0
+                            })
+                            .None => .Err(protocol_diagnostic("invalid $$float tag for ${what}"))
+                        }
+                    } else if single && std.json.key_eq(field.key_raw, "$$obj") {
+                        match json_kind(field.value, what)? {
+                            .Object => decode_object_from_cursor(mut tree, field.value, what, depth),
+                            _ => .Err(protocol_diagnostic("$$obj must wrap a JSON object for ${what}"))
+                        }
+                    } else {
+                        decode_object_from_cursor(mut tree, c, what, depth)
+                    }
                 }
             }
         }
     }
 }
 
-priv fn decode_wire_value(c: std.json.Cursor, what: str) -> Result<WireValue, Diagnostic> {
-    match json_kind(c, what)? {
-        .Null => match try { c.as_null()? } {
-            .Ok(_) => .Ok(WireValue.Null)
-            .Err(_) => .Err(protocol_diagnostic("invalid null for ${what}"))
-        }
-        .Bool => {
-            let value = bool_node(c, what)?
-            .Ok(WireValue.Bool { value })
-        }
-        .Str => {
-            let value = string_node(c, what)?
-            .Ok(WireValue.Str { value })
-        }
-        .Number => decode_wire_number(c, what),
-        .Array => .Err(nonscalar_diagnostic(what)),
-        .Object => decode_wire_object(c, what),
+priv fn decode_wire_payload(c: std.json.Cursor, what: str) -> Result<WireValue, Diagnostic> {
+    let tree = WireTree {
+        nodes: Vec.new()
+        item_refs: Vec.new()
+        entries: Vec.new()
     }
+    let root = decode_wire_value_into(mut tree, c, what, 0)?
+    .Ok(WireValue { tree, root })
 }
 
 priv fn push_wire_int(mut out: std.bytes.Bytes, value: i64) {
@@ -335,28 +528,225 @@ priv fn unwrap_error(vm: Vm, v: Value) -> Value {
     }
 }
 
-priv fn push_wire_value(vm: Vm, v: Value, mut out: std.bytes.Bytes) {
+@repr(u8)
+@derive(Copy, Eq)
+priv enum WireError {
+    Depth
+    Memory
+}
+
+@derive(Copy)
+priv struct WireBudget {
+    nodes_left: u32
+    max_bytes: u64
+}
+
+priv fn wire_budget_for(vm: Vm, out: std.bytes.Bytes) -> WireBudget {
+    let floor_mem: u64 = 1_048_576
+    let wire_cap: u64 = 16_777_216
+    let lower = if vm.limits.max_memory_bytes > floor_mem {
+        vm.limits.max_memory_bytes
+    } else {
+        floor_mem
+    }
+    let max_wire = if lower < wire_cap { lower } else { wire_cap }
+    let base = out.len()
+    let max_bytes = if base > std.u64.MAX - max_wire {
+        std.u64.MAX
+    } else {
+        base + max_wire
+    }
+    WireBudget { nodes_left: 100_000, max_bytes }
+}
+
+priv fn wire_put_str(
+    mut out: std.bytes.Bytes,
+    budget: WireBudget,
+    s: str,
+) -> Result<(), WireError> {
+    if s.len() > budget.max_bytes || out.len() > budget.max_bytes - s.len() {
+        return .Err(.Memory)
+    }
+    out.push_str(s)
+    .Ok(())
+}
+
+priv fn wire_put_json_str(
+    mut out: std.bytes.Bytes,
+    budget: WireBudget,
+    s: str,
+) -> Result<(), WireError> {
+    if s.len() > budget.max_bytes || out.len() > budget.max_bytes - s.len() {
+        return .Err(.Memory)
+    }
+    push_json_string(mut out, s)
+    if out.len() > budget.max_bytes {
+        return .Err(.Memory)
+    }
+    .Ok(())
+}
+
+priv fn wire_put_int(
+    mut out: std.bytes.Bytes,
+    budget: WireBudget,
+    value: i64,
+) -> Result<(), WireError> {
+    if out.len() >= budget.max_bytes {
+        return .Err(.Memory)
+    }
+    push_wire_int(mut out, value)
+    if out.len() > budget.max_bytes {
+        return .Err(.Memory)
+    }
+    .Ok(())
+}
+
+priv fn wire_put_float(
+    mut out: std.bytes.Bytes,
+    budget: WireBudget,
+    x: f64,
+) -> Result<(), WireError> {
+    if out.len() >= budget.max_bytes {
+        return .Err(.Memory)
+    }
+    push_wire_float(mut out, x)
+    if out.len() > budget.max_bytes {
+        return .Err(.Memory)
+    }
+    .Ok(())
+}
+
+priv fn wire_put_u64(
+    mut out: std.bytes.Bytes,
+    budget: WireBudget,
+    value: u64,
+) -> Result<(), WireError> {
+    if out.len() >= budget.max_bytes {
+        return .Err(.Memory)
+    }
+    out.push_u64(value)
+    if out.len() > budget.max_bytes {
+        return .Err(.Memory)
+    }
+    .Ok(())
+}
+
+priv fn push_wire_value_depth(
+    vm: Vm,
+    v: Value,
+    mut out: std.bytes.Bytes,
+    depth: u32,
+    mut budget: WireBudget,
+) -> Result<(), WireError> {
+    if depth > 64 {
+        return .Err(.Depth)
+    }
+    if budget.nodes_left == 0 {
+        return .Err(.Memory)
+    }
+    budget.nodes_left -= 1
     match v {
-        .Unit | .Null => out.push_str("null")
+        .Unit | .Null => wire_put_str(mut out, budget, "null"),
         .Bool { value } => {
             if value {
-                out.push_str("true")
+                wire_put_str(mut out, budget, "true")
             } else {
-                out.push_str("false")
+                wire_put_str(mut out, budget, "false")
             }
         }
-        .Int { value } => push_wire_int(mut out, value)
-        .Float { value } => push_wire_float(mut out, value)
+        .Int { value } => wire_put_int(mut out, budget, value),
+        .Float { value } => wire_put_float(mut out, budget, value),
         .Str { idx } => match vm.get_str(idx) {
-            .Some(s) => push_json_string(mut out, s)
-            .None => out.push_str("null")
+            .Some(s) => wire_put_json_str(mut out, budget, s),
+            .None => wire_put_str(mut out, budget, "null")
+        },
+        .Array { idx } => {
+            let sp = match vm.arrays.spans.get_cloned(idx.to_u64()) {
+                .Some(sp) => sp
+                .None => return wire_put_str(mut out, budget, "null")
+            }
+            wire_put_str(mut out, budget, "[")?
+            let i: u64 = 0
+            while i < sp.len.to_u64() {
+                if i > 0 {
+                    wire_put_str(mut out, budget, ",")?
+                }
+                let elem = match vm.arrays.elems.get_cloned(sp.off.to_u64() + i) {
+                    .Some(ev) => ev
+                    .None => Value.Unit
+                }
+                push_wire_value_depth(vm, elem, mut out, depth + 1, mut budget)?
+                i += 1
+            }
+            wire_put_str(mut out, budget, "]")
+        }
+        .Object { idx } => {
+            let total = match vm.object_len(idx) {
+                .Some(n) => n
+                .None => return wire_put_str(mut out, budget, "null")
+            }
+            let single_dollar = false
+            let only_key_idx: u32 = 0
+            if total == 1 {
+                match vm.object_entry(idx, 0) {
+                    .Some(e) => {
+                        only_key_idx = e.key
+                        match vm.get_str(e.key) {
+                            .Some(k) => {
+                                if k.len() > 0 && k.byte(0) == 36 {
+                                    single_dollar = true
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if single_dollar {
+                wire_put_str(mut out, budget, "{\"$$obj\":{")?
+            } else {
+                wire_put_str(mut out, budget, "{")?
+            }
+            let i: u32 = 0
+            while i < total {
+                if i > 0 {
+                    wire_put_str(mut out, budget, ",")?
+                }
+                let e = match vm.object_entry(idx, i) {
+                    .Some(entry) => entry
+                    .None => ObjEntry { key: only_key_idx, value: Value.Unit }
+                }
+                let key_text = match vm.get_str(e.key) {
+                    .Some(k) => k
+                    .None => ""
+                }
+                wire_put_json_str(mut out, budget, key_text)?
+                wire_put_str(mut out, budget, ":")?
+                push_wire_value_depth(vm, e.value, mut out, depth + 1, mut budget)?
+                i += 1
+            }
+            if single_dollar {
+                wire_put_str(mut out, budget, "}}")
+            } else {
+                wire_put_str(mut out, budget, "}")
+            }
         }
         .Error { .. } => {
             let inner = unwrap_error(vm, v)
-            push_wire_value(vm, inner, mut out)
+            push_wire_value_depth(vm, inner, mut out, depth, mut budget)
         }
-        _ => out.push_str("null")
+        _ => wire_put_str(mut out, budget, "null")
     }
+}
+
+priv fn push_wire_value(
+    vm: Vm,
+    v: Value,
+    mut out: std.bytes.Bytes,
+) -> Result<(), WireError> {
+    let budget = wire_budget_for(vm, out)
+    push_wire_value_depth(vm, v, mut out, 0, mut budget)
 }
 
 priv fn push_logs(mut out: std.bytes.Bytes, logs: Vec<str>) {
@@ -379,64 +769,102 @@ priv fn push_logs(mut out: std.bytes.Bytes, logs: Vec<str>) {
     out.push_str("]")
 }
 
-priv fn push_batch(mut out: std.bytes.Bytes, vm: Vm, batch: Vec<ToolRequest>) {
-    out.push_str("[")
+priv fn push_batch(
+    mut out: std.bytes.Bytes,
+    vm: Vm,
+    batch: Vec<ToolRequest>,
+) -> Result<(), WireError> {
+    let budget = wire_budget_for(vm, out)
+    wire_put_str(mut out, budget, "[")?
     let i: u64 = 0
     let n = batch.len()
     while i < n {
         match batch.get_view(i) {
             .Some(req) => {
                 if i > 0 {
-                    out.push_str(",")
+                    wire_put_str(mut out, budget, ",")?
                 }
-                out.push_str("{\"call_id\":")
-                out.push_u64(req.call_id)
-                out.push_str(",\"tool_id\":")
-                out.push_u64(req.tool_id.to_u64())
-                out.push_str(",\"tool\":")
-                push_json_string(mut out, req.tool)
-                out.push_str(",\"args\":")
-                push_wire_value(vm, req.args, mut out)
-                out.push_str("}")
+                wire_put_str(mut out, budget, "{\"call_id\":")?
+                wire_put_u64(mut out, budget, req.call_id)?
+                wire_put_str(mut out, budget, ",\"tool_id\":")?
+                wire_put_u64(mut out, budget, req.tool_id.to_u64())?
+                wire_put_str(mut out, budget, ",\"tool\":")?
+                wire_put_json_str(mut out, budget, req.tool)?
+                wire_put_str(mut out, budget, ",\"args\":")?
+                push_wire_value(vm, req.args, mut out)?
+                wire_put_str(mut out, budget, "}")?
             }
             .None => {}
         }
         i += 1
     }
-    out.push_str("]")
+    wire_put_str(mut out, budget, "]")
 }
 
-priv fn write_status(mut out: std.bytes.Bytes, vm: Vm, status: VmStatus) {
+priv fn write_status_body(
+    mut out: std.bytes.Bytes,
+    vm: Vm,
+    status: VmStatus,
+) -> Result<(), WireError> {
     match status {
         .Done { value, logs } => {
             out.push_str("{\"v\":1,\"status\":\"done\",\"value\":")
-            push_wire_value(vm, value, mut out)
+            push_wire_value(vm, value, mut out)?
             push_logs(mut out, logs)
             out.push_str("}")
+            .Ok(())
         }
         .Failed { error, logs } => {
             out.push_str("{\"v\":1,\"status\":\"failed\",\"error\":")
-            push_wire_value(vm, unwrap_error(vm, error), mut out)
+            push_wire_value(vm, unwrap_error(vm, error), mut out)?
             push_logs(mut out, logs)
             out.push_str("}")
+            .Ok(())
         }
         .Rejected { error, logs } => {
             out.push_str("{\"v\":1,\"status\":\"rejected\",\"error\":")
             out.push_str(format_diagnostic_json(error))
             push_logs(mut out, logs)
             out.push_str("}")
+            .Ok(())
         }
         .LimitExceeded { limit, logs } => {
             out.push_str("{\"v\":1,\"status\":\"limit_exceeded\",\"limit\":")
             push_json_string(mut out, limit.as_str())
             push_logs(mut out, logs)
             out.push_str("}")
+            .Ok(())
         }
         .NeedTools { batch, logs } => {
             out.push_str("{\"v\":1,\"status\":\"need_tools\",\"batch\":")
-            push_batch(mut out, vm, batch)
+            push_batch(mut out, vm, batch)?
             push_logs(mut out, logs)
             out.push_str("}")
+            .Ok(())
+        }
+    }
+}
+
+priv fn write_status(mut out: std.bytes.Bytes, vm: Vm, status: VmStatus) {
+    match write_status_body(mut out, vm, status) {
+        .Ok(_) => {}
+        .Err(err) => {
+            out.clear()
+            match err {
+                .Depth => {
+                    out.push_str("{\"v\":1,\"status\":\"rejected\",\"error\":")
+                    out.push_str(format_diagnostic_json(diag(
+                        .Protocol,
+                        "value nesting depth exceeds limit",
+                        "return a value nested at most 64 levels deep",
+                        zero_span(),
+                    )))
+                    out.push_str("}")
+                }
+                .Memory => {
+                    out.push_str("{\"v\":1,\"status\":\"limit_exceeded\",\"limit\":\"memory\"}")
+                }
+            }
         }
     }
 }
@@ -673,7 +1101,7 @@ priv fn decode_resume_request(root: std.json.Cursor) -> Result<ResumeRequest, Di
             .Some(c) => c
             .None => return .Err(protocol_diagnostic("result is missing ${field_key}"))
         }
-        let payload = decode_wire_value(payload_cursor, field_key)?
+        let payload = decode_wire_payload(payload_cursor, field_key)?
         results.push(ResumeResult { call_id, ok, payload })
     }
     .Ok(ResumeRequest { handle, results })
@@ -688,17 +1116,101 @@ priv fn protocol_state_diagnostic(message: str) -> Diagnostic {
     )
 }
 
-priv fn wire_value_to_vm(mut vm: Vm, w: WireValue) -> Result<Value, LimitKind> {
-    match w {
+priv fn wire_tree_to_vm(
+    mut vm: Vm,
+    tree: WireTree,
+    node_idx: u32,
+    depth: u32,
+) -> Result<Value, LimitKind> {
+    if depth > 128 {
+        return .Err(.Memory)
+    }
+    let node = match tree.nodes.get_cloned(node_idx.to_u64()) {
+        .Some(n) => n
+        .None => return .Err(.Memory)
+    }
+    match node.kind {
         .Null => .Ok(Value.Null)
-        .Bool { value } => .Ok(Value.Bool { value })
-        .Int { value } => .Ok(Value.Int { value })
-        .Float { value } => .Ok(Value.Float { value })
-        .Str { value } => match vm.intern_str(value) {
+        .Bool => .Ok(Value.Bool { value: node.b })
+        .Int => .Ok(Value.Int { value: node.i })
+        .Float => .Ok(Value.Float { value: node.f })
+        .Str => match vm.intern_str(node.s) {
             .Ok(idx) => .Ok(Value.Str { idx })
             .Err(kind) => .Err(kind)
         }
+        .Array => {
+            let vals: Vec<Value> = Vec.new()
+            let i: u32 = 0
+            while i < node.len {
+                let child = match tree.item_refs.get_cloned((node.start + i).to_u64()) {
+                    .Some(c) => c
+                    .None => 0
+                }
+                let val = wire_tree_to_vm(mut vm, tree, child, depth + 1)?
+                vals.push(val)
+                i += 1
+            }
+            let arr_idx = match vm.array_alloc(node.len) {
+                .Ok(i) => i
+                .Err(kind) => return .Err(kind)
+            }
+            let j: u32 = 0
+            while j < node.len {
+                let val = match vals.get_cloned(j.to_u64()) {
+                    .Some(v) => v
+                    .None => Value.Unit
+                }
+                vm.array_set_inbounds(arr_idx, j, val)
+                j += 1
+            }
+            .Ok(Value.Array { idx: arr_idx })
+        }
+        .Object => {
+            let keys: Vec<u32> = Vec.new()
+            let vals: Vec<Value> = Vec.new()
+            let i: u32 = 0
+            while i < node.len {
+                let entry = match tree.entries.get_cloned((node.start + i).to_u64()) {
+                    .Some(e) => e
+                    .None => WireEntry { key: "", node: 0 }
+                }
+                let key_idx = match vm.intern_str(entry.key) {
+                    .Ok(idx) => idx
+                    .Err(kind) => return .Err(kind)
+                }
+                let val = wire_tree_to_vm(mut vm, tree, entry.node, depth + 1)?
+                keys.push(key_idx)
+                vals.push(val)
+                i += 1
+            }
+            let obj_idx = match vm.object_new() {
+                .Ok(i) => i
+                .Err(kind) => return .Err(kind)
+            }
+            let j: u32 = 0
+            while j < node.len {
+                let key_idx = match keys.get_cloned(j.to_u64()) {
+                    .Some(k) => k
+                    .None => 0
+                }
+                let val = match vals.get_cloned(j.to_u64()) {
+                    .Some(v) => v
+                    .None => Value.Unit
+                }
+                match vm.object_set_checked(obj_idx, key_idx, val) {
+                    .Ok(_) => {}
+                    .Err(kind) => return .Err(kind)
+                }
+                j += 1
+            }
+            .Ok(Value.Object { idx: obj_idx })
+        }
     }
+}
+
+priv fn wire_value_to_vm(mut vm: Vm, w: WireValue) -> Result<Value, LimitKind> {
+    let root = w.root
+    wire_tree_to_vm(mut vm, w.tree, root, 0)
 }
 
 priv fn resume_with_results(mut vm: Vm, results: Vec<ResumeResult>) -> VmStatus {
@@ -719,8 +1231,22 @@ priv fn resume_with_results(mut vm: Vm, results: Vec<ResumeResult>) -> VmStatus 
             logs: Vec.new()
         }
     }
-    let first = match results.get_cloned(0) {
-        .Some(r) => r
+    let first_call_id: u64 = 0
+    let first_ok = false
+    let first_payload: Option<WireValue> = .None
+    for r in results {
+        first_call_id = r.call_id
+        first_ok = r.ok
+        first_payload = .Some(r.payload.clone())
+    }
+    if first_call_id != pending_id {
+        return VmStatus.Rejected {
+            error: protocol_state_diagnostic("result call_id does not match the pending call")
+            logs: Vec.new()
+        }
+    }
+    let payload_value = match first_payload {
+        .Some(p) => p
         .None => {
             return VmStatus.Rejected {
                 error: protocol_state_diagnostic("results must contain exactly one entry per pending call")
@@ -728,13 +1254,7 @@ priv fn resume_with_results(mut vm: Vm, results: Vec<ResumeResult>) -> VmStatus 
             }
         }
     }
-    if first.call_id != pending_id {
-        return VmStatus.Rejected {
-            error: protocol_state_diagnostic("result call_id does not match the pending call")
-            logs: Vec.new()
-        }
-    }
-    let payload = match wire_value_to_vm(mut vm, first.payload) {
+    let payload = match wire_value_to_vm(mut vm, payload_value) {
         .Ok(v) => v
         .Err(kind) => {
             vm.state = VmState.LimitExceeded
@@ -742,7 +1262,7 @@ priv fn resume_with_results(mut vm: Vm, results: Vec<ResumeResult>) -> VmStatus 
         }
     }
     let one: Vec<ToolResult> = Vec.new()
-    one.push(ToolResult { call_id: first.call_id, ok: first.ok, payload })
+    one.push(ToolResult { call_id: first_call_id, ok: first_ok, payload })
     vm.resume_tools(one.view_of())
 }
 
@@ -999,7 +1519,7 @@ test "protocol compile step resume drop lifecycle preserves log deltas and handl
     let bad_value_req = std.text.with_capacity(128)
     bad_value_req.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
     bad_value_req.push_u64(handle)
-    bad_value_req.push(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":[1]}]}")
+    bad_value_req.push(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":[1,]}]}")
     let bad_value_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(bad_value_req)).view_of())
     assert bad_value_resp.contains("\"status\":\"rejected\"")
     assert bad_value_resp.contains("\"code\":\"E_PROTOCOL\"")
@@ -1304,4 +1824,198 @@ test "protocol round-trips yield star tool result through resume and catchAll" {
     catch_drop.push_u64(catch_handle)
     catch_drop.push("}")
     assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(catch_drop)).view_of()).contains("\"ok\":true")
+}
+
+test "wire values round-trip nested arrays objects and dollar escapes" {
+    let compile_req = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nEffect.gen(function* () {\n    return { items: [{ name: \"a\", score: 2 }, { name: \"b\", score: 5 }], meta: { ok: true }, big: 9007199254740992, nan: 0 / 0, inf: 1 / 0, negz: -0.0, custom: { \"$custom\": 1 } }\n})","registry":{"services":[],"tools":[]}}"#
+    let compile_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(compile_req)).view_of())
+    assert compile_resp.contains("\"ok\":true")
+    let handle: u64 = 0
+    match try { compile_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < compile_resp.len() - 1 {
+                handle = handle * 10u64 + (compile_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => {}
+    }
+    assert handle != 0
+    let step_req = std.text.with_capacity(80)
+    step_req.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    step_req.push_u64(handle)
+    step_req.push("}")
+    let step_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(step_req)).view_of())
+    assert step_resp.contains(r#""value":{"items":[{"name":"a","score":2},{"name":"b","score":5}],"meta":{"ok":true},"big":{"$int":"9007199254740992"},"nan":{"$float":"NaN"},"inf":{"$float":"Infinity"},"negz":{"$float":"-0"},"custom":{"$obj":{"$custom":1}}}"#)
+    let drop_req = std.text.with_capacity(80)
+    drop_req.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    drop_req.push_u64(handle)
+    drop_req.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_req)).view_of()).contains("\"ok\":true")
+
+    let tool_compile = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nimport { search } from \"tools\"\nEffect.gen(function* () {\n    const r = yield* search(\"x\")\n    return r\n})","registry":{"services":[],"tools":[{"name":"search"}]}}"#
+    let tool_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_compile)).view_of())
+    let tool_handle: u64 = 0
+    match try { tool_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < tool_resp.len() - 1 {
+                tool_handle = tool_handle * 10u64 + (tool_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => {}
+    }
+    assert tool_handle != 0
+    let tool_step = std.text.with_capacity(80)
+    tool_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    tool_step.push_u64(tool_handle)
+    tool_step.push("}")
+    let tool_step_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_step)).view_of())
+    assert tool_step_resp.contains("\"status\":\"need_tools\"")
+    let nested_value = r#"{"a":[1,{"b":"x"}],"big":{"$int":"9007199254740992"},"nan":{"$float":"NaN"},"lit":{"$obj":{"$custom":1}}}"#
+    let resume_req = std.text.with_capacity(256)
+    resume_req.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    resume_req.push_u64(tool_handle)
+    resume_req.push(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":")
+    resume_req.push(nested_value)
+    resume_req.push("}]}")
+    let resume_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(resume_req)).view_of())
+    assert resume_resp.contains("\"status\":\"done\"")
+    assert resume_resp.contains(r#""value":{"a":[1,{"b":"x"}],"big":{"$int":"9007199254740992"},"nan":{"$float":"NaN"},"lit":{"$obj":{"$custom":1}}}"#)
+    let tool_drop = std.text.with_capacity(80)
+    tool_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    tool_drop.push_u64(tool_handle)
+    tool_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_drop)).view_of()).contains("\"ok\":true")
+
+    let tool2_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_compile)).view_of())
+    let tool2_handle: u64 = 0
+    match try { tool2_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < tool2_resp.len() - 1 {
+                tool2_handle = tool2_handle * 10u64 + (tool2_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => {}
+    }
+    assert tool2_handle != 0
+    let tool2_step = std.text.with_capacity(80)
+    tool2_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    tool2_step.push_u64(tool2_handle)
+    tool2_step.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool2_step)).view_of()).contains("\"status\":\"need_tools\"")
+    let deep = std.text.with_capacity(300)
+    deep.push("[")
+    let di: u64 = 0
+    while di < 70 {
+        deep.push("[")
+        di += 1
+    }
+    deep.push("1")
+    di = 0
+    while di < 71 {
+        deep.push("]")
+        di += 1
+    }
+    let deep_req = std.text.with_capacity(400)
+    deep_req.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    deep_req.push_u64(tool2_handle)
+    deep_req.push(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":")
+    deep_req.push(deep)
+    deep_req.push("}]}")
+    let deep_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(deep_req)).view_of())
+    assert deep_resp.contains("\"status\":\"rejected\"")
+    assert deep_resp.contains("E_PROTOCOL")
+    let tool2_drop = std.text.with_capacity(80)
+    tool2_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    tool2_drop.push_u64(tool2_handle)
+    tool2_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool2_drop)).view_of()).contains("\"ok\":true")
+
+    let deep_compile_req = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nEffect.gen(function* () {\n    let a = 1\n    const chars = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\".split(\"\")\n    for (const ch of chars) {\n        a = [a]\n    }\n    return a\n})","registry":{"services":[],"tools":[]}}"#
+    let deep_compile_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(deep_compile_req)).view_of())
+    let deep_handle: u64 = 0
+    match try { deep_compile_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < deep_compile_resp.len() - 1 {
+                deep_handle = deep_handle * 10u64 + (deep_compile_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => {}
+    }
+    assert deep_handle != 0
+    let deep_step = std.text.with_capacity(80)
+    deep_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    deep_step.push_u64(deep_handle)
+    deep_step.push("}")
+    let deep_step_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(deep_step)).view_of())
+    assert deep_step_resp.contains("\"status\":\"rejected\"")
+    assert deep_step_resp.contains("E_PROTOCOL")
+    let deep_drop = std.text.with_capacity(80)
+    deep_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    deep_drop.push_u64(deep_handle)
+    deep_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(deep_drop)).view_of()).contains("\"ok\":true")
+}
+
+test "wire serialization rejects shared DAG values cleanly" {
+    let dag_compile = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nEffect.gen(function* () {\n    let a = 1\n    for (const x of [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]) {\n        a = [a, a]\n    }\n    return a\n})","registry":{"services":[],"tools":[]}}"#
+    let dag_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(dag_compile)).view_of())
+    let dag_handle: u64 = 0
+    match try { dag_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < dag_resp.len() - 1 {
+                dag_handle = dag_handle * 10u64 + (dag_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => {}
+    }
+    assert dag_handle != 0
+    let dag_step = std.text.with_capacity(80)
+    dag_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    dag_step.push_u64(dag_handle)
+    dag_step.push("}")
+    let dag_step_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(dag_step)).view_of())
+    assert dag_step_resp.contains("\"status\":\"limit_exceeded\"")
+    assert dag_step_resp.contains("\"limit\":\"memory\"")
+    let dag_drop = std.text.with_capacity(80)
+    dag_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    dag_drop.push_u64(dag_handle)
+    dag_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(dag_drop)).view_of()).contains("\"ok\":true")
+
+    let tool_dag_compile = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nimport { take } from \"tools\"\nEffect.gen(function* () {\n    let a = 1\n    for (const x of [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]) {\n        a = [a, a]\n    }\n    const r = yield* take(a)\n    return r\n})","registry":{"services":[],"tools":[{"name":"take"}]}}"#
+    let tool_dag_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_dag_compile)).view_of())
+    let tool_dag_handle: u64 = 0
+    match try { tool_dag_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < tool_dag_resp.len() - 1 {
+                tool_dag_handle = tool_dag_handle * 10u64 + (tool_dag_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => {}
+    }
+    assert tool_dag_handle != 0
+    let tool_dag_step = std.text.with_capacity(80)
+    tool_dag_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    tool_dag_step.push_u64(tool_dag_handle)
+    tool_dag_step.push("}")
+    let tool_dag_step_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_dag_step)).view_of())
+    assert tool_dag_step_resp.contains("\"status\":\"limit_exceeded\"")
+    assert tool_dag_step_resp.contains("\"limit\":\"memory\"")
+    let tool_dag_drop = std.text.with_capacity(80)
+    tool_dag_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    tool_dag_drop.push_u64(tool_dag_handle)
+    tool_dag_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_dag_drop)).view_of()).contains("\"ok\":true")
 }

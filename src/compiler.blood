@@ -7,6 +7,24 @@ priv struct Binding {
     mutable: bool
 }
 
+@derive(Copy)
+priv struct CaptureSpec {
+    name_idx: u32
+    mutable: bool
+}
+
+@derive(Copy)
+priv struct LoopMark {
+    break_mark: u32
+    continue_mark: u32
+}
+
+priv struct LiftTask {
+    fn_id: u32
+    callback_idx: u32
+    captures: Vec<CaptureSpec>
+}
+
 priv struct Compiler {
     const_pool: Vec<Value>
     strings: Vec<str>
@@ -19,6 +37,11 @@ priv struct Compiler {
     return_regs: Vec<u16>
     return_jump_marks: Vec<u32>
     return_jumps: Vec<u32>
+    loop_marks: Vec<LoopMark>
+    break_jumps: Vec<u32>
+    continue_jumps: Vec<u32>
+    functions: Vec<FuncMeta>
+    lift_tasks: Vec<LiftTask>
     depth: u32
 }
 
@@ -29,7 +52,7 @@ priv fn Compiler.emit(mut c: Compiler, inst: Inst) -> u32 {
 }
 
 priv fn Compiler.enter_depth(mut c: Compiler) -> Result<(), Diagnostic> {
-    if c.depth >= 256 {
+    if c.depth >= 64 {
         return .Err(diag(
             .Syntax,
             "nesting depth exceeds limit",
@@ -242,6 +265,297 @@ priv fn find_service(ast: ProgramAst, name: str, span: Span) -> Result<u32, Diag
     ))
 }
 
+priv fn vec_has_u32(xs: Vec<u32>, needle: u32) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        match xs.get_cloned(i) {
+            .Some(v) => {
+                if v == needle {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn add_unique_u32(mut xs: Vec<u32>, v: u32) {
+    if !vec_has_u32(xs, v) {
+        xs.push(v)
+    }
+}
+
+priv fn scan_depth_diag() -> Diagnostic {
+    diag(
+        .Syntax,
+        "nesting depth exceeds limit",
+        "simplify deeply nested expressions or blocks",
+        zero_span(),
+    )
+}
+
+priv fn scan_expr_refs(
+    ast: ProgramAst,
+    expr_idx: u32,
+    mut used: Vec<u32>,
+    mut declared: Vec<u32>,
+    depth: u32,
+) -> Result<(), Diagnostic> {
+    if depth > 64 {
+        return .Err(scan_depth_diag())
+    }
+    let e = match ast.exprs.get_cloned(expr_idx.to_u64()) {
+        .Some(e) => e
+        .None => return .Ok(())
+    }
+    match e.kind {
+        .Number { .. } | .String { .. } | .Bool { .. } | .Null | .Undefined => {}
+        .Template { start, len } => {
+            let i: u64 = 0
+            while i < len.to_u64() {
+                match ast.template_parts.get_cloned(start.to_u64() + i) {
+                    .Some(part) => {
+                        if part.kind == TemplatePartKind.Expr {
+                            scan_expr_refs(ast, part.value, mut used, mut declared, depth + 1)?
+                        }
+                    }
+                    .None => {}
+                }
+                i += 1
+            }
+        }
+        .Local { name_idx } => add_unique_u32(mut used, name_idx)
+        .Unary { operand, .. } => {
+            scan_expr_refs(ast, operand, mut used, mut declared, depth + 1)?
+        }
+        .Binary { lhs, rhs, .. } => {
+            scan_expr_refs(ast, lhs, mut used, mut declared, depth + 1)?
+            scan_expr_refs(ast, rhs, mut used, mut declared, depth + 1)?
+        }
+        .ArrayLit { start, len } => {
+            let i: u64 = 0
+            while i < len.to_u64() {
+                match ast.list_items.get_cloned(start.to_u64() + i) {
+                    .Some(item) => {
+                        scan_expr_refs(ast, item, mut used, mut declared, depth + 1)?
+                    }
+                    .None => {}
+                }
+                i += 1
+            }
+        }
+        .ObjectLit { start, len } => {
+            let i: u64 = 0
+            while i < len.to_u64() {
+                match ast.obj_entries.get_cloned(start.to_u64() + i) {
+                    .Some(entry) => {
+                        scan_expr_refs(ast, entry.value, mut used, mut declared, depth + 1)?
+                    }
+                    .None => {}
+                }
+                i += 1
+            }
+        }
+        .Field { base, .. } => {
+            scan_expr_refs(ast, base, mut used, mut declared, depth + 1)?
+        }
+        .Index { base, index } => {
+            scan_expr_refs(ast, base, mut used, mut declared, depth + 1)?
+            scan_expr_refs(ast, index, mut used, mut declared, depth + 1)?
+        }
+        .Length { base } => {
+            scan_expr_refs(ast, base, mut used, mut declared, depth + 1)?
+        }
+        .ArrMap { base, callback }
+        | .ArrFilter { base, callback }
+        | .ArrFind { base, callback } => {
+            scan_expr_refs(ast, base, mut used, mut declared, depth + 1)?
+            scan_callback_refs(ast, callback, mut used, mut declared, depth + 1)?
+        }
+        .ArrSlice { base, args_start, args_len } => {
+            scan_expr_refs(ast, base, mut used, mut declared, depth + 1)?
+            let i: u64 = 0
+            while i < args_len.to_u64() {
+                match ast.list_items.get_cloned(args_start.to_u64() + i) {
+                    .Some(item) => {
+                        scan_expr_refs(ast, item, mut used, mut declared, depth + 1)?
+                    }
+                    .None => {}
+                }
+                i += 1
+            }
+        }
+        .StrIncludes { base, needle } => {
+            scan_expr_refs(ast, base, mut used, mut declared, depth + 1)?
+            scan_expr_refs(ast, needle, mut used, mut declared, depth + 1)?
+        }
+        .StrTrim { base } => {
+            scan_expr_refs(ast, base, mut used, mut declared, depth + 1)?
+        }
+        .StrSplit { base, sep } => {
+            scan_expr_refs(ast, base, mut used, mut declared, depth + 1)?
+            scan_expr_refs(ast, sep, mut used, mut declared, depth + 1)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn scan_stmt_refs(
+    ast: ProgramAst,
+    stmt_idx: u32,
+    mut used: Vec<u32>,
+    mut declared: Vec<u32>,
+    depth: u32,
+) -> Result<(), Diagnostic> {
+    if depth > 64 {
+        return .Err(scan_depth_diag())
+    }
+    let stmt = match ast.stmts.get_cloned(stmt_idx.to_u64()) {
+        .Some(st) => st
+        .None => return .Ok(())
+    }
+    match stmt.kind {
+        .ConstDecl { name_idx, expr } => {
+            add_unique_u32(mut declared, name_idx)
+            scan_expr_refs(ast, expr, mut used, mut declared, depth + 1)?
+        }
+        .LetDecl { name_idx, expr } => {
+            add_unique_u32(mut declared, name_idx)
+            scan_expr_refs(ast, expr, mut used, mut declared, depth + 1)?
+        }
+        .Assign { name_idx, expr } => {
+            add_unique_u32(mut used, name_idx)
+            scan_expr_refs(ast, expr, mut used, mut declared, depth + 1)?
+        }
+        .Return { expr, has_value } => {
+            if has_value {
+                scan_expr_refs(ast, expr, mut used, mut declared, depth + 1)?
+            }
+        }
+        .If { cond, then_start, then_len, else_start, else_len } => {
+            scan_expr_refs(ast, cond, mut used, mut declared, depth + 1)?
+            scan_range_refs(ast, then_start, then_len, mut used, mut declared, depth + 1)?
+            scan_range_refs(ast, else_start, else_len, mut used, mut declared, depth + 1)?
+        }
+        .ForOf { name_idx, iterable, body_start, body_len, .. } => {
+            scan_expr_refs(ast, iterable, mut used, mut declared, depth + 1)?
+            add_unique_u32(mut declared, name_idx)
+            scan_range_refs(ast, body_start, body_len, mut used, mut declared, depth + 1)?
+        }
+        .ConstDeclYield { name_idx, .. } | .LetDeclYield { name_idx, .. } => {
+            add_unique_u32(mut declared, name_idx)
+        }
+        .AssignYield { name_idx, .. } => {
+            add_unique_u32(mut used, name_idx)
+        }
+        .ReturnYield { .. }
+        | .ReturnEffect { .. }
+        | .Yield { .. }
+        | .Break
+        | .Continue => {}
+    }
+    .Ok(())
+}
+
+priv fn scan_range_refs(
+    ast: ProgramAst,
+    start: u32,
+    len: u32,
+    mut used: Vec<u32>,
+    mut declared: Vec<u32>,
+    depth: u32,
+) -> Result<(), Diagnostic> {
+    let i: u64 = 0
+    while i < len.to_u64() {
+        scan_stmt_refs(ast, start + i.to_u32(), mut used, mut declared, depth + 1)?
+        i += 1
+    }
+    .Ok(())
+}
+
+priv fn scan_callback_refs(
+    ast: ProgramAst,
+    cb_idx: u32,
+    mut used: Vec<u32>,
+    mut declared: Vec<u32>,
+    depth: u32,
+) -> Result<(), Diagnostic> {
+    if depth > 64 {
+        return .Err(scan_depth_diag())
+    }
+    let cb = match ast.callbacks.get_cloned(cb_idx.to_u64()) {
+        .Some(c) => c
+        .None => return .Ok(())
+    }
+    if cb.param_count >= 1 {
+        add_unique_u32(mut declared, cb.param_name_idx)
+    }
+    if cb.param_count >= 2 {
+        add_unique_u32(mut declared, cb.param_name2_idx)
+    }
+    if cb.body_kind == CallbackBodyKind.Expr {
+        if !cb.effect_body {
+            scan_expr_refs(ast, cb.expr, mut used, mut declared, depth + 1)?
+        }
+    } else {
+        scan_range_refs(ast, cb.start, cb.len, mut used, mut declared, depth + 1)?
+    }
+    .Ok(())
+}
+
+priv fn collect_captures(
+    c: Compiler,
+    ast: ProgramAst,
+    cb_idx: u32,
+) -> Result<Vec<CaptureSpec>, Diagnostic> {
+    let used: Vec<u32> = Vec.new()
+    let declared: Vec<u32> = Vec.new()
+    scan_callback_refs(ast, cb_idx, mut used, mut declared, 0)?
+    let caps: Vec<CaptureSpec> = Vec.new()
+    let i: u64 = 0
+    while i < used.len() {
+        let name_idx = match used.get_cloned(i) {
+            .Some(v) => v
+            .None => 0
+        }
+        if !vec_has_u32(declared, name_idx) {
+            match find_binding(c, name_idx) {
+                .Some(binding) => {
+                    let seen = false
+                    let j: u64 = 0
+                    while j < caps.len() {
+                        match caps.get_cloned(j) {
+                            .Some(spec) => {
+                                if spec.name_idx == name_idx {
+                                    seen = true
+                                }
+                            }
+                            .None => {}
+                        }
+                        j += 1
+                    }
+                    if !seen {
+                        caps.push(CaptureSpec { name_idx, mutable: binding.mutable })
+                    }
+                }
+                .None => {
+                    let name = ast_string(ast, name_idx)
+                    return .Err(diag(
+                        .InvalidProgram,
+                        "captured local is not bound: ${name}",
+                        "captured locals must be in scope at the callback site",
+                        zero_span(),
+                    ))
+                }
+            }
+        }
+        i += 1
+    }
+    .Ok(caps)
+}
+
 priv fn parse_int_literal(text: str) -> Option<i64> {
     let acc: i64 = 0
     let i: u64 = 0
@@ -437,7 +751,250 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
             let _ = c.emit(Inst { op: opcode, a: dst, b: lhs_reg, c: rhs_reg, imm: 0 })
             .Ok(dst)
         }
+        .ArrayLit { start, len } => {
+            if len > std.u16.MAX.to_u64() {
+                return .Err(diag(
+                    .InvalidProgram,
+                    "program exceeds maximum register count",
+                    "reduce the number of array elements",
+                    expr.span,
+                ))
+            }
+            let count = len.to_u16()
+            let arg_base = c.alloc_regs(count)?
+            let i: u64 = 0
+            while i < len.to_u64() {
+                let item_idx = match ast.list_items.get_cloned(start.to_u64() + i) {
+                    .Some(v) => v
+                    .None => {
+                        return .Err(diag(
+                            .InvalidProgram,
+                            "missing array item",
+                            "array item index is out of bounds",
+                            expr.span,
+                        ))
+                    }
+                }
+                let r = compile_expr(mut c, ast, item_idx)?
+                let _ = c.emit(Inst { op: .Move, a: arg_base + i.to_u16(), b: r, c: 0, imm: 0 })
+                i += 1
+            }
+            let arr_reg = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .ArrNew, a: arr_reg, b: 0, c: 0, imm: 0 })
+            let j: u64 = 0
+            while j < len.to_u64() {
+                let _ = c.emit(Inst {
+                    op: .ArrPush
+                    a: arr_reg
+                    b: arg_base + j.to_u16()
+                    c: 0
+                    imm: 0
+                })
+                j += 1
+            }
+            .Ok(arr_reg)
+        }
+        .ObjectLit { start, len } => {
+            if len > std.u16.MAX.to_u64() {
+                return .Err(diag(
+                    .InvalidProgram,
+                    "program exceeds maximum register count",
+                    "reduce the number of object entries",
+                    expr.span,
+                ))
+            }
+            let count = len.to_u16()
+            let key_base = c.alloc_regs(count)?
+            let val_base = c.alloc_regs(count)?
+            let i: u64 = 0
+            while i < len.to_u64() {
+                let entry = match ast.obj_entries.get_cloned(start.to_u64() + i) {
+                    .Some(e) => e
+                    .None => {
+                        return .Err(diag(
+                            .InvalidProgram,
+                            "missing object entry",
+                            "object entry index is out of bounds",
+                            expr.span,
+                        ))
+                    }
+                }
+                let key_text = ast_string(ast, entry.key_idx)
+                let key_reg = c.load_string(key_text)?
+                let _ = c.emit(Inst { op: .Move, a: key_base + i.to_u16(), b: key_reg, c: 0, imm: 0 })
+                let val_reg = compile_expr(mut c, ast, entry.value)?
+                let _ = c.emit(Inst { op: .Move, a: val_base + i.to_u16(), b: val_reg, c: 0, imm: 0 })
+                i += 1
+            }
+            let obj_reg = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .ObjNew, a: obj_reg, b: 0, c: 0, imm: 0 })
+            let j: u64 = 0
+            while j < len.to_u64() {
+                let _ = c.emit(Inst {
+                    op: .ObjSet
+                    a: obj_reg
+                    b: key_base + j.to_u16()
+                    c: val_base + j.to_u16()
+                    imm: 0
+                })
+                j += 1
+            }
+            .Ok(obj_reg)
+        }
+        .Field { base, name_idx } => {
+            let base_reg = compile_expr(mut c, ast, base)?
+            let key = ast_string(ast, name_idx)
+            let key_reg = c.load_string(key)?
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .ObjGet, a: dst, b: base_reg, c: key_reg, imm: 0 })
+            .Ok(dst)
+        }
+        .Index { base, index } => {
+            let base_reg = compile_expr(mut c, ast, base)?
+            let index_reg = compile_expr(mut c, ast, index)?
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .ArrGet, a: dst, b: base_reg, c: index_reg, imm: 0 })
+            .Ok(dst)
+        }
+        .Length { base } => {
+            let base_reg = compile_expr(mut c, ast, base)?
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .ArrLen, a: dst, b: base_reg, c: 0, imm: 0 })
+            .Ok(dst)
+        }
+        .ArrMap { base, callback } => {
+            compile_array_callback(mut c, ast, base, callback, .ArrMap)
+        }
+        .ArrFilter { base, callback } => {
+            compile_array_callback(mut c, ast, base, callback, .ArrFilter)
+        }
+        .ArrFind { base, callback } => {
+            compile_array_callback(mut c, ast, base, callback, .ArrFind)
+        }
+        .ArrSlice { base, args_start, args_len } => {
+            if args_len > 2 {
+                return .Err(diag(
+                    .InvalidProgram,
+                    "slice accepts at most two arguments",
+                    "slice takes start and optional end",
+                    expr.span,
+                ))
+            }
+            let base_reg = compile_expr(mut c, ast, base)?
+            let start_reg: u16 = if args_len >= 1 {
+                let item_idx = match ast.list_items.get_cloned(args_start.to_u64()) {
+                    .Some(v) => v
+                    .None => {
+                        return .Err(diag(
+                            .InvalidProgram,
+                            "missing slice start",
+                            "slice argument index is out of bounds",
+                            expr.span,
+                        ))
+                    }
+                }
+                compile_expr(mut c, ast, item_idx)?
+            } else {
+                c.load_const(Value.Int { value: 0 })?
+            }
+            let end_reg: u16 = if args_len >= 2 {
+                let item_idx = match ast.list_items.get_cloned(args_start.to_u64() + 1) {
+                    .Some(v) => v
+                    .None => {
+                        return .Err(diag(
+                            .InvalidProgram,
+                            "missing slice end",
+                            "slice argument index is out of bounds",
+                            expr.span,
+                        ))
+                    }
+                }
+                compile_expr(mut c, ast, item_idx)?
+            } else {
+                0
+            }
+            let argc: u16 = if args_len >= 2 { 3 } else { 2 }
+            let arg_base = c.alloc_regs(argc)?
+            let _ = c.emit(Inst { op: .Move, a: arg_base, b: base_reg, c: 0, imm: 0 })
+            let _ = c.emit(Inst { op: .Move, a: arg_base + 1, b: start_reg, c: 0, imm: 0 })
+            if argc == 3 {
+                let _ = c.emit(Inst { op: .Move, a: arg_base + 2, b: end_reg, c: 0, imm: 0 })
+            }
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .ArrSlice, a: dst, b: arg_base, c: argc, imm: 0 })
+            .Ok(dst)
+        }
+        .StrIncludes { base, needle } => {
+            let base_reg = compile_expr(mut c, ast, base)?
+            let needle_reg = compile_expr(mut c, ast, needle)?
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .StrIncludes, a: dst, b: base_reg, c: needle_reg, imm: 0 })
+            .Ok(dst)
+        }
+        .StrTrim { base } => {
+            let base_reg = compile_expr(mut c, ast, base)?
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .StrTrim, a: dst, b: base_reg, c: 0, imm: 0 })
+            .Ok(dst)
+        }
+        .StrSplit { base, sep } => {
+            let base_reg = compile_expr(mut c, ast, base)?
+            let sep_reg = compile_expr(mut c, ast, sep)?
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .StrSplit, a: dst, b: base_reg, c: sep_reg, imm: 0 })
+            .Ok(dst)
+        }
     }
+}
+
+priv fn compile_array_callback(
+    mut c: Compiler,
+    ast: ProgramAst,
+    base: u32,
+    callback: u32,
+    opcode: Op,
+) -> Result<u16, Diagnostic> {
+    let base_reg = compile_expr(mut c, ast, base)?
+    let caps = collect_captures(c, ast, callback)?
+    check_array_callback_captures(ast, callback, caps)?
+    let fn_id = c.functions.len().to_u32()
+    c.functions.push(FuncMeta {
+        entry_pc: 0
+        reg_count: 0
+        param_count: 3
+        max_handler_depth: 0
+    })
+    let env_reg = c.alloc_reg()?
+    let _ = c.emit(Inst { op: .ArrNew, a: env_reg, b: 0, c: 0, imm: 0 })
+    let ci: u64 = 0
+    while ci < caps.len() {
+        let spec = match caps.get_cloned(ci) {
+            .Some(s) => s
+            .None => CaptureSpec { name_idx: 0, mutable: false }
+        }
+        let binding = match find_binding(c, spec.name_idx) {
+            .Some(b) => b
+            .None => {
+                let name = ast_string(ast, spec.name_idx)
+                return .Err(diag(
+                    .InvalidProgram,
+                    "captured local is not bound: ${name}",
+                    "captured locals must be in scope at the callback site",
+                    zero_span(),
+                ))
+            }
+        }
+        let _ = c.emit(Inst { op: .ArrPush, a: env_reg, b: binding.reg, c: 0, imm: 0 })
+        ci += 1
+    }
+    c.lift_tasks.push(LiftTask {
+        fn_id
+        callback_idx: callback
+        captures: caps.clone()
+    })
+    let dst = c.alloc_reg()?
+    let _ = c.emit(Inst { op: opcode, a: dst, b: base_reg, c: env_reg, imm: fn_id })
+    .Ok(dst)
 }
 
 priv fn compile_callback(
@@ -903,6 +1460,256 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
             let _ = compile_effect(mut c, ast, effect)?
             .Ok(())
         }
+        .ForOf { name_idx, mutable, iterable, body_start, body_len } => {
+            let arr_reg = compile_expr(mut c, ast, iterable)?
+            let idx_reg = c.load_const(Value.Int { value: 0 })?
+            let len_reg = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .ArrLen, a: len_reg, b: arr_reg, c: 0, imm: 1 })
+            let loop_start = c.code.len().to_u32()
+            let cond_reg = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .Lt, a: cond_reg, b: idx_reg, c: len_reg, imm: 0 })
+            let end_jump = c.emit(Inst { op: .JmpIfFalse, a: cond_reg, b: 0, c: 0, imm: 0 })
+            let elem_reg = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .ArrGet, a: elem_reg, b: arr_reg, c: idx_reg, imm: 0 })
+            let var_reg = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .Move, a: var_reg, b: elem_reg, c: 0, imm: 0 })
+            let before_mark = c.locals.len()
+            c.locals.push(Binding { name_idx, reg: var_reg, mutable })
+            let mark = LoopMark {
+                break_mark: c.break_jumps.len().to_u32()
+                continue_mark: c.continue_jumps.len().to_u32()
+            }
+            c.loop_marks.push(mark)
+            compile_block(mut c, ast, body_start, body_len)?
+            let cont_pc = c.code.len().to_u32()
+            let one_reg = c.load_const(Value.Int { value: 1 })?
+            let _ = c.emit(Inst { op: .Add, a: idx_reg, b: idx_reg, c: one_reg, imm: 0 })
+            let _ = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: loop_start })
+            let end_pc = c.code.len().to_u32()
+            c.patch_imm(end_jump, end_pc)
+            let bm = mark.break_mark.to_u64()
+            let bi = bm
+            while bi < c.break_jumps.len() {
+                match c.break_jumps.get_cloned(bi) {
+                    .Some(jpc) => c.patch_imm(jpc, end_pc)
+                    .None => {}
+                }
+                bi += 1
+            }
+            let cm = mark.continue_mark.to_u64()
+            let ci = cm
+            while ci < c.continue_jumps.len() {
+                match c.continue_jumps.get_cloned(ci) {
+                    .Some(jpc) => c.patch_imm(jpc, cont_pc)
+                    .None => {}
+                }
+                ci += 1
+            }
+            c.break_jumps.truncate(bm)
+            c.continue_jumps.truncate(cm)
+            let lm = c.loop_marks.len()
+            if lm > 0 {
+                c.loop_marks.truncate(lm - 1)
+            }
+            c.locals.truncate(before_mark)
+            .Ok(())
+        }
+        .Break => {
+            let lm = c.loop_marks.len()
+            if lm == 0 {
+                return .Err(diag(
+                    .InvalidProgram,
+                    "break outside loop",
+                    "break is only valid inside for..of",
+                    stmt.span,
+                ))
+            }
+            let jpc = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 0 })
+            c.break_jumps.push(jpc)
+            .Ok(())
+        }
+        .Continue => {
+            let lm = c.loop_marks.len()
+            if lm == 0 {
+                return .Err(diag(
+                    .InvalidProgram,
+                    "continue outside loop",
+                    "continue is only valid inside for..of",
+                    stmt.span,
+                ))
+            }
+            let jpc = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 0 })
+            c.continue_jumps.push(jpc)
+            .Ok(())
+        }
+    }
+}
+
+priv fn compile_lifted_body(
+    mut c: Compiler,
+    ast: ProgramAst,
+    task: LiftTask,
+) -> Result<(), Diagnostic> {
+    let cb = match ast.callbacks.get_cloned(task.callback_idx.to_u64()) {
+        .Some(node) => node
+        .None => {
+            return .Err(diag(
+                .InvalidProgram,
+                "missing callback node",
+                "callback index is out of bounds",
+                zero_span(),
+            ))
+        }
+    }
+    let p1 = c.alloc_reg()?
+    let _ = c.emit(Inst { op: .Move, a: p1, b: 0, c: 0, imm: 0 })
+    if cb.param_count >= 1 {
+        c.locals.push(Binding {
+            name_idx: cb.param_name_idx
+            reg: p1
+            mutable: false
+        })
+    }
+    if cb.param_count >= 2 {
+        let p2 = c.alloc_reg()?
+        let _ = c.emit(Inst { op: .Move, a: p2, b: 1, c: 0, imm: 0 })
+        c.locals.push(Binding {
+            name_idx: cb.param_name2_idx
+            reg: p2
+            mutable: false
+        })
+    }
+    let env_reg = c.alloc_reg()?
+    let _ = c.emit(Inst { op: .Move, a: env_reg, b: 2, c: 0, imm: 0 })
+    let ci: u64 = 0
+    while ci < task.captures.len() {
+        let spec = match task.captures.get_cloned(ci) {
+            .Some(s) => s
+            .None => CaptureSpec { name_idx: 0, mutable: false }
+        }
+        let cap_reg = c.alloc_reg()?
+        let idx_reg = c.load_const(Value.Int { value: ci.to_i64() })?
+        let tmp = c.alloc_reg()?
+        let _ = c.emit(Inst { op: .ArrGet, a: tmp, b: env_reg, c: idx_reg, imm: 0 })
+        let _ = c.emit(Inst { op: .Move, a: cap_reg, b: tmp, c: 0, imm: 0 })
+        c.locals.push(Binding {
+            name_idx: spec.name_idx
+            reg: cap_reg
+            mutable: spec.mutable
+        })
+        ci += 1
+    }
+    if cb.body_kind == CallbackBodyKind.Expr {
+        let res: u16 = if cb.effect_body {
+            compile_effect(mut c, ast, cb.expr)?
+        } else {
+            compile_expr(mut c, ast, cb.expr)?
+        }
+        let _ = c.emit(Inst { op: .Ret, a: res, b: 0, c: 0, imm: 0 })
+    } else {
+        let res = c.alloc_reg()?
+        c.push_return(res)
+        compile_block(mut c, ast, cb.start, cb.len)?
+        let unit = c.load_const(Value.Unit)?
+        let _ = c.emit(Inst { op: .Move, a: res, b: unit, c: 0, imm: 0 })
+        let end_pc = c.code.len().to_u32()
+        c.finish_return_scope(end_pc)
+        let _ = c.emit(Inst { op: .Ret, a: res, b: 0, c: 0, imm: 0 })
+    }
+    .Ok(())
+}
+
+priv fn find_capture_assign_span(
+    ast: ProgramAst,
+    start: u32,
+    len: u32,
+    captures: Vec<CaptureSpec>,
+    depth: u32,
+) -> Result<Option<Span>, Diagnostic> {
+    if depth > 64 {
+        return .Err(scan_depth_diag())
+    }
+    let i: u64 = 0
+    while i < len.to_u64() {
+        match ast.stmts.get_view(start.to_u64() + i) {
+            .Some(stmt) => match stmt.kind {
+                .Assign { name_idx, .. } | .AssignYield { name_idx, .. } => {
+                    let j: u64 = 0
+                    while j < captures.len() {
+                        match captures.get_view(j) {
+                            .Some(spec) => {
+                                if spec.name_idx == name_idx {
+                                    return .Ok(.Some(stmt.span))
+                                }
+                            }
+                            .None => {}
+                        }
+                        j += 1
+                    }
+                }
+                .If { then_start, then_len, else_start, else_len, .. } => {
+                    match find_capture_assign_span(
+                        ast,
+                        then_start,
+                        then_len,
+                        captures,
+                        depth + 1,
+                    )? {
+                        .Some(sp) => return .Ok(.Some(sp))
+                        .None => {}
+                    }
+                    match find_capture_assign_span(
+                        ast,
+                        else_start,
+                        else_len,
+                        captures,
+                        depth + 1,
+                    )? {
+                        .Some(sp) => return .Ok(.Some(sp))
+                        .None => {}
+                    }
+                }
+                .ForOf { body_start, body_len, .. } => {
+                    match find_capture_assign_span(
+                        ast,
+                        body_start,
+                        body_len,
+                        captures,
+                        depth + 1,
+                    )? {
+                        .Some(sp) => return .Ok(.Some(sp))
+                        .None => {}
+                    }
+                }
+                _ => {}
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    .Ok(.None)
+}
+
+priv fn check_array_callback_captures(
+    ast: ProgramAst,
+    callback: u32,
+    captures: Vec<CaptureSpec>,
+) -> Result<(), Diagnostic> {
+    let cb = match ast.callbacks.get_cloned(callback.to_u64()) {
+        .Some(c) => c
+        .None => return .Ok(())
+    }
+    if cb.body_kind != CallbackBodyKind.Block {
+        return .Ok(())
+    }
+    match find_capture_assign_span(ast, cb.start, cb.len, captures, 0)? {
+        .Some(span) => .Err(diag(
+            .UnsupportedSyntax,
+            "cannot reassign outer variable inside array callback",
+            "use for..of to accumulate state",
+            span,
+        ))
+        .None => .Ok(())
     }
 }
 
@@ -920,11 +1727,64 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
         return_regs: Vec.new()
         return_jump_marks: Vec.new()
         return_jumps: Vec.new()
+        loop_marks: Vec.new()
+        break_jumps: Vec.new()
+        continue_jumps: Vec.new()
+        functions: Vec.new()
+        lift_tasks: Vec.new()
         depth: 0
     }
+    c.functions.push(FuncMeta {
+        entry_pc: 0
+        reg_count: 0
+        param_count: 0
+        max_handler_depth: 0
+    })
     let entry = ast.entry_effect
     let result = compile_effect_node(mut c, ast, entry)?
     let _ = c.emit(Inst { op: .Succeed, a: result, b: 0, c: 0, imm: 0 })
+    {
+        let root_meta = FuncMeta {
+            entry_pc: 0
+            reg_count: c.max_reg
+            param_count: 0
+            max_handler_depth: c.max_handler_depth
+        }
+        let fview = std.Vec.view_of_mut(mut c.functions)
+        fview[0] = root_meta
+    }
+    let ti: u64 = 0
+    while ti < c.lift_tasks.len() {
+        let task = match c.lift_tasks.get_cloned(ti) {
+            .Some(t) => t
+            .None => LiftTask { fn_id: 0, callback_idx: 0, captures: Vec.new() }
+        }
+        let entry_pc = c.code.len().to_u32()
+        c.locals.truncate(0)
+        c.return_regs.truncate(0)
+        c.return_jump_marks.truncate(0)
+        c.return_jumps.truncate(0)
+        c.loop_marks.truncate(0)
+        c.break_jumps.truncate(0)
+        c.continue_jumps.truncate(0)
+        c.next_reg = 3
+        c.max_reg = 3
+        c.handler_depth = 0
+        c.max_handler_depth = 0
+        c.depth = 0
+        compile_lifted_body(mut c, ast, task)?
+        {
+            let meta = FuncMeta {
+                entry_pc
+                reg_count: c.max_reg
+                param_count: 3
+                max_handler_depth: c.max_handler_depth
+            }
+            let fview = std.Vec.view_of_mut(mut c.functions)
+            fview[task.fn_id.to_u64()] = meta
+        }
+        ti += 1
+    }
 
     let bytes: Vec<u8> = Vec.new()
     let spans: Vec<StrSpan> = Vec.new()
@@ -942,20 +1802,13 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
     for t in ast.tools {
         tools.push(t.clone())
     }
-    let funcs: Vec<FuncMeta> = Vec.new()
-    funcs.push(FuncMeta {
-        entry_pc: 0
-        reg_count: c.max_reg
-        param_count: 0
-        max_handler_depth: c.max_handler_depth
-    })
     let p = Program {
         const_pool: std.mem.take(mut c.const_pool)
         strings: bytes
         string_spans: spans
         services
         tools
-        functions: funcs
+        functions: std.mem.take(mut c.functions)
         code: std.mem.take(mut c.code)
     }
     match verify_program(p) {
@@ -1040,6 +1893,7 @@ test "compile_m1 rejects an unbound local identifier with E_SYNTAX" {
         effects
         callbacks: Vec.new()
         list_items: Vec.new()
+        obj_entries: Vec.new()
         template_parts: Vec.new()
         strings
         local_names: Vec.new()
@@ -1113,6 +1967,7 @@ test "compile_m1 rejects programs exceeding maximum register count" {
         effects: Vec.new()
         callbacks: Vec.new()
         list_items: Vec.new()
+        obj_entries: Vec.new()
         template_parts: Vec.new()
         strings
         local_names: Vec.new()

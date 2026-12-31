@@ -49,6 +49,23 @@ pub enum Op {
     PushHandler
     PopHandler
     Catch
+    ArrNew
+    ArrLen
+    ArrGet
+    ArrSet
+    ArrPush
+    ArrSlice
+    ArrMap
+    ArrFilter
+    ArrFind
+    ObjNew
+    ObjGet
+    ObjSet
+    ObjHas
+    StrLen
+    StrIncludes
+    StrTrim
+    StrSplit
     Halt
 }
 
@@ -286,6 +303,49 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                 .Catch => {
                     if !a_ok {
                         return .Err(invalid_program("CATCH operand out of bounds"))
+                    }
+                }
+                .ArrNew | .ObjNew => {
+                    if !a_ok {
+                        return .Err(invalid_program("container allocation operand out of bounds"))
+                    }
+                }
+                .ArrLen | .StrLen | .StrTrim => {
+                    if !a_ok || !b_ok {
+                        return .Err(invalid_program("length/trim instruction operand out of bounds"))
+                    }
+                }
+                .ArrGet | .ObjGet | .ObjHas | .StrIncludes | .StrSplit => {
+                    if !a_ok || !b_ok || !c_ok {
+                        return .Err(invalid_program("data instruction operand out of bounds"))
+                    }
+                }
+                .ArrSet | .ObjSet => {
+                    if !a_ok || !b_ok || !c_ok {
+                        return .Err(invalid_program("set instruction operand out of bounds"))
+                    }
+                }
+                .ArrPush => {
+                    if !a_ok || !b_ok {
+                        return .Err(invalid_program("ARR_PUSH operand out of bounds"))
+                    }
+                }
+                .ArrSlice => {
+                    if !a_ok || (inst.c != 2 && inst.c != 3) || !call_args_ok(f.reg_count, inst.b, inst.c) {
+                        return .Err(invalid_program("ARR_SLICE operand out of bounds"))
+                    }
+                }
+                .ArrMap | .ArrFilter | .ArrFind => {
+                    if !a_ok || !b_ok || !c_ok || !imm_fn {
+                        return .Err(invalid_program("array callback instruction operand out of bounds"))
+                    }
+                    match p.functions.get_cloned(inst.imm.to_u64()) {
+                        .Some(callee) => {
+                            if callee.param_count != 3 {
+                                return .Err(invalid_program("array callback function must take three parameters"))
+                            }
+                        }
+                        .None => return .Err(invalid_program("array callback target out of bounds"))
                     }
                 }
                 .Halt => {}

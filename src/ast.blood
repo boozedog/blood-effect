@@ -66,6 +66,24 @@ pub enum ExprKind {
     Local { name_idx: u32 }
     Unary { op: UnOp, operand: u32 }
     Binary { op: BinOp, lhs: u32, rhs: u32 }
+    ArrayLit { start: u32, len: u32 }
+    ObjectLit { start: u32, len: u32 }
+    Field { base: u32, name_idx: u32 }
+    Index { base: u32, index: u32 }
+    Length { base: u32 }
+    ArrMap { base: u32, callback: u32 }
+    ArrFilter { base: u32, callback: u32 }
+    ArrFind { base: u32, callback: u32 }
+    ArrSlice { base: u32, args_start: u32, args_len: u32 }
+    StrIncludes { base: u32, needle: u32 }
+    StrTrim { base: u32 }
+    StrSplit { base: u32, sep: u32 }
+}
+
+@derive(Copy)
+pub struct ObjEntryAst {
+    pub key_idx: u32
+    pub value: u32
 }
 
 @derive(Copy)
@@ -94,6 +112,15 @@ pub enum StmtKind {
     AssignYield { name_idx: u32, effect: u32 }
     ReturnYield { effect: u32 }
     ReturnEffect { effect: u32 }
+    ForOf {
+        name_idx: u32
+        mutable: bool
+        iterable: u32
+        body_start: u32
+        body_len: u32
+    }
+    Break
+    Continue
 }
 
 pub struct Stmt {
@@ -141,6 +168,7 @@ pub struct Callback {
     pub span: Span
     pub param_count: u32
     pub param_name_idx: u32
+    pub param_name2_idx: u32
     pub body_kind: CallbackBodyKind
     pub effect_body: bool
     pub expr: u32
@@ -180,6 +208,7 @@ pub struct ProgramAst {
     pub effects: Vec<EffectExpr>
     pub callbacks: Vec<Callback>
     pub list_items: Vec<u32>
+    pub obj_entries: Vec<ObjEntryAst>
     pub template_parts: Vec<TemplatePart>
     pub strings: Vec<str>
     pub local_names: Vec<u32>

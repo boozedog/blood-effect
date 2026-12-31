@@ -34,16 +34,18 @@ priv struct Parser {
     callbacks: Vec<Callback>
     template_parts: Vec<TemplatePart>
     list_items: Vec<u32>
+    obj_entries: Vec<ObjEntryAst>
     local_names: Vec<u32>
     locals: Vec<Local>
     depth: u32
     nest_depth: u32
     in_gen: bool
     effect_return: bool
+    loop_depth: u32
 }
 
 priv fn Parser.enter_nesting(mut p: Parser, span: Span) -> Result<(), Diagnostic> {
-    if p.nest_depth >= 128 {
+    if p.nest_depth >= 64 {
         return .Err(diag(
             .Syntax,
             "nesting depth exceeds limit",
@@ -58,6 +60,14 @@ priv fn Parser.enter_nesting(mut p: Parser, span: Span) -> Result<(), Diagnostic
 priv fn Parser.leave_nesting(mut p: Parser) {
     if p.nest_depth > 0 {
         p.nest_depth -= 1
+    }
+}
+
+priv fn Parser.leave_chain(mut p: Parser, count: u32) {
+    let i: u32 = 0
+    while i < count {
+        p.leave_nesting()
+        i += 1
     }
 }
 
@@ -298,7 +308,7 @@ priv fn Parser.unsupported_token(p: Parser, tok: Token) -> Diagnostic {
         diag(
             .UnsupportedSyntax,
             "unsupported: arrow function",
-            "arrow callbacks are allowed only as direct arguments to Effect combinators",
+            "arrow callbacks are allowed only as direct arguments to array methods or Effect combinators",
             tok.span,
         )
     } else if tok.kind == TokenKind.RejectedOp {
@@ -656,19 +666,127 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
         let _ = p.expect_kind(TokenKind.RParen, "')' after grouped expression")?
         return .Ok(inner)
     } else if t.kind == TokenKind.LBracket {
-        return .Err(diag(
-            .UnsupportedSyntax,
-            "unsupported: array literal",
-            "array literals are available in M2",
-            t.span,
-        ))
+        p.advance()
+        let local_items: Vec<u32> = Vec.new()
+        if p.at(0).kind != TokenKind.RBracket {
+            let more = true
+            while more {
+                let item = parse_expr(mut p)?
+                local_items.push(item)
+                if p.at(0).kind == TokenKind.Comma {
+                    p.advance()
+                    if p.at(0).kind == TokenKind.RBracket {
+                        more = false
+                    }
+                } else {
+                    more = false
+                }
+            }
+        }
+        let close = p.expect_kind(TokenKind.RBracket, "']' closing array literal")?
+        let start = p.list_items.len().to_u32()
+        for item in local_items {
+            p.list_items.push(item)
+        }
+        let len = p.list_items.len().to_u32() - start
+        let idx = p.push_expr(ExprKind.ArrayLit { start, len }, t.span.merge(close.span))
+        return .Ok(idx)
     } else if t.kind == TokenKind.LBrace {
-        return .Err(diag(
-            .UnsupportedSyntax,
-            "unsupported: object literal",
-            "object literals are available in M2",
-            t.span,
-        ))
+        p.advance()
+        let local_entries: Vec<ObjEntryAst> = Vec.new()
+        if p.at(0).kind != TokenKind.RBrace {
+            let more = true
+            while more {
+                let key_tok = p.at(0)
+                let key_idx: u32 = 0
+                let is_ident_key = false
+                if key_tok.kind == TokenKind.Ident {
+                    p.advance()
+                    key_idx = key_tok.text
+                    is_ident_key = true
+                } else if key_tok.kind == TokenKind.Str {
+                    p.advance()
+                    key_idx = key_tok.text
+                } else {
+                    return .Err(diag(
+                        .Syntax,
+                        "expected object key",
+                        "use identifier or string literal keys such as { key: value }",
+                        key_tok.span,
+                    ))
+                }
+                let key_name = p.text_of(key_tok)
+                if key_name == "__proto__" || key_name == "constructor" || key_name == "prototype" {
+                    return .Err(diag(
+                        .UnsupportedApi,
+                        "unsupported: ${key_name}",
+                        "prototype access is not allowed",
+                        key_tok.span,
+                    ))
+                }
+                let value_idx: u32 = 0
+                if p.at(0).kind == TokenKind.Colon {
+                    p.advance()
+                    value_idx = parse_expr(mut p)?
+                } else if is_ident_key && (p.at(0).kind == TokenKind.Comma || p.at(0).kind == TokenKind.RBrace) {
+                    let reserved = key_name == "Effect"
+                        || key_name == "Console"
+                        || key_name == "Clock"
+                        || key_name == "Ref"
+                        || key_name == "Fiber"
+                        || key_name == "Schedule"
+                        || key_name == "Schema"
+                    if reserved || p.banned_global(key_name, key_tok.span).is_some() {
+                        return .Err(diag(
+                            .UnsupportedApi,
+                            "cannot reference reserved name: ${key_name}",
+                            "use key: value with an ordinary local",
+                            key_tok.span,
+                        ))
+                    }
+                    match p.find_local(key_name) {
+                        .Some(binding) => {
+                            value_idx = p.push_expr(
+                                ExprKind.Local { name_idx: binding.name_idx },
+                                key_tok.span,
+                            )
+                        }
+                        .None => {
+                            return .Err(diag(
+                                .Syntax,
+                                "undefined identifier: ${key_name}",
+                                "declare it with const or let before use",
+                                key_tok.span,
+                            ))
+                        }
+                    }
+                } else {
+                    return .Err(diag(
+                        .Syntax,
+                        "expected ':' after object key",
+                        "object literals use key: value entries",
+                        p.at(0).span,
+                    ))
+                }
+                local_entries.push(ObjEntryAst { key_idx, value: value_idx })
+                if p.at(0).kind == TokenKind.Comma {
+                    p.advance()
+                    if p.at(0).kind == TokenKind.RBrace {
+                        more = false
+                    }
+                } else {
+                    more = false
+                }
+            }
+        }
+        let close = p.expect_kind(TokenKind.RBrace, "'}' closing object literal")?
+        let start = p.obj_entries.len().to_u32()
+        for entry in local_entries {
+            p.obj_entries.push(entry)
+        }
+        let len = p.obj_entries.len().to_u32() - start
+        let idx = p.push_expr(ExprKind.ObjectLit { start, len }, t.span.merge(close.span))
+        return .Ok(idx)
     } else if t.kind == TokenKind.TemplateFull {
         p.advance()
         let part_start = p.template_parts.len().to_u32()
@@ -727,51 +845,250 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
     }
 }
 
+priv fn Parser.parse_method_call(
+    mut p: Parser,
+    base: u32,
+    name: str,
+    span: Span,
+) -> Result<u32, Diagnostic> {
+    if name == "map" || name == "filter" || name == "find" {
+        if p.at(0).kind != TokenKind.LParen {
+            return .Err(diag(.Syntax, "expected '(' after ${name}", "call ${name}(callback)", p.at(0).span))
+        }
+        p.advance()
+        if !p.arrow_ahead() {
+            return .Err(diag(
+                .Syntax,
+                "expected arrow callback for ${name}",
+                "use (x) => expr or (x, i) => { ... }",
+                p.at(0).span,
+            ))
+        }
+        let cb_idx = p.parse_arrow_callback(false, 2)?
+        let cb = match p.callbacks.get_cloned(cb_idx.to_u64()) {
+            .Some(c) => c
+            .None => Callback {
+                span
+                param_count: 0
+                param_name_idx: std.u32.MAX
+                param_name2_idx: std.u32.MAX
+                body_kind: .Expr
+                effect_body: false
+                expr: 0
+                start: 0
+                len: 0
+            }
+        }
+        if cb.param_count < 1 || cb.param_count > 2 {
+            return .Err(diag(
+                .Syntax,
+                "Array.${name} callback requires one or two parameters",
+                "use (x) => expr or (x, i) => expr",
+                cb.span,
+            ))
+        }
+        if p.at(0).kind == TokenKind.Comma {
+            return .Err(diag(
+                .Syntax,
+                "Array.${name} takes one callback argument",
+                "pass a single arrow callback",
+                p.at(0).span,
+            ))
+        }
+        let close = p.expect_kind(TokenKind.RParen, "')' closing ${name}(...)")?
+        let kind: ExprKind = if name == "map" {
+            ExprKind.ArrMap { base, callback: cb_idx }
+        } else if name == "filter" {
+            ExprKind.ArrFilter { base, callback: cb_idx }
+        } else {
+            ExprKind.ArrFind { base, callback: cb_idx }
+        }
+        return .Ok(p.push_expr(kind, span.merge(close.span)))
+    }
+    if name == "slice" {
+        if p.at(0).kind != TokenKind.LParen {
+            return .Err(diag(.Syntax, "expected '(' after slice", "call slice(start, end?)", p.at(0).span))
+        }
+        p.advance()
+        let local_args: Vec<u32> = Vec.new()
+        let mut_count: u32 = 0
+        if p.at(0).kind != TokenKind.RParen {
+            let more = true
+            while more {
+                if mut_count >= 2 {
+                    return .Err(diag(
+                        .Syntax,
+                        "slice accepts at most two arguments",
+                        "use slice(start, end?)",
+                        p.at(0).span,
+                    ))
+                }
+                let arg = parse_expr(mut p)?
+                local_args.push(arg)
+                mut_count += 1
+                if p.at(0).kind == TokenKind.Comma {
+                    p.advance()
+                    if p.at(0).kind == TokenKind.RParen {
+                        more = false
+                    }
+                } else {
+                    more = false
+                }
+            }
+        }
+        let close = p.expect_kind(TokenKind.RParen, "')' closing slice(...)")?
+        let args_start = p.list_items.len().to_u32()
+        for arg in local_args {
+            p.list_items.push(arg)
+        }
+        return .Ok(p.push_expr(
+            ExprKind.ArrSlice { base, args_start, args_len: mut_count },
+            span.merge(close.span),
+        ))
+    }
+    if name == "includes" || name == "split" {
+        if p.at(0).kind != TokenKind.LParen {
+            return .Err(diag(.Syntax, "expected '(' after ${name}", "call ${name}(value)", p.at(0).span))
+        }
+        p.advance()
+        if p.at(0).kind == TokenKind.RParen {
+            return .Err(diag(
+                .Syntax,
+                "${name} requires one argument",
+                "pass one string argument",
+                p.at(0).span,
+            ))
+        }
+        let arg = parse_expr(mut p)?
+        if p.at(0).kind == TokenKind.Comma {
+            return .Err(diag(
+                .Syntax,
+                "${name} takes exactly one argument",
+                "pass one string argument",
+                p.at(0).span,
+            ))
+        }
+        let close = p.expect_kind(TokenKind.RParen, "')' closing ${name}(...)")?
+        let kind: ExprKind = if name == "includes" {
+            ExprKind.StrIncludes { base, needle: arg }
+        } else {
+            ExprKind.StrSplit { base, sep: arg }
+        }
+        return .Ok(p.push_expr(kind, span.merge(close.span)))
+    }
+    if name == "trim" {
+        if p.at(0).kind != TokenKind.LParen {
+            return .Err(diag(.Syntax, "expected '(' after trim", "call trim()", p.at(0).span))
+        }
+        p.advance()
+        if p.at(0).kind != TokenKind.RParen {
+            return .Err(diag(
+                .Syntax,
+                "trim takes no arguments",
+                "call trim() with no arguments",
+                p.at(0).span,
+            ))
+        }
+        let close = p.advance()
+        return .Ok(p.push_expr(ExprKind.StrTrim { base }, span.merge(close.span)))
+    }
+    .Err(diag(
+        .UnsupportedApi,
+        "unsupported method: ${name}",
+        "allowed methods: length, map, filter, find, slice, includes, trim, split",
+        span,
+    ))
+}
+
 priv fn Parser.parse_postfix(mut p: Parser) -> Result<u32, Diagnostic> {
     let base = p.parse_primary()?
-    let cur = p.at(0)
-    if cur.kind == TokenKind.Dot {
-        let acc = p.at(1)
-        if acc.kind == TokenKind.Ident || acc.kind == TokenKind.Keyword {
-            let name = p.text_of(acc)
-            let span = p.expr_span(base).merge(acc.span)
-            if p.at(2).kind == TokenKind.LParen {
+    let result = base
+    let had_suffix = false
+    let last_index = false
+    let more = true
+    let chain: u32 = 0
+    while more {
+        let cur = p.at(0)
+        if cur.kind == TokenKind.Dot {
+            p.enter_nesting(cur.span)?
+            chain += 1
+            let acc = p.at(1)
+            if !(acc.kind == TokenKind.Ident || acc.kind == TokenKind.Keyword) {
                 return .Err(diag(
                     .UnsupportedApi,
-                    "unsupported method: ${name}",
-                    "method calls are supported in M2; M1 allows no method calls",
-                    span,
+                    "unsupported: property access",
+                    "field reads require a member name",
+                    p.expr_span(result).merge(cur.span),
+                ))
+            }
+            let name = p.text_of(acc)
+            if name == "__proto__" || name == "constructor" || name == "prototype" {
+                return .Err(diag(
+                    .UnsupportedApi,
+                    "unsupported: ${name}",
+                    "prototype access is not allowed",
+                    p.expr_span(result).merge(acc.span),
+                ))
+            }
+            if p.at(2).kind == TokenKind.LParen {
+                p.advance()
+                p.advance()
+                result = p.parse_method_call(result, name, p.expr_span(result).merge(acc.span))?
+                had_suffix = true
+                last_index = false
+            } else {
+                p.advance()
+                p.advance()
+                let span = p.expr_span(result).merge(acc.span)
+                if name == "length" {
+                    result = p.push_expr(ExprKind.Length { base: result }, span)
+                } else {
+                    result = p.push_expr(
+                        ExprKind.Field { base: result, name_idx: acc.text },
+                        span,
+                    )
+                }
+                had_suffix = true
+                last_index = false
+            }
+        } else if cur.kind == TokenKind.LBracket {
+            p.enter_nesting(cur.span)?
+            chain += 1
+            p.advance()
+            let index = parse_expr(mut p)?
+            let close = p.expect_kind(TokenKind.RBracket, "']' closing index access")?
+            let span = p.expr_span(result).merge(close.span)
+            result = p.push_expr(ExprKind.Index { base: result, index }, span)
+            had_suffix = true
+            last_index = true
+        } else if cur.kind == TokenKind.LParen {
+            return .Err(diag(
+                .UnsupportedApi,
+                "unsupported: function call",
+                "only allow-listed Effect APIs, Console.log, Clock.now, and imported tools may be called",
+                p.expr_span(result).merge(cur.span),
+            ))
+        } else if cur.kind == TokenKind.Equal && had_suffix {
+            if last_index {
+                return .Err(diag(
+                    .UnsupportedSyntax,
+                    "unsupported: index assignment",
+                    "index mutation is rejected; build a new array instead",
+                    p.expr_span(result).merge(cur.span),
                 ))
             }
             return .Err(diag(
-                .UnsupportedApi,
-                "unsupported: property access .${name}",
-                "field reads are supported in M2",
-                span,
+                .UnsupportedSyntax,
+                "unsupported: property assignment",
+                "field mutation is rejected; build a new object instead",
+                p.expr_span(result).merge(cur.span),
             ))
+        } else {
+            more = false
         }
-        return .Err(diag(
-            .UnsupportedApi,
-            "unsupported: property access",
-            "field reads are supported in M2",
-            p.expr_span(base).merge(cur.span),
-        ))
-    } else if cur.kind == TokenKind.LBracket {
-        return .Err(diag(
-            .UnsupportedApi,
-            "unsupported: index access",
-            "array and string indexing are supported in M2",
-            p.expr_span(base).merge(cur.span),
-        ))
-    } else if cur.kind == TokenKind.LParen {
-        return .Err(diag(
-            .UnsupportedApi,
-            "unsupported: function call",
-            "only allow-listed Effect APIs, Console.log, Clock.now, and imported tools may be called",
-            p.expr_span(base).merge(cur.span),
-        ))
     }
-    .Ok(base)
+    p.leave_chain(chain)
+    .Ok(result)
 }
 
 priv fn Parser.parse_unary(mut p: Parser) -> Result<u32, Diagnostic> {
@@ -809,8 +1126,11 @@ priv fn parse_unary_inner(mut p: Parser) -> Result<u32, Diagnostic> {
 priv fn Parser.parse_mul(mut p: Parser) -> Result<u32, Diagnostic> {
     let lhs = p.parse_unary()?
     let result = lhs
+    let chain: u32 = 0
     while p.at(0).kind == TokenKind.Star || p.at(0).kind == TokenKind.Slash || p.at(0).kind == TokenKind.Percent {
         let tok = p.advance()
+        p.enter_nesting(tok.span)?
+        chain += 1
         let rhs = p.parse_unary()?
         let op: BinOp = if tok.kind == TokenKind.Star {
             BinOp.Mul
@@ -822,27 +1142,35 @@ priv fn Parser.parse_mul(mut p: Parser) -> Result<u32, Diagnostic> {
         let span = p.expr_span(result).merge(p.expr_span(rhs))
         result = p.push_expr(ExprKind.Binary { op, lhs: result, rhs }, span)
     }
+    p.leave_chain(chain)
     .Ok(result)
 }
 
 priv fn Parser.parse_add(mut p: Parser) -> Result<u32, Diagnostic> {
     let lhs = p.parse_mul()?
     let result = lhs
+    let chain: u32 = 0
     while p.at(0).kind == TokenKind.Plus || p.at(0).kind == TokenKind.Minus {
         let tok = p.advance()
+        p.enter_nesting(tok.span)?
+        chain += 1
         let rhs = p.parse_mul()?
         let op: BinOp = if tok.kind == TokenKind.Plus { BinOp.Add } else { BinOp.Sub }
         let span = p.expr_span(result).merge(p.expr_span(rhs))
         result = p.push_expr(ExprKind.Binary { op, lhs: result, rhs }, span)
     }
+    p.leave_chain(chain)
     .Ok(result)
 }
 
 priv fn Parser.parse_relational(mut p: Parser) -> Result<u32, Diagnostic> {
     let lhs = p.parse_add()?
     let result = lhs
+    let chain: u32 = 0
     while p.at(0).kind == TokenKind.Lt || p.at(0).kind == TokenKind.Le || p.at(0).kind == TokenKind.Gt || p.at(0).kind == TokenKind.Ge {
         let tok = p.advance()
+        p.enter_nesting(tok.span)?
+        chain += 1
         let rhs = p.parse_add()?
         let op: BinOp = if tok.kind == TokenKind.Lt {
             BinOp.Lt
@@ -856,43 +1184,56 @@ priv fn Parser.parse_relational(mut p: Parser) -> Result<u32, Diagnostic> {
         let span = p.expr_span(result).merge(p.expr_span(rhs))
         result = p.push_expr(ExprKind.Binary { op, lhs: result, rhs }, span)
     }
+    p.leave_chain(chain)
     .Ok(result)
 }
 
 priv fn Parser.parse_equality(mut p: Parser) -> Result<u32, Diagnostic> {
     let lhs = p.parse_relational()?
     let result = lhs
+    let chain: u32 = 0
     while p.at(0).kind == TokenKind.EqEqEq || p.at(0).kind == TokenKind.NotEqEq {
         let tok = p.advance()
+        p.enter_nesting(tok.span)?
+        chain += 1
         let rhs = p.parse_relational()?
         let op: BinOp = if tok.kind == TokenKind.EqEqEq { BinOp.Eq } else { BinOp.Ne }
         let span = p.expr_span(result).merge(p.expr_span(rhs))
         result = p.push_expr(ExprKind.Binary { op, lhs: result, rhs }, span)
     }
+    p.leave_chain(chain)
     .Ok(result)
 }
 
 priv fn Parser.parse_and(mut p: Parser) -> Result<u32, Diagnostic> {
     let lhs = p.parse_equality()?
     let result = lhs
+    let chain: u32 = 0
     while p.at(0).kind == TokenKind.AmpAmp {
-        p.advance()
+        let tok = p.advance()
+        p.enter_nesting(tok.span)?
+        chain += 1
         let rhs = p.parse_equality()?
         let span = p.expr_span(result).merge(p.expr_span(rhs))
         result = p.push_expr(ExprKind.Binary { op: BinOp.And, lhs: result, rhs }, span)
     }
+    p.leave_chain(chain)
     .Ok(result)
 }
 
 priv fn Parser.parse_or(mut p: Parser) -> Result<u32, Diagnostic> {
     let lhs = p.parse_and()?
     let result = lhs
+    let chain: u32 = 0
     while p.at(0).kind == TokenKind.PipePipe {
-        p.advance()
+        let tok = p.advance()
+        p.enter_nesting(tok.span)?
+        chain += 1
         let rhs = p.parse_and()?
         let span = p.expr_span(result).merge(p.expr_span(rhs))
         result = p.push_expr(ExprKind.Binary { op: BinOp.Or, lhs: result, rhs }, span)
     }
+    p.leave_chain(chain)
     .Ok(result)
 }
 
@@ -956,7 +1297,7 @@ priv fn Parser.arrow_escape_diag(p: Parser, tok: Token) -> Diagnostic {
     diag(
         .UnsupportedSyntax,
         "unsupported: arrow function",
-        "arrow callbacks are allowed only as direct arguments to Effect combinators",
+        "arrow callbacks are allowed only as direct arguments to array methods or Effect combinators",
         tok.span,
     )
 }
@@ -1000,24 +1341,44 @@ priv fn Parser.bind_callback_param(mut p: Parser, tok: Token) -> Result<u32, Dia
             tok.span,
         ))
     }
+    match p.find_local_at_depth(name, p.depth + 1) {
+        .Some(_) => {
+            return .Err(diag(
+                .Syntax,
+                "duplicate declaration: ${name}",
+                "use a different callback parameter name",
+                tok.span,
+            ))
+        }
+        .None => {}
+    }
     let name_idx = tok.text
     p.locals.push(Local { name_idx, mutable: false, depth: p.depth + 1 })
     p.local_names.push(name_idx)
     .Ok(name_idx)
 }
 
-priv fn Parser.parse_arrow_callback(mut p: Parser, effect_body: bool) -> Result<u32, Diagnostic> {
+priv fn Parser.parse_arrow_callback(
+    mut p: Parser,
+    effect_body: bool,
+    max_params: u32,
+) -> Result<u32, Diagnostic> {
     p.enter_nesting(p.at(0).span)?
-    let result = parse_arrow_callback_inner(mut p, effect_body)
+    let result = parse_arrow_callback_inner(mut p, effect_body, max_params)
     p.leave_nesting()
     result
 }
 
-priv fn parse_arrow_callback_inner(mut p: Parser, effect_body: bool) -> Result<u32, Diagnostic> {
+priv fn parse_arrow_callback_inner(
+    mut p: Parser,
+    effect_body: bool,
+    max_params: u32,
+) -> Result<u32, Diagnostic> {
     let start_tok = p.at(0)
     let locals_mark = p.locals.len()
     let param_count: u32 = 0
     let param_name_idx: u32 = std.u32.MAX
+    let param_name2_idx: u32 = std.u32.MAX
     if start_tok.kind == TokenKind.Ident {
         let name_tok = p.advance()
         let arrow = p.at(0)
@@ -1034,37 +1395,75 @@ priv fn parse_arrow_callback_inner(mut p: Parser, effect_body: bool) -> Result<u
         param_name_idx = p.bind_callback_param(name_tok)?
     } else if start_tok.kind == TokenKind.LParen {
         p.advance()
-        if p.at(0).kind == TokenKind.Ident {
+        if p.at(0).kind == TokenKind.RParen {
+            p.advance()
+        } else {
             let name_tok = p.advance()
-            param_count = 1
-            param_name_idx = p.bind_callback_param(name_tok)?
-            let sep = p.at(0)
-            if sep.kind == TokenKind.Comma {
+            if name_tok.kind != TokenKind.Ident {
+                if name_tok.kind == TokenKind.RejectedKeyword {
+                    return .Err(p.unsupported_token(name_tok))
+                }
                 return .Err(diag(
-                    .UnsupportedSyntax,
-                    "unsupported: arrow callback with multiple parameters",
-                    "arrow callbacks take at most one parameter",
-                    sep.span,
+                    .Syntax,
+                    "expected callback parameter",
+                    "use (x) => expr or (x, i) => expr",
+                    name_tok.span,
                 ))
             }
-        } else if p.at(0).kind == TokenKind.Comma {
-            return .Err(diag(
-                .UnsupportedSyntax,
-                "unsupported: arrow callback with multiple parameters",
-                "arrow callbacks take at most one parameter",
-                p.at(0).span,
-            ))
+            param_count = 1
+            param_name_idx = p.bind_callback_param(name_tok)?
+            if p.at(0).kind == TokenKind.Comma {
+                let comma = p.advance()
+                if max_params < 2 {
+                    return .Err(diag(
+                        .UnsupportedSyntax,
+                        "unsupported: arrow callback with multiple parameters",
+                        "Effect callbacks take at most one parameter",
+                        comma.span,
+                    ))
+                }
+                if p.at(0).kind == TokenKind.RParen {
+                    return .Err(diag(
+                        .Syntax,
+                        "expected second callback parameter",
+                        "use (x, i) => expr",
+                        p.at(0).span,
+                    ))
+                }
+                let name2 = p.advance()
+                if name2.kind != TokenKind.Ident {
+                    if name2.kind == TokenKind.RejectedKeyword {
+                        return .Err(p.unsupported_token(name2))
+                    }
+                    return .Err(diag(
+                        .Syntax,
+                        "expected second callback parameter",
+                        "use (x, i) => expr",
+                        name2.span,
+                    ))
+                }
+                param_count = 2
+                param_name2_idx = p.bind_callback_param(name2)?
+                if p.at(0).kind == TokenKind.Comma {
+                    return .Err(diag(
+                        .UnsupportedSyntax,
+                        "unsupported: arrow callback with multiple parameters",
+                        "array callbacks take at most two parameters",
+                        p.at(0).span,
+                    ))
+                }
+            }
+            let rp = p.at(0)
+            if rp.kind != TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected ')' after callback parameters",
+                    "use () => expr or (x) => expr",
+                    rp.span,
+                ))
+            }
+            p.advance()
         }
-        let rp = p.at(0)
-        if rp.kind != TokenKind.RParen {
-            return .Err(diag(
-                .Syntax,
-                "expected ')' after callback parameters",
-                "use () => expr or (x) => expr",
-                rp.span,
-            ))
-        }
-        p.advance()
         let arrow = p.at(0)
         if arrow.kind != TokenKind.FatArrow {
             return .Err(diag(
@@ -1089,14 +1488,18 @@ priv fn parse_arrow_callback_inner(mut p: Parser, effect_body: bool) -> Result<u
     let range_len: u32 = 0
     let end_span: Span = start_tok.span
     let old_gen = p.in_gen
+    let old_loop = p.loop_depth
     if p.at(0).kind == TokenKind.LBrace {
         let open_tok = p.at(0)
         let old_effect_return = p.effect_return
         p.effect_return = effect_body
         p.in_gen = false
-        let range = parse_block(mut p)?
+        p.loop_depth = 0
+        let range_res = parse_block(mut p)
         p.in_gen = old_gen
         p.effect_return = old_effect_return
+        p.loop_depth = old_loop
+        let range = range_res?
         body_kind = .Block
         range_start = range.start
         range_len = range.len
@@ -1113,6 +1516,7 @@ priv fn parse_arrow_callback_inner(mut p: Parser, effect_body: bool) -> Result<u
     } else {
         body_kind = .Expr
         p.in_gen = false
+        p.loop_depth = 0
         if effect_body {
             expr_idx = p.parse_effect(true)?
             end_span = p.effect_span(expr_idx)
@@ -1121,6 +1525,7 @@ priv fn parse_arrow_callback_inner(mut p: Parser, effect_body: bool) -> Result<u
             end_span = p.expr_span(expr_idx)
         }
         p.in_gen = old_gen
+        p.loop_depth = old_loop
     }
     p.locals.truncate(locals_mark)
     let idx = p.callbacks.len().to_u32()
@@ -1128,6 +1533,7 @@ priv fn parse_arrow_callback_inner(mut p: Parser, effect_body: bool) -> Result<u
         span: start_tok.span.merge(end_span)
         param_count
         param_name_idx
+        param_name2_idx
         body_kind
         effect_body
         expr: expr_idx
@@ -1267,7 +1673,7 @@ priv fn Parser.parse_combinator_effect(
                 p.at(0).span,
             ))
         }
-        let cb_idx = p.parse_arrow_callback(effect_body)?
+        let cb_idx = p.parse_arrow_callback(effect_body, 1)?
         p.validate_callback_arity(member, cb_idx, min_params, max_params)?
         second_kind = .Callback
         second_idx = cb_idx
@@ -1308,12 +1714,12 @@ priv fn Parser.parse_combinator_effect(
 priv fn Parser.parse_args_list(mut p: Parser, callee: str) -> Result<(u32, u32, Token), Diagnostic> {
     let lp = p.expect_kind(TokenKind.LParen, "'(' after ${callee}")?
     let _ = lp
-    let start = p.list_items.len().to_u32()
+    let local_args: Vec<u32> = Vec.new()
     if p.at(0).kind != TokenKind.RParen {
         let more = true
         while more {
             let arg = parse_expr(mut p)?
-            p.list_items.push(arg)
+            local_args.push(arg)
             if p.at(0).kind == TokenKind.Comma {
                 p.advance()
                 if p.at(0).kind == TokenKind.RParen {
@@ -1334,6 +1740,10 @@ priv fn Parser.parse_args_list(mut p: Parser, callee: str) -> Result<(u32, u32, 
         ))
     }
     p.advance()
+    let start = p.list_items.len().to_u32()
+    for arg in local_args {
+        p.list_items.push(arg)
+    }
     let len = p.list_items.len().to_u32() - start
     .Ok((start, len, close))
 }
@@ -1471,11 +1881,15 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             }
             let old_gen = p.in_gen
             let old_effect_return = p.effect_return
+            let old_loop = p.loop_depth
             p.in_gen = true
             p.effect_return = false
-            let block = parse_block(mut p)?
+            p.loop_depth = 0
+            let block_res = parse_block(mut p)
             p.in_gen = old_gen
             p.effect_return = old_effect_return
+            p.loop_depth = old_loop
+            let block = block_res?
             let close = p.at(0)
             if close.kind != TokenKind.RParen {
                 return .Err(diag(
@@ -1768,6 +2182,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
     let args_start = p.list_items.len().to_u32()
     if p.at(0).kind != TokenKind.RParen {
         let arg = parse_expr(mut p)?
+        args_start = p.list_items.len().to_u32()
         p.list_items.push(arg)
         if p.at(0).kind == TokenKind.Comma {
             return .Err(diag(
@@ -2068,6 +2483,160 @@ priv fn parse_if_stmt_inner(mut p: Parser) -> Result<Stmt, Diagnostic> {
     })
 }
 
+priv fn Parser.parse_for_stmt(mut p: Parser) -> Result<Stmt, Diagnostic> {
+    p.enter_nesting(p.at(0).span)?
+    let result = parse_for_stmt_inner(mut p)
+    p.leave_nesting()
+    result
+}
+
+priv fn parse_for_stmt_inner(mut p: Parser) -> Result<Stmt, Diagnostic> {
+    let kw = p.advance()
+    let lp = p.at(0)
+    if lp.kind != TokenKind.LParen {
+        return .Err(diag(
+            .Syntax,
+            "expected '(' after for",
+            "use for (const x of array) { ... }",
+            lp.span,
+        ))
+    }
+    p.advance()
+    let next = p.at(0)
+    if next.kind == TokenKind.Semi {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: C-style for",
+            "use for..of (for (const x of array) { ... }) or Effect.forEach",
+            kw.span.merge(next.span),
+        ))
+    }
+    if next.kind == TokenKind.RejectedKeyword && p.word_at(0, "in") {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: for..in",
+            "use for..of (for (const x of array) { ... }) to iterate arrays",
+            next.span,
+        ))
+    }
+    if !(next.kind == TokenKind.Keyword && (p.word_at(0, "const") || p.word_at(0, "let"))) {
+        if next.kind == TokenKind.Ident && p.word_at(1, "in") {
+            return .Err(diag(
+                .UnsupportedSyntax,
+                "unsupported: for..in",
+                "use for..of (for (const x of array) { ... }) to iterate arrays",
+                next.span,
+            ))
+        }
+        if next.kind == TokenKind.Ident && p.word_at(1, "of") {
+            return .Err(diag(
+                .UnsupportedSyntax,
+                "unsupported: for..of loop variable",
+                "declare the loop variable with const or let: for (const x of array)",
+                next.span,
+            ))
+        }
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: C-style for",
+            "use for..of (for (const x of array) { ... }) or Effect.forEach",
+            next.span,
+        ))
+    }
+    let mutable = p.word_at(0, "let")
+    p.advance()
+    let name_tok = p.at(0)
+    if name_tok.kind == TokenKind.LBrace || name_tok.kind == TokenKind.LBracket {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: destructuring",
+            "declare one loop variable: for (const x of array)",
+            name_tok.span,
+        ))
+    }
+    let name_tok = p.expect_ident("loop variable name")?
+    let of_tok = p.at(0)
+    if of_tok.kind == TokenKind.RejectedKeyword && p.word_at(0, "in") {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: for..in",
+            "use for..of (for (const x of array) { ... }) to iterate arrays",
+            of_tok.span,
+        ))
+    }
+    if !(of_tok.kind == TokenKind.Ident && p.word_at(0, "of")) {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: C-style for",
+            "use for..of (for (const x of array) { ... }) or Effect.forEach",
+            of_tok.span,
+        ))
+    }
+    p.advance()
+    let iterable = parse_expr(mut p)?
+    let rp = p.at(0)
+    if rp.kind != TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "expected ')' after for..of iterable",
+            "use for (const x of array) { ... }",
+            rp.span,
+        ))
+    }
+    p.advance()
+    let brace = p.at(0)
+    if brace.kind != TokenKind.LBrace {
+        return .Err(diag(
+            .Syntax,
+            "expected '{' after for..of header",
+            "use for (const x of array) { ... }",
+            brace.span,
+        ))
+    }
+    p.depth += 1
+    let local_mark = p.locals.len()
+    let name_idx = p.declare_local(name_tok, mutable)?
+    p.loop_depth += 1
+    let body_res = parse_block_inner(mut p)
+    if p.loop_depth > 0 {
+        p.loop_depth -= 1
+    }
+    p.locals.truncate(local_mark)
+    p.depth -= 1
+    let body = body_res?
+    let span = kw.span.merge(p.previous().span)
+    .Ok(Stmt {
+        kind: StmtKind.ForOf {
+            name_idx
+            mutable
+            iterable
+            body_start: body.start
+            body_len: body.len
+        }
+        span
+    })
+}
+
+priv fn Parser.parse_loop_control(mut p: Parser, is_break: bool) -> Result<Stmt, Diagnostic> {
+    let kw = p.advance()
+    let word = if is_break { "break" } else { "continue" }
+    if p.loop_depth == 0 {
+        return .Err(diag(
+            .Syntax,
+            "${word} outside loop",
+            "use ${word} only inside for..of",
+            kw.span,
+        ))
+    }
+    p.finish_statement(kw.span)?
+    let kind: StmtKind = if is_break {
+        StmtKind.Break
+    } else {
+        StmtKind.Continue
+    }
+    .Ok(Stmt { kind, span: kw.span })
+}
+
 priv fn Parser.parse_statement(mut p: Parser) -> Result<Stmt, Diagnostic> {
     let t = p.at(0)
     if p.arrow_ahead() {
@@ -2082,6 +2651,12 @@ priv fn Parser.parse_statement(mut p: Parser) -> Result<Stmt, Diagnostic> {
             return p.parse_return()
         } else if p.word_at(0, "if") {
             return p.parse_if_stmt()
+        } else if p.word_at(0, "for") {
+            return p.parse_for_stmt()
+        } else if p.word_at(0, "break") {
+            return p.parse_loop_control(true)
+        } else if p.word_at(0, "continue") {
+            return p.parse_loop_control(false)
         } else if p.word_at(0, "yield") {
             return p.parse_yield()
         } else if p.word_at(0, "function") {
@@ -2121,50 +2696,13 @@ priv fn Parser.parse_statement(mut p: Parser) -> Result<Stmt, Diagnostic> {
         if next.kind == TokenKind.RejectedOp {
             return .Err(p.unsupported_token(next))
         }
-        if next.kind == TokenKind.Dot {
-            match p.banned_global(name, t.span) {
-                .Some(d) => return .Err(d),
-                .None => {}
-            }
-            let prop = p.at(2)
-            if prop.kind == TokenKind.Ident {
-                let prop_name = p.text_of(prop)
-                if p.at(3).kind == TokenKind.LParen {
-                    return .Err(diag(
-                        .UnsupportedApi,
-                        "unsupported method: ${prop_name}",
-                        "method calls are supported in M2; M1 allows no method calls",
-                        t.span.merge(prop.span),
-                    ))
-                }
-                if p.at(3).kind == TokenKind.Equal {
-                    return .Err(diag(
-                        .UnsupportedSyntax,
-                        "unsupported: property assignment",
-                        "assign to a let local instead; field mutation is rejected",
-                        t.span.merge(p.at(3).span),
-                    ))
-                }
-                return .Err(diag(
-                    .UnsupportedApi,
-                    "unsupported: property access .${prop_name}",
-                    "field reads are supported in M2",
-                    t.span.merge(prop.span),
-                ))
-            }
+        if next.kind == TokenKind.Dot || next.kind == TokenKind.LBracket {
+            let _ = parse_expr(mut p)?
             return .Err(diag(
-                .UnsupportedApi,
-                "unsupported: property access",
-                "field reads are supported in M2",
+                .UnsupportedSyntax,
+                "unsupported: expression statement",
+                "only declarations, assignments, return, if, for..of, break, continue, and yield* are allowed in Effect.gen",
                 t.span,
-            ))
-        }
-        if next.kind == TokenKind.LBracket {
-            return .Err(diag(
-                .UnsupportedApi,
-                "unsupported: index access",
-                "array and string indexing are supported in M2; index mutation is rejected",
-                t.span.merge(next.span),
             ))
         }
         match p.banned_global(name, t.span) {
@@ -2174,7 +2712,7 @@ priv fn Parser.parse_statement(mut p: Parser) -> Result<Stmt, Diagnostic> {
         return .Err(diag(
             .UnsupportedSyntax,
             "unsupported: expression statement",
-            "only declarations, assignments, return, if, and yield* are allowed in Effect.gen",
+            "only declarations, assignments, return, if, for..of, break, continue, and yield* are allowed in Effect.gen",
             t.span,
         ))
     }
@@ -2190,7 +2728,7 @@ priv fn Parser.parse_statement(mut p: Parser) -> Result<Stmt, Diagnostic> {
     .Err(diag(
         .UnsupportedSyntax,
         "unsupported: statement",
-        "allowed statements: const, let, assignment, return, if/else, yield*",
+        "allowed statements: const, let, assignment, return, if/else, for..of, break, continue, yield*",
         t.span,
     ))
 }
@@ -2494,6 +3032,7 @@ priv fn parse_program(mut p: Parser) -> Result<ProgramAst, Diagnostic> {
         effects: std.mem.take(mut p.effects)
         callbacks: std.mem.take(mut p.callbacks)
         list_items: std.mem.take(mut p.list_items)
+        obj_entries: std.mem.take(mut p.obj_entries)
         template_parts: std.mem.take(mut p.template_parts)
         strings: std.mem.take(mut p.strings)
         local_names: std.mem.take(mut p.local_names)
@@ -2528,12 +3067,14 @@ pub fn parse_m1(source: str, registry: Registry) -> Result<ProgramAst, Diagnosti
         callbacks: Vec.new()
         template_parts: Vec.new()
         list_items: Vec.new()
+        obj_entries: Vec.new()
         local_names: Vec.new()
         locals: Vec.new()
         depth: 0
         nest_depth: 0
         in_gen: false
         effect_return: false
+        loop_depth: 0
     }
     parse_program(mut p)
 }
@@ -2713,12 +3254,22 @@ Effect.gen(function* () { while (true) {} })"#
         .Ok(_) => assert false
     }
     let for_src = r#"import { Effect } from "effect"
-Effect.gen(function* () { for (const x of xs) {} })"#
+Effect.gen(function* () { for (let i = 0; i < 3; i = i + 1) {} })"#
     match check_m1(for_src, [], []) {
         .Err(d) => {
             assert d.code == DiagCode.UnsupportedSyntax
-            assert d.message == "unsupported: for"
-            assert d.hint.contains("M2")
+            assert d.message == "unsupported: C-style for"
+            assert d.hint.contains("for..of")
+        }
+        .Ok(_) => assert false
+    }
+    let for_in_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { for (const x in {}) {} })"#
+    match check_m1(for_in_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "unsupported: for..in"
+            assert d.hint.contains("for..of")
         }
         .Ok(_) => assert false
     }
