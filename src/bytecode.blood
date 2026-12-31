@@ -46,6 +46,9 @@ pub enum Op {
     Fail
     CallSvc
     CallTool
+    PushHandler
+    PopHandler
+    Catch
     Halt
 }
 
@@ -105,6 +108,34 @@ priv fn call_args_ok(count: u16, base: u16, argc: u16) -> bool {
     base.to_u64() + argc.to_u64() <= count.to_u64()
 }
 
+priv fn target_in_function(target: u32, start: u64, end: u64) -> bool {
+    let t = target.to_u64()
+    t >= start && t < end
+}
+
+priv fn set_handler_depth(
+    mut depths: Vec<i32>,
+    pc: u64,
+    depth: i32,
+) -> Result<bool, Diagnostic> {
+    if pc >= depths.len() {
+        return .Err(invalid_program("handler depth target out of bounds"))
+    }
+    let current = match depths.get_cloned(pc) {
+        .Some(v) => v
+        .None => -1
+    }
+    if current == -1 {
+        let view = std.Vec.view_of_mut(mut depths)
+        view[pc] = depth
+        .Ok(true)
+    } else if current == depth {
+        .Ok(false)
+    } else {
+        .Err(invalid_program("inconsistent handler depth at control-flow join"))
+    }
+}
+
 /// Verifies structure, table indices, register indices, and jump targets for
 /// an M1 program. Invalid bytecode returns `E_INVALID_PROGRAM`.
 pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
@@ -115,96 +146,261 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
         return .Err(invalid_program("program has no instructions"))
     }
     let code_len = p.code.len()
-    let reg_limit: u16 = 0
     let fi: u64 = 0
-    for f in p.functions {
+    while fi < p.functions.len() {
+        let f = match p.functions.get_cloned(fi) {
+            .Some(f) => f
+            .None => return .Err(invalid_program("function metadata is out of bounds"))
+        }
         if f.entry_pc.to_u64() >= code_len {
             return .Err(invalid_program("function entry PC is out of bounds"))
         }
         if f.param_count > f.reg_count {
             return .Err(invalid_program("function parameters exceed register count"))
         }
-        if f.reg_count > reg_limit {
-            reg_limit = f.reg_count
+        let prev: u64 = 0
+        while prev < fi {
+            match p.functions.get_cloned(prev) {
+                .Some(other) => {
+                    if other.entry_pc == f.entry_pc {
+                        return .Err(invalid_program("duplicate function entry PC"))
+                    }
+                }
+                .None => {}
+            }
+            prev += 1
         }
         fi += 1
     }
-    let _ = fi
+    let min_entry = code_len
+    for f in p.functions {
+        let ep = f.entry_pc.to_u64()
+        if ep < min_entry {
+            min_entry = ep
+        }
+    }
+    if min_entry != 0 {
+        return .Err(invalid_program("code before first function entry PC"))
+    }
 
-    let pc: u64 = 0
-    while pc < code_len {
-        let inst = match p.code.get_cloned(pc) {
+    let fn_idx: u64 = 0
+    while fn_idx < p.functions.len() {
+        let f = match p.functions.get_cloned(fn_idx) {
+            .Some(f) => f
+            .None => return .Err(invalid_program("function metadata is out of bounds"))
+        }
+        let start = f.entry_pc.to_u64()
+        let mut_end = code_len
+        let qu: u64 = 0
+        while qu < p.functions.len() {
+            match p.functions.get_cloned(qu) {
+                .Some(other) => {
+                    let ep = other.entry_pc.to_u64()
+                    if ep > start && ep < mut_end {
+                        mut_end = ep
+                    }
+                }
+                .None => {}
+            }
+            qu += 1
+        }
+        if mut_end <= start {
+            return .Err(invalid_program("function body is empty"))
+        }
+        let pc = start
+        while pc < mut_end {
+            let inst = match p.code.get_cloned(pc) {
+                .Some(i) => i
+                .None => return .Err(invalid_program("instruction index is out of bounds"))
+            }
+            let a_ok = span_ok(f.reg_count, inst.a)
+            let b_ok = span_ok(f.reg_count, inst.b)
+            let c_ok = span_ok(f.reg_count, inst.c)
+            let imm_const = inst.imm.to_u64() < p.const_pool.len()
+            let imm_fn = inst.imm.to_u64() < p.functions.len()
+            let imm_svc = inst.imm.to_u64() < p.services.len()
+            let imm_tool = inst.imm.to_u64() < p.tools.len()
+            match inst.op {
+                .LdConst => {
+                    if !a_ok || !imm_const {
+                        return .Err(invalid_program("LD_CONST operand out of bounds"))
+                    }
+                }
+                .Move | .Neg | .Not => {
+                    if !a_ok || !b_ok {
+                        return .Err(invalid_program("unary instruction operand out of bounds"))
+                    }
+                }
+                .Ret | .Succeed | .Fail => {
+                    if !a_ok {
+                        return .Err(invalid_program("result instruction operand out of bounds"))
+                    }
+                }
+                .Add | .Sub | .Mul | .Div | .Mod | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .StrConcat => {
+                    if !a_ok || !b_ok || !c_ok {
+                        return .Err(invalid_program("binary instruction operand out of bounds"))
+                    }
+                }
+                .Jmp => {
+                    if !target_in_function(inst.imm, start, mut_end) {
+                        return .Err(invalid_program("JMP target out of bounds"))
+                    }
+                }
+                .JmpIfFalse | .JmpIfTrue => {
+                    if !a_ok || !target_in_function(inst.imm, start, mut_end) {
+                        return .Err(invalid_program("conditional jump operand out of bounds"))
+                    }
+                }
+                .CallFn => {
+                    if !a_ok || !imm_fn || !call_args_ok(f.reg_count, inst.b, inst.c) {
+                        return .Err(invalid_program("CALL_FN operand out of bounds"))
+                    }
+                    match p.functions.get_cloned(inst.imm.to_u64()) {
+                        .Some(callee) => {
+                            if inst.c != callee.param_count {
+                                return .Err(invalid_program("CALL_FN argument count mismatch"))
+                            }
+                        }
+                        .None => return .Err(invalid_program("CALL_FN target out of bounds"))
+                    }
+                }
+                .CallSvc => {
+                    if !a_ok || !imm_svc || !call_args_ok(f.reg_count, inst.b, inst.c) {
+                        return .Err(invalid_program("CALL_SVC operand out of bounds"))
+                    }
+                }
+                .CallTool => {
+                    if !a_ok || !imm_tool || inst.c > 1 {
+                        return .Err(invalid_program("CALL_TOOL operand out of bounds"))
+                    }
+                    if inst.c == 1 && !b_ok {
+                        return .Err(invalid_program("CALL_TOOL argument register out of bounds"))
+                    }
+                }
+                .PushHandler => {
+                    if !target_in_function(inst.imm, start, mut_end) {
+                        return .Err(invalid_program("PUSH_HANDLER target out of bounds"))
+                    }
+                }
+                .PopHandler => {}
+                .Catch => {
+                    if !a_ok {
+                        return .Err(invalid_program("CATCH operand out of bounds"))
+                    }
+                }
+                .Halt => {}
+            }
+            pc += 1
+        }
+        let last = match p.code.get_cloned(mut_end - 1) {
             .Some(i) => i
             .None => return .Err(invalid_program("instruction index is out of bounds"))
         }
-        let a_ok = span_ok(reg_limit, inst.a)
-        let b_ok = span_ok(reg_limit, inst.b)
-        let c_ok = span_ok(reg_limit, inst.c)
-        let imm_const = inst.imm.to_u64() < p.const_pool.len()
-        let imm_code = inst.imm.to_u64() < code_len
-        let imm_fn = inst.imm.to_u64() < p.functions.len()
-        let imm_svc = inst.imm.to_u64() < p.services.len()
-        let imm_tool = inst.imm.to_u64() < p.tools.len()
-        match inst.op {
-            .LdConst => {
-                if !a_ok || !imm_const {
-                    return .Err(invalid_program("LD_CONST operand out of bounds"))
+        match last.op {
+            .Jmp | .Ret | .Succeed | .Fail | .Halt => {}
+            _ => return .Err(invalid_program("function body can fall off its end"))
+        }
+        let depths: Vec<i32> = Vec.with_capacity(code_len)
+        let di: u64 = 0
+        while di < code_len {
+            depths.push(-1)
+            di += 1
+        }
+        let start_set = set_handler_depth(mut depths, start, 0)?
+        let _ = start_set
+        let changed = true
+        while changed {
+            changed = false
+            let hpc = start
+            while hpc < mut_end {
+                let depth = match depths.get_cloned(hpc) {
+                    .Some(v) => v
+                    .None => -1
                 }
-            }
-            .Move | .Neg | .Not => {
-                if !a_ok || !b_ok {
-                    return .Err(invalid_program("unary instruction operand out of bounds"))
-                }
-            }
-            .Ret | .Succeed | .Fail => {
-                if !a_ok {
-                    return .Err(invalid_program("result instruction operand out of bounds"))
-                }
-            }
-            .Add | .Sub | .Mul | .Div | .Mod | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .StrConcat => {
-                if !a_ok || !b_ok || !c_ok {
-                    return .Err(invalid_program("binary instruction operand out of bounds"))
-                }
-            }
-            .Jmp => {
-                if !imm_code {
-                    return .Err(invalid_program("JMP target out of bounds"))
-                }
-            }
-            .JmpIfFalse | .JmpIfTrue => {
-                if !a_ok || !imm_code {
-                    return .Err(invalid_program("conditional jump operand out of bounds"))
-                }
-            }
-            .CallFn => {
-                if !a_ok || !imm_fn || !call_args_ok(reg_limit, inst.b, inst.c) {
-                    return .Err(invalid_program("CALL_FN operand out of bounds"))
-                }
-                match p.functions.get_cloned(inst.imm.to_u64()) {
-                    .Some(callee) => {
-                        if inst.c != callee.param_count {
-                            return .Err(invalid_program("CALL_FN argument count mismatch"))
+                if depth >= 0 {
+                    if depth > f.max_handler_depth.to_i32() {
+                        return .Err(invalid_program("handler depth exceeds declared metadata"))
+                    }
+                    let inst = match p.code.get_cloned(hpc) {
+                        .Some(i) => i
+                        .None => return .Err(invalid_program("instruction index is out of bounds"))
+                    }
+                    let mut_done = false
+                    match inst.op {
+                        .PushHandler => {
+                            let next_depth = depth + 1
+                            if next_depth > f.max_handler_depth.to_i32() {
+                                return .Err(invalid_program("handler depth exceeds declared metadata"))
+                            }
+                            let target = inst.imm.to_u64()
+                            if target < mut_end && target >= start {
+                                match set_handler_depth(mut depths, target, depth) {
+                                    .Ok(c) => if c { changed = true }
+                                    .Err(d) => return .Err(d)
+                                }
+                            }
+                            if hpc + 1 < mut_end {
+                                match set_handler_depth(mut depths, hpc + 1, next_depth) {
+                                    .Ok(c) => if c { changed = true }
+                                    .Err(d) => return .Err(d)
+                                }
+                            }
+                            mut_done = true
+                        }
+                        .PopHandler => {
+                            if depth <= 0 {
+                                return .Err(invalid_program("POP_HANDLER underflows handler stack"))
+                            }
+                            if hpc + 1 < mut_end {
+                                match set_handler_depth(mut depths, hpc + 1, depth - 1) {
+                                    .Ok(c) => if c { changed = true }
+                                    .Err(d) => return .Err(d)
+                                }
+                            }
+                            mut_done = true
+                        }
+                        .Jmp => {
+                            let target = inst.imm.to_u64()
+                            match set_handler_depth(mut depths, target, depth) {
+                                .Ok(c) => if c { changed = true }
+                                .Err(d) => return .Err(d)
+                            }
+                            mut_done = true
+                        }
+                        .JmpIfFalse | .JmpIfTrue => {
+                            let target = inst.imm.to_u64()
+                            match set_handler_depth(mut depths, target, depth) {
+                                .Ok(c) => if c { changed = true }
+                                .Err(d) => return .Err(d)
+                            }
+                            if hpc + 1 < mut_end {
+                                match set_handler_depth(mut depths, hpc + 1, depth) {
+                                    .Ok(c) => if c { changed = true }
+                                    .Err(d) => return .Err(d)
+                                }
+                            }
+                            mut_done = true
+                        }
+                        .Fail | .Ret | .Succeed | .Halt => {
+                            if inst.op == .Ret && depth != 0 {
+                                return .Err(invalid_program("RET with unbalanced handler stack"))
+                            }
+                            mut_done = true
+                        }
+                        _ => {}
+                    }
+                    let _ = mut_done
+                    if !mut_done && hpc + 1 < mut_end {
+                        match set_handler_depth(mut depths, hpc + 1, depth) {
+                            .Ok(c) => if c { changed = true }
+                            .Err(d) => return .Err(d)
                         }
                     }
-                    .None => return .Err(invalid_program("CALL_FN target out of bounds"))
                 }
+                hpc += 1
             }
-            .CallSvc => {
-                if !a_ok || !imm_svc || !call_args_ok(reg_limit, inst.b, inst.c) {
-                    return .Err(invalid_program("CALL_SVC operand out of bounds"))
-                }
-            }
-            .CallTool => {
-                if !a_ok || !imm_tool || inst.c > 1 {
-                    return .Err(invalid_program("CALL_TOOL operand out of bounds"))
-                }
-                if inst.c == 1 && !b_ok {
-                    return .Err(invalid_program("CALL_TOOL argument register out of bounds"))
-                }
-            }
-            .Halt => {}
         }
-        pc += 1
+        fn_idx += 1
     }
     .Ok(())
 }
@@ -235,6 +431,97 @@ test "verify_program accepts a minimal program" {
     match verify_program(p) {
         .Ok(_) => {}
         .Err(_) => assert false
+    }
+}
+
+test "verify_program validates handler stack ops and metadata depth" {
+    let ok_funcs: Vec<FuncMeta> = Vec.new()
+    ok_funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 1 })
+    let ok_code: Vec<Inst> = Vec.new()
+    ok_code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 3 })
+    ok_code.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+    ok_code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    ok_code.push(Inst { op: .Catch, a: 0, b: 0, c: 0, imm: 0 })
+    ok_code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let p_ok = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: ok_funcs.clone()
+        code: ok_code
+    }
+    match verify_program(p_ok) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let bad_target: Vec<Inst> = Vec.new()
+    bad_target.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 9 })
+    let p_bad_target = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: ok_funcs.clone()
+        code: bad_target
+    }
+    match verify_program(p_bad_target) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let underflow: Vec<Inst> = Vec.new()
+    underflow.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+    let p_underflow = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: ok_funcs.clone()
+        code: underflow
+    }
+    match verify_program(p_underflow) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let depth_funcs: Vec<FuncMeta> = Vec.new()
+    depth_funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    let depth_code: Vec<Inst> = Vec.new()
+    depth_code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 1 })
+    depth_code.push(Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 })
+    let p_depth = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: depth_funcs
+        code: depth_code
+    }
+    match verify_program(p_depth) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let catch_code: Vec<Inst> = Vec.new()
+    catch_code.push(Inst { op: .Catch, a: 4, b: 0, c: 0, imm: 0 })
+    let p_catch = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: ok_funcs
+        code: catch_code
+    }
+    match verify_program(p_catch) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
     }
 }
 
@@ -318,6 +605,111 @@ test "verify_program rejects bad jump, register, const, service and tool ids" {
         code: bad_tool
     }
     match verify_program(p5) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+}
+
+test "verify_program enforces per-function registers, targets, ret balance and termination" {
+    let funcs_per: Vec<FuncMeta> = Vec.new()
+    funcs_per.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    funcs_per.push(FuncMeta { entry_pc: 2, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    let code_per: Vec<Inst> = Vec.new()
+    code_per.push(Inst { op: .Move, a: 1, b: 0, c: 0, imm: 0 })
+    code_per.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code_per.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let p_per = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs_per
+        code: code_per
+    }
+    match verify_program(p_per) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let funcs_cross: Vec<FuncMeta> = Vec.new()
+    funcs_cross.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    funcs_cross.push(FuncMeta { entry_pc: 2, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    let code_cross: Vec<Inst> = Vec.new()
+    code_cross.push(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 2 })
+    code_cross.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code_cross.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let p_cross = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs_cross
+        code: code_cross
+    }
+    match verify_program(p_cross) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let funcs_handler_cross: Vec<FuncMeta> = Vec.new()
+    funcs_handler_cross.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 1 })
+    funcs_handler_cross.push(FuncMeta { entry_pc: 2, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    let code_handler_cross: Vec<Inst> = Vec.new()
+    code_handler_cross.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 2 })
+    code_handler_cross.push(Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 })
+    code_handler_cross.push(Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 })
+    let p_handler_cross = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs_handler_cross
+        code: code_handler_cross
+    }
+    match verify_program(p_handler_cross) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let funcs_ret: Vec<FuncMeta> = Vec.new()
+    funcs_ret.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 1 })
+    let code_ret: Vec<Inst> = Vec.new()
+    code_ret.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 2 })
+    code_ret.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code_ret.push(Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 })
+    let p_ret = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs_ret
+        code: code_ret
+    }
+    match verify_program(p_ret) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let funcs_fall: Vec<FuncMeta> = Vec.new()
+    funcs_fall.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    let pool_fall: Vec<Value> = Vec.new()
+    pool_fall.push(Value.Int { value: 7 })
+    let code_fall: Vec<Inst> = Vec.new()
+    code_fall.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    let p_fall = Program {
+        const_pool: pool_fall
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs_fall
+        code: code_fall
+    }
+    match verify_program(p_fall) {
         .Err(d) => assert d.code == DiagCode.InvalidProgram
         .Ok(_) => assert false
     }

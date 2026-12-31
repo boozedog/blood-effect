@@ -681,3 +681,574 @@ test "call frames, returns and call depth limit" {
         _ => assert false
     }
 }
+
+test "yield star value bindings bind succeed and tool results" {
+    let src = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    const a = yield* Effect.succeed(2)
+    let b = yield* Effect.succeed(a + 3)
+    b = yield* Effect.succeed(b * 2)
+    const r = yield* search("alpha")
+    return yield* Effect.succeed(r)
+})"#
+    match compile_m1_source(src, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 1
+                    assert batch[0].tool == "search"
+                    match batch[0].args {
+                        .Str { idx } => assert vm.get_str(idx) == .Some("alpha")
+                        _ => assert false
+                    }
+                    let payload = match vm.intern_str("tool-ok") {
+                        .Ok(i) => Value.Str { idx: i }
+                        .Err(_) => {
+                            assert false
+                            Value.Unit
+                        }
+                    }
+                    let ok = ToolResult { call_id: batch[0].call_id, ok: true, payload }
+                    match vm.resume_tools([ok]) {
+                        .Done { value: .Str { idx }, .. } => {
+                            assert vm.get_str(idx) == .Some("tool-ok")
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "effect map transforms success and short-circuits failure" {
+    let ok_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = yield* Effect.map(Effect.succeed(2), (x) => x + 3)
+    const b = yield* Effect.map(Effect.succeed(a), x => x * 2)
+    const c = yield* Effect.map(Effect.succeed(b), (x) => { const y = x + 1; return y * 2 })
+    return c
+})"#
+    match run_m1_source(ok_src, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 22
+        _ => assert false
+    }
+    let fail_src = r#"import { Effect } from "effect"
+Effect.catchAll(
+    Effect.map(Effect.fail("boom"), (x) => "wrong"),
+    (e) => Effect.succeed("caught:" + e)
+)"#
+    match run_m1_source(fail_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("caught:boom")
+        }
+        _ => assert false
+    }
+    let fail_plain = r#"import { Effect } from "effect"
+Effect.map(Effect.fail("boom"), (x) => x + 1)"#
+    match run_m1_source(fail_plain, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("boom")
+        }
+        _ => assert false
+    }
+}
+
+test "effect flatMap chains and short-circuits failure" {
+    let ok_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const x = yield* Effect.flatMap(Effect.succeed(3), (n) => Effect.succeed(n + 4))
+    const y = yield* Effect.flatMap(Effect.succeed(x), (n) => { const m = n * 2; return Effect.succeed(m) })
+    return y
+})"#
+    match run_m1_source(ok_src, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 14
+        _ => assert false
+    }
+    let first_fail = r#"import { Effect } from "effect"
+Effect.flatMap(Effect.fail("nope"), (e) => Effect.succeed(1))"#
+    match run_m1_source(first_fail, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("nope")
+        }
+        _ => assert false
+    }
+    let inner_fail = r#"import { Effect } from "effect"
+Effect.flatMap(Effect.succeed(1), (x) => Effect.fail("inner"))"#
+    match run_m1_source(inner_fail, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("inner")
+        }
+        _ => assert false
+    }
+}
+
+test "effect andThen runs value effect and callback forms" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = yield* Effect.andThen(Effect.succeed(1), 42)
+    const b = yield* Effect.andThen(Effect.succeed(2), Effect.succeed(7))
+    const c = yield* Effect.andThen(Effect.succeed(3), () => Effect.succeed(8))
+    const d = yield* Effect.andThen(Effect.succeed(4), (x) => Effect.succeed(x + 9))
+    return a + b + c + d
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 70
+        _ => assert false
+    }
+    let stop = r#"import { Effect } from "effect"
+Effect.andThen(Effect.fail("stop"), 42)"#
+    match run_m1_source(stop, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("stop")
+        }
+        _ => assert false
+    }
+}
+
+test "effect catchAll recovers from fail tool failure and runtime TypeError" {
+    let fail_src = r#"import { Effect } from "effect"
+Effect.catchAll(Effect.fail("boom"), (e) => Effect.succeed("caught:" + e))"#
+    match run_m1_source(fail_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("caught:boom")
+        }
+        _ => assert false
+    }
+    let type_src = r#"import { Effect } from "effect"
+Effect.catchAll(Effect.succeed("a" - 1), (e) => Effect.succeed("type:" + e))"#
+    match run_m1_source(type_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            match vm.get_str(idx) {
+                .Some(s) => assert s.contains("TypeError")
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+    let tool_src = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.catchAll(search("boom"), (e) => Effect.succeed("tool:" + e))"#
+    match compile_m1_source(tool_src, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    let payload = match vm.intern_str("down") {
+                        .Ok(i) => Value.Str { idx: i }
+                        .Err(_) => {
+                            assert false
+                            Value.Unit
+                        }
+                    }
+                    let fail = ToolResult { call_id: batch[0].call_id, ok: false, payload }
+                    match vm.resume_tools([fail]) {
+                        .Done { value: .Str { idx }, .. } => {
+                            assert vm.get_str(idx) == .Some("tool:down")
+                            assert vm.handlers.len() == 0
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "effect orElse fallback and nested catchAll ordering" {
+    let fallback = r#"import { Effect } from "effect"
+Effect.orElse(Effect.fail("x"), () => Effect.succeed(5))"#
+    match run_m1_source(fallback, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 5
+        _ => assert false
+    }
+    let keep_success = r#"import { Effect } from "effect"
+Effect.orElse(Effect.succeed(4), () => Effect.fail("wrong"))"#
+    match run_m1_source(keep_success, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 4
+        _ => assert false
+    }
+    let fallback_fail = r#"import { Effect } from "effect"
+Effect.orElse(Effect.fail("a"), () => Effect.fail("b"))"#
+    match run_m1_source(fallback_fail, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("b")
+        }
+        _ => assert false
+    }
+    let inner_catches = r#"import { Effect } from "effect"
+Effect.catchAll(
+    Effect.catchAll(Effect.fail("x"), (e) => Effect.succeed("in:" + e)),
+    (e) => Effect.succeed("out:" + e)
+)"#
+    match run_m1_source(inner_catches, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("in:x")
+            assert vm.handlers.len() == 0
+        }
+        _ => assert false
+    }
+    let inner_refails = r#"import { Effect } from "effect"
+Effect.catchAll(
+    Effect.catchAll(Effect.fail("x"), (e) => Effect.fail("re:" + e)),
+    (e) => Effect.succeed("out:" + e)
+)"#
+    match run_m1_source(inner_refails, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("out:re:x")
+            assert vm.handlers.len() == 0
+        }
+        _ => assert false
+    }
+}
+
+test "happy path combinator handlers do not leak across repeated runs" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = yield* Effect.catchAll(Effect.succeed(1), (e) => Effect.succeed(9))
+    const b = yield* Effect.orElse(Effect.succeed(2), () => Effect.succeed(8))
+    const c = yield* Effect.catchAll(Effect.succeed(3), (e) => Effect.succeed(7))
+    return a + b + c
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Int { value: n }, .. } } => {
+            assert n == 6
+            assert vm.handlers.len() == 0
+        }
+        _ => assert false
+    }
+}
+
+test "fuel exhaustion inside combinators is not catchable and handler stack is charged" {
+    let src = r#"import { Effect } from "effect"
+Effect.catchAll(Effect.succeed(1), (e) => Effect.succeed(2))"#
+    let d = Limits.default_limits()
+    d.fuel = 2
+    match run_m1_source(src, [], [], d) {
+        M1Outcome { status: .LimitExceeded { limit: .Fuel, .. }, .. } => {}
+        _ => assert false
+    }
+    let map_src = r#"import { Effect } from "effect"
+Effect.map(Effect.succeed(1), (x) => x + 1)"#
+    let dm = Limits.default_limits()
+    dm.fuel = 2
+    match run_m1_source(map_src, [], [], dm) {
+        M1Outcome { status: .LimitExceeded { limit: .Fuel, .. }, .. } => {}
+        _ => assert false
+    }
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * mem_size_of_value()
+            let handler_bytes = p.functions[0].max_handler_depth.to_u64() * 64 * 12
+            let too_small = Limits.default_limits()
+            too_small.max_memory_bytes = base + handler_bytes - 1
+            let vm_small = Vm.new(p)
+            match vm_small.step(too_small) {
+                .LimitExceeded { limit: .Memory, .. } => {}
+                _ => assert false
+            }
+            let exact = Limits.default_limits()
+            exact.max_memory_bytes = base + handler_bytes
+            let vm_exact = Vm.new(p)
+            match vm_exact.step(exact) {
+                .Done { value: .Int { value: n }, .. } => assert n == 1
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "declarations and callback parameters copy registers without aliasing" {
+    let const_alias = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = 1
+    let b = a
+    b = 2
+    return a
+})"#
+    match run_m1_source(const_alias, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 1
+        _ => assert false
+    }
+    let let_alias = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let a = 1
+    const b = a
+    a = 2
+    return b
+})"#
+    match run_m1_source(let_alias, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 1
+        _ => assert false
+    }
+    let yield_alias = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let a = 1
+    const b = yield* Effect.succeed(a)
+    a = 2
+    return b
+})"#
+    match run_m1_source(yield_alias, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 1
+        _ => assert false
+    }
+    let param_alias = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let a = 1
+    return yield* Effect.map(Effect.succeed(a), (p) => { a = 99; return p })
+})"#
+    match run_m1_source(param_alias, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 1
+        _ => assert false
+    }
+}
+
+test "unary not uses full javascript truthiness including empty strings" {
+    let s_empty = "import { Effect } from \"effect\"\nEffect.succeed(!\"\")"
+    match run_m1_source(s_empty, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+    let s_x = "import { Effect } from \"effect\"\nEffect.succeed(!\"x\")"
+    match run_m1_source(s_x, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert !b
+        _ => assert false
+    }
+    let s_zero = "import { Effect } from \"effect\"\nEffect.succeed(!0)"
+    match run_m1_source(s_zero, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+    let s_neg_zero = "import { Effect } from \"effect\"\nEffect.succeed(!(-0))"
+    match run_m1_source(s_neg_zero, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+    let s_nan = "import { Effect } from \"effect\"\nEffect.succeed(!(0 / 0))"
+    match run_m1_source(s_nan, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+    let s_null = "import { Effect } from \"effect\"\nEffect.succeed(!null)"
+    match run_m1_source(s_null, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+    let s_undef = "import { Effect } from \"effect\"\nEffect.succeed(!undefined)"
+    match run_m1_source(s_undef, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+}
+
+test "callback blocks allow definite if else returns and reject yield star" {
+    let catch_if = r#"import { Effect } from "effect"
+Effect.catchAll(Effect.fail("x"), (e) => {
+    if (e === "x") {
+        return Effect.succeed(1)
+    } else {
+        return Effect.succeed(2)
+    }
+})"#
+    match run_m1_source(catch_if, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 1
+        _ => assert false
+    }
+    let map_if = r#"import { Effect } from "effect"
+Effect.map(Effect.succeed(1), (x) => {
+    if (x === 1) {
+        return 10
+    } else {
+        return 20
+    }
+})"#
+    match run_m1_source(map_if, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 10
+        _ => assert false
+    }
+    let flat_if = r#"import { Effect } from "effect"
+Effect.flatMap(Effect.succeed(2), (x) => {
+    if (x === 2) {
+        return Effect.succeed(5)
+    } else {
+        return Effect.succeed(6)
+    }
+})"#
+    match run_m1_source(flat_if, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 5
+        _ => assert false
+    }
+    let partial_if = r#"import { Effect } from "effect"
+Effect.map(Effect.succeed(1), (x) => {
+    if (x === 1) {
+        return 10
+    }
+})"#
+    match check_m1(partial_if, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message == "callback block requires a return expression"
+        }
+        .Ok(_) => assert false
+    }
+    let yield_in_cb = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const x = yield* Effect.map(Effect.succeed(1), (v) => {
+        yield* Effect.succeed(2)
+        return v
+    })
+    return x
+})"#
+    match check_m1(yield_in_cb, [], []) {
+        .Err(d) => assert d.message.contains("yield")
+        .Ok(_) => assert false
+    }
+}
+
+test "asi newline after return terminates statement without value" {
+    let src = r#"import { Effect, Console } from "effect"
+Effect.gen(function* () {
+    return
+    yield* Console.log("ran")
+})"#
+    match run_m1_source(src, ["Console.log"], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Unit, logs }, .. } => assert logs.is_empty()
+        _ => assert false
+    }
+}
+
+test "extreme limits never trap and resource limits are not catchable" {
+    let ok = "import { Effect } from \"effect\"\nEffect.succeed(1)"
+    let d0 = Limits.default_limits()
+    d0.max_call_depth = 0
+    match run_m1_source(ok, [], [], d0) {
+        M1Outcome { status: .LimitExceeded { limit: .CallDepth, .. }, .. } => {}
+        _ => assert false
+    }
+    let caught = r#"import { Effect } from "effect"
+Effect.catchAll(Effect.fail("x"), (e) => Effect.succeed(e))"#
+    let huge = Limits {
+        fuel: 10_000_000
+        max_memory_bytes: std.u64.MAX
+        max_fibers: 64
+        max_tool_calls: 256
+        max_output_bytes: 65_536
+        max_call_depth: std.u32.MAX
+    }
+    match run_m1_source(caught, [], [], huge) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("x")
+        }
+        _ => assert false
+    }
+    let deep_call = Limits.default_limits()
+    deep_call.max_call_depth = 2_000_000
+    match run_m1_source(caught, [], [], deep_call) {
+        M1Outcome { status: .Done { .. }, .. } => {}
+        _ => assert false
+    }
+
+    let output_src = r#"import { Effect, Console } from "effect"
+Effect.catchAll(Console.log("abcd"), (e) => Effect.succeed("caught"))"#
+    let out_limits = Limits.default_limits()
+    out_limits.max_output_bytes = 3
+    match run_m1_source(output_src, ["Console.log"], [], out_limits) {
+        M1Outcome { status: .LimitExceeded { limit: .OutputBytes, .. }, .. } => {}
+        _ => assert false
+    }
+
+    let tool_src = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.catchAll(search(), (e) => Effect.succeed("caught"))"#
+    let tool_limits = Limits.default_limits()
+    tool_limits.max_tool_calls = 0
+    match run_m1_source(tool_src, [], ["search"], tool_limits) {
+        M1Outcome { status: .LimitExceeded { limit: .ToolCalls, .. }, .. } => {}
+        _ => assert false
+    }
+
+    let or_else_src = r#"import { Effect } from "effect"
+Effect.orElse(Effect.succeed(1), () => Effect.succeed(2))"#
+    let fuel_limits = Limits.default_limits()
+    fuel_limits.fuel = 2
+    match run_m1_source(or_else_src, [], [], fuel_limits) {
+        M1Outcome { status: .LimitExceeded { limit: .Fuel, .. }, .. } => {}
+        _ => assert false
+    }
+
+    let mem_src = r#"import { Effect } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    let s = "abcdefgh"
+    s = s + s
+    s = s + s
+    return s
+}), (e) => Effect.succeed("caught"))"#
+    match compile_m1_source(mem_src, [], []) {
+        .Ok(p) => {
+            let handler_cap: u64 = std.num.min(
+                p.functions[0].max_handler_depth.to_u64() * 64,
+                1024,
+            )
+            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * mem_size_of_value() + handler_cap * 12
+            let mem_limits = Limits.default_limits()
+            mem_limits.max_memory_bytes = base + 8
+            let vm = Vm.new(p)
+            match vm.step(mem_limits) {
+                .LimitExceeded { limit: .Memory, .. } => {}
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "parser rejects premature local use duplicate callback param and deep nesting" {
+    let self_ref = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const x = x + 1
+    return x
+})"#
+    match check_m1(self_ref, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("undefined identifier: x")
+        }
+        .Ok(_) => assert false
+    }
+    let dup_param = r#"import { Effect } from "effect"
+Effect.map(Effect.succeed(1), (x) => { const x = 2; return x })"#
+    match check_m1(dup_param, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("duplicate declaration: x")
+        }
+        .Ok(_) => assert false
+    }
+    let deep = std.text.with_capacity(512)
+    deep.push("import { Effect } from \"effect\"\nEffect.succeed(")
+    let i: u64 = 0
+    while i < 300 {
+        deep.push("(")
+        i += 1
+    }
+    deep.push("1")
+    i = 0
+    while i < 300 {
+        deep.push(")")
+        i += 1
+    }
+    match check_m1(deep, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("nesting depth")
+        }
+        .Ok(_) => assert false
+    }
+}
