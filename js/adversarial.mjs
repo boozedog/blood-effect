@@ -2143,6 +2143,92 @@ await probe("invalid or overflowing Limits are rejected by the protocol", async 
   assertRejected(overflowFibers, "E_PROTOCOL", "overflowing max_fibers", "overflows u32");
 });
 
+await probe("#60 serialized response byte cap fails cleanly without traps", async () => {
+  const nearCapFresh = await freshClient();
+  const nearCapSource = `import { Effect } from "effect"
+Effect.gen(function* () {
+    const big = "${"a".repeat(524280)}"
+    return [big, big, big, big, big, big, big, big]
+})`;
+  const nearCapResult = await nearCapFresh.client.run(nearCapSource);
+  assertDone(nearCapResult, "#60 near-cap response succeeds");
+  assert(
+    Array.isArray(nearCapResult.value) && nearCapResult.value.length === 8,
+    "#60 near-cap response keeps value intact",
+  );
+  // Near-cap success holds the staged response box plus the host copy.
+  assertMemoryBounded(nearCapFresh, 12 * 1024 * 1024, "#60 near-cap response");
+
+  const doneFresh = await freshClient();
+  const doneSource = `import { Effect } from "effect"
+Effect.gen(function* () {
+    const big = "${"a".repeat(524281)}"
+    return [big, big, big, big, big, big, big, big]
+})`;
+  const doneResult = await doneFresh.client.run(doneSource);
+  assertLimitExceeded(doneResult, "memory", "#60 oversized done response");
+  assert(!("value" in doneResult), "#60 oversized done response omits value");
+  assertMemoryBounded(doneFresh, 8 * 1024 * 1024, "#60 oversized done response");
+
+  const failedFresh = await freshClient();
+  const failedSource = `import { Effect } from "effect"
+Effect.gen(function* () {
+    const big = "${"a".repeat(600000)}"
+    return yield* Effect.fail({ items: [big, big, big, big, big, big, big, big] })
+})`;
+  const failedResult = await failedFresh.client.run(failedSource);
+  assertLimitExceeded(failedResult, "memory", "#60 oversized failed response");
+  assert(!("error" in failedResult), "#60 oversized failed response omits error");
+  assertMemoryBounded(failedFresh, 8 * 1024 * 1024, "#60 oversized failed response");
+
+  const batchFresh = await freshClient();
+  const batchSource = `import { Effect } from "effect"
+import { take } from "tools"
+Effect.gen(function* () {
+    const big = "${"a".repeat(300000)}"
+    return yield* Effect.all([
+${Array(20).fill("        take(big),").join("\n")}
+    ])
+})`;
+  const batchResult = await batchFresh.client.run(batchSource, { tools: ["take"] });
+  assertLimitExceeded(batchResult, "memory", "#60 oversized need_tools batch");
+  assert(!("batch" in batchResult), "#60 oversized need_tools batch omits batch");
+  assertMemoryBounded(batchFresh, 8 * 1024 * 1024, "#60 oversized need_tools batch");
+
+  const logsFresh = await freshClient();
+  const logsSource = `import { Effect, Console } from "effect"
+Effect.gen(function* () {
+    const big = "${"a".repeat(524270)}"
+    yield* Console.log("${"c".repeat(128)}")
+    return [big, big, big, big, big, big, big, big]
+})`;
+  const logsResult = await logsFresh.client.run(logsSource, { services: ["Console.log"] });
+  assertLimitExceeded(logsResult, "memory", "#60 logs push response over cap");
+  assert(!("value" in logsResult), "#60 logs overflow omits value");
+  assert(
+    logsResult.logs?.length === 1 && logsResult.logs[0].length === 128,
+    "#60 bounded logs preserved in fallback",
+  );
+  assertMemoryBounded(logsFresh, 8 * 1024 * 1024, "#60 logs push response over cap");
+});
+
+await probe("#60 control-character escaping respects response byte cap", async () => {
+  const fresh = await freshClient();
+  const source = `import { Effect } from "effect"
+import { take } from "tools"
+Effect.gen(function* () {
+    const r = yield* take("x")
+    return r
+})`;
+  const result = await fresh.client.run(source, {
+    tools: ["take"],
+    handlers: { take: () => "\u0001".repeat(700000) },
+  });
+  assertLimitExceeded(result, "memory", "#60 control-character escape amplification");
+  assert(!("value" in result), "#60 control-character overflow omits value");
+  assertMemoryBounded(fresh, 16 * 1024 * 1024, "#60 control-character escape amplification");
+});
+
 // ---------------------------------------------------------------------------
 // Summary
 // ---------------------------------------------------------------------------

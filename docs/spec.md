@@ -552,6 +552,16 @@ Every `step`/`resume` response has `"v":1` and `"status"`:
   buffered console output produced since the previous response; entries are in
   emission order. Output bytes are still counted cumulatively against
   `max_output_bytes`.
+- Serialized responses are byte-capped: an effective cap of
+  `min(max(max_memory_bytes, 1_048_576), 4_194_304)` UTF-8 bytes
+  (`4 MiB` absolute ceiling, documented as `max_response_bytes` in
+  `protocol.blood`). Serialization checks remaining room before appending any
+  value, escaped string, error payload, tool batch, diagnostic, or log entry.
+  If a `step`/`resume` status body would exceed the cap, the response is
+  replaced by `{"v":1,"status":"limit_exceeded","limit":"memory"}` (logs are
+  appended only when they still fit within the cap) and the handle becomes
+  terminally `limit_exceeded`. Oversized `compile`/`rejected` diagnostics fall
+  back to a compact diagnostic with the same code.
 - `batch` is ordered by ascending `call_id`. All currently suspended fibers’
   calls are included, so independent tool calls execute concurrently in the
   host.
