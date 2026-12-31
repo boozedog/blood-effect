@@ -4,7 +4,7 @@
   "effect4_compat": {
     "note": "Full differential mode maps the historical Effect 4 subset API used by blood-effect onto the installed Effect 4 release through a thin ESM shim.",
     "mappings": [
-      "Effect.catchAll(effect, handler) -> Effect.catch(effect, handler)",
+      "Effect.catchAll(effect, handler) -> single Effect.catchCause pass catching typed failures plus SchemaError/SyntaxError defects from Schema.decode; unrelated JS defects fail loudly",
       "Effect.orElse(effect, thunk) -> Effect.catch(effect, () => thunk())",
       "Fiber.fork(effect) -> Effect.forkChild(effect)",
       "Clock.now -> Clock.currentTimeMillis",
@@ -591,6 +591,219 @@
         "logs": []
       },
       "note": "blood-effect Schema.Int accepts strict integer JSON syntax only (rejecting fractional numbers, 1.0, and 1e2) and strict struct decoding rejects extra fields; real Effect Schema may coerce/allow different excess-property defaults outside this positive case."
+    },
+    {
+      "name": "nested_combinators_collections",
+      "path": "fixtures/effect4/nested_combinators_collections.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": {
+          "all": [
+            3,
+            6,
+            14,
+            "caught:boom",
+            99,
+            "18/inner"
+          ],
+          "each": [
+            "13:e1",
+            "23:e2",
+            "33:e3"
+          ]
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "ref_fiber_interleavings",
+      "path": "fixtures/effect4/ref_fiber_interleavings.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": [
+          "g",
+          "f",
+          "caught:boom",
+          111
+        ],
+        "logs": []
+      }
+    },
+    {
+      "name": "fiber_interrupt_nested",
+      "path": "fixtures/effect4/fiber_interrupt_nested.ts",
+      "registry": {
+        "services": [],
+        "tools": [
+          "slow"
+        ]
+      },
+      "handlers": {
+        "slow": {
+          "kind": "pending"
+        }
+      },
+      "expect": {
+        "status": "done",
+        "value": [
+          1,
+          0,
+          "bg",
+          105
+        ],
+        "logs": []
+      }
+    },
+    {
+      "name": "timeout_race_combinations",
+      "path": "fixtures/effect4/timeout_race_combinations.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": [
+          "fast",
+          "timeout",
+          "b",
+          "timed-loser",
+          10
+        ],
+        "logs": []
+      }
+    },
+    {
+      "name": "schedule_exponential_cap_saturation",
+      "path": "fixtures/effect4/schedule_exponential_cap_saturation.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": [
+          5,
+          5,
+          71,
+          71
+        ],
+        "logs": []
+      }
+    },
+    {
+      "name": "schedule_repeat_retry_nested",
+      "path": "fixtures/effect4/schedule_repeat_retry_nested.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": 6,
+        "logs": []
+      }
+    },
+    {
+      "name": "schedule_invalid_first_try",
+      "path": "fixtures/effect4/schedule_invalid_first_try.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": [
+          "caught",
+          "caught",
+          "caught"
+        ],
+        "logs": []
+      },
+      "diff_note": "blood-effect validates schedules and arguments eagerly before the first effect attempt, failing with catchable TypeError; upstream Effect 4.2 ignores an invalid schedule when the effect succeeds on the first try."
+    },
+    {
+      "name": "schema_struct_edges",
+      "path": "fixtures/effect4/schema_struct_edges.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": {
+          "a": {
+            "🚀": "liftoff",
+            "café": 42,
+            "content-type": "json",
+            "count": -9007199254740991,
+            "ratio": 1.5,
+            "flag": true
+          },
+          "b": {
+            "🚀": "世界",
+            "café": -7,
+            "content-type": "text/plain",
+            "count": 9007199254740991,
+            "ratio": 1,
+            "missing": 5
+          }
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "schema_struct_strict_rejects",
+      "path": "fixtures/effect4/schema_struct_strict_rejects.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": {
+          "floats": "rejected",
+          "exponent": "rejected",
+          "extra": "rejected",
+          "duplicate": "rejected"
+        },
+        "logs": []
+      },
+      "diff_note": "blood-effect Schema.Int requires strict integer JSON tokens and strict struct decoding rejects excess and duplicate keys; upstream Effect 4.2 accepts fractional/exponent tokens, ignores excess properties, and keeps the last duplicate key."
+    },
+    {
+      "name": "schema_int_i64_bounds",
+      "path": "fixtures/effect4/schema_int_i64_bounds.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": [
+          "9223372036854775807|-9223372036854775808",
+          "rejected"
+        ],
+        "logs": []
+      },
+      "diff_note": "blood-effect Schema.Int accepts the full signed i64 range; upstream Effect 4.2 decodes JSON via JavaScript Number and rejects integers beyond Number.MAX_SAFE_INTEGER (the differential shim catches the resulting SchemaError defect as a runtime error)."
     }
   ],
   "rejects": [
@@ -735,6 +948,58 @@
         "status": "rejected",
         "code": "E_SYNTAX",
         "message": "break outside loop"
+      }
+    },
+    {
+      "name": "return_yield_asi",
+      "path": "fixtures/reject/return_yield_asi.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_SYNTAX",
+        "message": "callback return requires an Effect expression"
+      }
+    },
+    {
+      "name": "callback_missing_return",
+      "path": "fixtures/reject/callback_missing_return.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_SYNTAX",
+        "message": "callback block requires a return expression"
+      }
+    },
+    {
+      "name": "callback_shadow_param",
+      "path": "fixtures/reject/callback_shadow_param.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_SYNTAX",
+        "message": "duplicate declaration: x"
+      }
+    },
+    {
+      "name": "schema_value_position",
+      "path": "fixtures/reject/schema_value_position.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_API",
+        "message": "schema cannot be used as a runtime value"
       }
     }
   ]
