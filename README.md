@@ -56,27 +56,41 @@ const result = await client.run(source, {
 
 ## Differences from upstream Effect 4.2
 
-`blood-effect` implements an Effect 4 subset, not the full upstream API. Full
-differential mode maps the subset surface onto real Effect 4 with a small
-compatibility shim and flags intentional divergences explicitly.
+`blood-effect` implements an Effect 4 subset, not the full upstream API.
+Upstream Effect 4.2 spellings `Effect.catch`, `Effect.forkChild`, and
+`Clock.currentTimeMillis` are native allow-listed aliases for the subset
+spellings below. Full differential mode maps the legacy subset surface onto
+real Effect 4 with a small compatibility shim and flags intentional divergences
+explicitly.
 
-### API names and signatures (shimmed in `js/diff-effect4.mjs`)
+### API names and signatures
 
 | blood-effect subset | Upstream Effect 4.2 |
 |---|---|
-| `Effect.catchAll` | `Effect.catch` |
+| `Effect.catchAll` / `Effect.catch` | `Effect.catch` |
 | `Effect.orElse` | `Effect.catch` |
-| `Fiber.fork` | `Effect.forkChild` |
-| `Clock.now` | `Clock.currentTimeMillis` |
+| `Fiber.fork` / `Effect.forkChild` | `Effect.forkChild` |
+| `Clock.now` / `Clock.currentTimeMillis` | `Clock.currentTimeMillis` |
 | `Schema.decode(schema, json)` | `Schema.decodeUnknownSync(schema)(JSON.parse(json))` |
 | `Schedule.exponential(base, cap)` | `Schedule.exponential(base, factor?)` + `Schedule.modifyDelay` |
 
+`js/diff-effect4.mjs` shims only the legacy subset spellings and signatures
+that upstream Effect 4 does not expose directly; native upstream aliases pass
+through unchanged.
+
 ### Behavioral differences
+
+These return/signature semantics are intentionally kept for `v0.1.0` as
+non-breaking choices:
 
 - `Ref.update` returns the updated value (like `Ref.updateAndGet`); upstream
   Effect 4.2 returns `void`. Side effects match.
 - `Effect.repeat` returns the last effect value; upstream Effect 4.2 returns
   the schedule output.
+- `Schedule.exponential(base, cap)` takes an explicit `cap` argument; upstream
+  uses `Schedule.exponential(base, factor?)` plus `Schedule.modifyDelay`.
+- `Schema.decode(schema, jsonString)` parses a JSON string directly; upstream
+  uses `Schema.decodeUnknownSync(schema)(JSON.parse(jsonString))`.
 - The deterministic virtual clock starts at `0`; upstream wall-clock
   `Clock.currentTimeMillis` is Unix epoch milliseconds.
 - String `.length` counts Unicode scalar values; JavaScript/upstream

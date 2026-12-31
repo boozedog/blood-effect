@@ -24,7 +24,7 @@
     },
     {
       "name": "near-miss",
-      "description": "Realistic near-miss Effect 4 patterns that hit the current allow-list."
+      "description": "Upstream Effect 4 alias spellings now accepted natively plus remaining allow-list near-miss patterns."
     }
   ],
   "tasks": [
@@ -508,7 +508,7 @@
     {
       "name": "near_miss_effect_catch",
       "category": "near-miss",
-      "description": "Upstream Effect.catch name instead of Effect.catchAll.",
+      "description": "Upstream Effect.catch alias for Effect.catchAll, now accepted natively.",
       "path": "evals/codemode/tasks/near_miss_effect_catch.ts",
       "registry": {
         "services": [],
@@ -524,25 +524,16 @@
         }
       },
       "expect": {
-        "compile": "reject",
-        "diagnostic": {
-          "code": "E_UNSUPPORTED_SYNTAX",
-          "message": "unsupported: try/catch"
-        }
-      },
-      "repair": {
-        "path": "evals/codemode/repairs/near_miss_effect_catch.ts",
-        "expect": {
-          "status": "done",
-          "value": "fallback:not-found",
-          "logs": []
-        }
+        "compile": "accept",
+        "status": "done",
+        "value": "fallback:not-found",
+        "logs": []
       }
     },
     {
       "name": "near_miss_fork_child",
       "category": "near-miss",
-      "description": "Upstream Effect.forkChild name instead of Fiber.fork.",
+      "description": "Upstream Effect.forkChild alias for Fiber.fork, now accepted natively.",
       "path": "evals/codemode/tasks/near_miss_fork_child.ts",
       "registry": {
         "services": [],
@@ -550,25 +541,16 @@
       },
       "handlers": {},
       "expect": {
-        "compile": "reject",
-        "diagnostic": {
-          "code": "E_UNSUPPORTED_API",
-          "message": "unsupported Effect API: Effect.forkChild"
-        }
-      },
-      "repair": {
-        "path": "evals/codemode/repairs/near_miss_fork_child.ts",
-        "expect": {
-          "status": "done",
-          "value": 42,
-          "logs": []
-        }
+        "compile": "accept",
+        "status": "done",
+        "value": 42,
+        "logs": []
       }
     },
     {
       "name": "near_miss_clock_current_time_millis",
       "category": "near-miss",
-      "description": "Upstream Clock.currentTimeMillis name instead of Clock.now.",
+      "description": "Upstream Clock.currentTimeMillis alias for Clock.now, now accepted natively.",
       "path": "evals/codemode/tasks/near_miss_clock_current_time_millis.ts",
       "registry": {
         "services": ["Clock.now"],
@@ -584,22 +566,13 @@
         }
       },
       "expect": {
-        "compile": "reject",
-        "diagnostic": {
-          "code": "E_UNSUPPORTED_API",
-          "message": "unsupported Clock API: Clock.currentTimeMillis"
-        }
-      },
-      "repair": {
-        "path": "evals/codemode/repairs/near_miss_clock_current_time_millis.ts",
-        "expect": {
-          "status": "done",
-          "value": {
-            "note": { "id": "n1", "text": "ok" },
-            "elapsed": 0
-          },
-          "logs": []
-        }
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "note": { "id": "n1", "text": "ok" },
+          "elapsed": 0
+        },
+        "logs": []
       }
     },
     {

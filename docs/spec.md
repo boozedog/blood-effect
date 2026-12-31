@@ -650,7 +650,7 @@ of truth shared by parser validation and opcode emission.
 | `const`, `let`, reassignment to `let` locals, `return` | M1 | `const` reassignment rejected; block-scoped locals; falling off/gen returns `Unit` success. |
 | operators `+ - * / %`, unary `-`, `!`, `=== !== < <= > >=`, `&& \|\|`, grouping `()` | M1 | §2.2 semantics; no bitwise/loose equality/ternary. |
 | `if (cond) { ... } else { ... }` | M1 | Statement form; condition via truthiness. |
-| `Console.log(...)` (yielded), `Clock.now` (yielded Effect property) | M1 | `CALL_SVC`; requires corresponding registry service. |
+| `Console.log(...)` (yielded), `Clock.now` / `Clock.currentTimeMillis` (yielded Effect property) | M1 | `CALL_SVC`; requires corresponding registry service (`Clock.now` for both clock spellings). |
 | `yield* toolName(args)` | M1 | `args` is one expression (object expected); suspends for `NeedTools`. |
 | `for (const x of iterable) { ... }`, `break`, `continue` | M2 | `for..of` only; lowers to index/length loop; iterable is an Array. |
 | array literals `[...]`, object literals `{ key: value }` | M2 | Literal keys (identifier/string) only; built with `ARR_*`/`OBJ_*`. |
@@ -658,11 +658,11 @@ of truth shared by parser validation and opcode emission.
 | Array methods: `.length`, `.map(fn)`, `.filter(fn)`, `.find(fn)`, `.slice(start, end?)` | M2 | `ARR_LEN`/`ARR_*`; callbacks lifted with trailing env. |
 | String methods: `.length`, `.includes(s)`, `.trim()`, `.split(sep)` | M2 | Unicode scalar semantics; `STR_*`. |
 | arrow functions as direct callback arguments | M2 | `(x) => expr` / `(x, i) => { ... }`; 1–2 user params; captured by value; no escaping closures. |
-| `Effect.map`, `flatMap`, `andThen`, `catchAll`, `orElse` | M2 | Compiled/fused; handlers via `PUSH_HANDLER`/`CATCH`/`POP_HANDLER`. |
+| `Effect.map`, `flatMap`, `andThen`, `catchAll`/`catch`, `orElse` | M2 | Compiled/fused; handlers via `PUSH_HANDLER`/`CATCH`/`POP_HANDLER`. |
 | `Effect.all(array, { concurrency? })`, `Effect.forEach(array, fn, { concurrency? })` | M2 | `all`: tasks array + `FORK_ALL`/`AWAIT_ALL`; `forEach`: `FOR_EACH` (concurrency 1) or jobs + `FORK_ALL`. Results in input order. |
 | `import { Ref, Fiber, Schedule, Schema } from "effect"` | M3 | Named imports only. |
 | `Ref.make`, `Ref.get`, `Ref.set`, `Ref.update` | M3 | `REF_*`; callback synchronous and pure relative to suspension. |
-| `Fiber.fork(effect)`, `Fiber.join(fiber)`, `Fiber.interrupt(fiber)` | M3 | `FIBER_*`; `fork` lifts the effect and captures env. |
+| `Fiber.fork(effect)` / `Effect.forkChild(effect)`, `Fiber.join(fiber)`, `Fiber.interrupt(fiber)` | M3 | `FIBER_*`; `fork`/`forkChild` lift the effect and capture env. |
 | `Effect.race(effectA, effectB)`, `Effect.timeout(effect, ms)` | M3 | `FIBER_FORK` + `RACE`/`TIMEOUT`; losers interrupted. |
 | `Effect.sleep(ms)`, `Effect.retry(effect, schedule)`, `Effect.repeat(effect, schedule)` | M3 | `SLEEP` + `SCHEDULE_*` + `SCHEDULE_NEXT`; deterministic under virtual clock. `repeat` returns the last effect value. |
 | `Schedule.recurs(n)`, `Schedule.spaced(ms)`, `Schedule.exponential(baseMs)` | M3 | Schedule descriptors; exponential doubles per attempt (cap optional/internal). |
@@ -745,18 +745,23 @@ All are compile-time rejections (`E_UNSUPPORTED_SYNTAX` or
 ### 7.4 Differences from upstream Effect 4.2
 
 `blood-effect` implements an Effect 4 subset with deliberate API and semantic
-divergences. Full differential mode shims the names below in
-`js/diff-effect4.mjs`; other differences are intentional and documented.
+divergences. Upstream Effect 4.2 spellings `Effect.catch`,
+`Effect.forkChild`, and `Clock.currentTimeMillis` are native allow-listed
+aliases for the subset spellings below. Full differential mode shims only the
+legacy subset spellings and signatures in `js/diff-effect4.mjs`; other
+differences are intentional and documented.
 
 **API names and signatures**
 
-- `Effect.catchAll` maps to upstream `Effect.catch` in a single `catchCause`
-  pass; the differential shim additionally treats `SchemaError` and
-  `SyntaxError` defects thrown by `Schema.decode` as catchable runtime errors,
-  while unrelated JS defects still fail loudly. `Effect.orElse` maps to
-  `Effect.catch`.
-- `Fiber.fork` maps to `Effect.forkChild`.
-- `Clock.now` maps to `Clock.currentTimeMillis`.
+- `Effect.catchAll` maps to upstream `Effect.catch` through the differential
+  shim's single `catchCause` wrapper, which treats `SchemaError` and
+  `SyntaxError` defects thrown by `Schema.decode` as catchable runtime errors
+  while unrelated JS defects fail loudly. `Effect.catch` is a native alias
+  that passes straight through to upstream `Effect.catch` without that
+  `Schema.decode` defect shim. `Effect.orElse` maps to `Effect.catch`.
+- `Fiber.fork` and `Effect.forkChild` map to `Effect.forkChild`.
+- `Clock.now` and `Clock.currentTimeMillis` map to `Clock.currentTimeMillis`;
+  both use the `Clock.now` registry service.
 - `Schema.decode(schema, json)` maps to
   `Schema.decodeUnknownSync(schema)(JSON.parse(json))`.
 - `Schedule.exponential(base, cap)` maps to `Schedule.exponential(base,
@@ -765,9 +770,17 @@ divergences. Full differential mode shims the names below in
 **Behavioral differences**
 
 - `Ref.update` returns the updated value (like `Ref.updateAndGet`); upstream
-  Effect 4.2 returns `void`. Side effects match.
+  Effect 4.2 returns `void`. Side effects match. Decision: kept intentionally
+  for `v0.1.0` as a non-breaking return semantic.
 - `Effect.repeat` returns the last effect value; upstream Effect 4.2 returns
-  the schedule output. See §3.3 and §7.1.
+  the schedule output. See §3.3 and §7.1. Decision: kept intentionally for
+  `v0.1.0` as a non-breaking return semantic.
+- `Schedule.exponential(base, cap)` takes an explicit `cap` argument; upstream
+  uses `Schedule.exponential(base, factor?)` plus `Schedule.modifyDelay`.
+  Decision: kept intentionally for `v0.1.0` as a non-breaking signature.
+- `Schema.decode(schema, jsonString)` takes a JSON string directly; upstream
+  uses `Schema.decodeUnknownSync(schema)(JSON.parse(jsonString))`. Decision:
+  kept intentionally for `v0.1.0` for host-facing ergonomics.
 - The virtual clock starts at `0`; upstream `Clock.currentTimeMillis` reports
   wall-clock Unix epoch milliseconds.
 - `.length` counts Unicode scalar values; JavaScript counts UTF-16 code units.

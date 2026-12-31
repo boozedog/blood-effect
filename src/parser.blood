@@ -356,7 +356,7 @@ priv fn Parser.banned_global(p: Parser, name: str, span: Span) -> Option<Diagnos
     } else if name == "Reflect" || name == "Proxy" {
         .Some(diag(.UnsupportedApi, "unsupported: ${name}", "metaprogramming is not available", span))
     } else if name == "Object" {
-        .Some(diag(.UnsupportedApi, "unsupported: Object", "object literals are available in M2", span))
+        .Some(diag(.UnsupportedApi, "unsupported: Object", "Object.* helpers are not supported; use object literals", span))
     } else if name == "Array" {
         .Some(diag(.UnsupportedApi, "unsupported: Array", "array literals are available in M2", span))
     } else if name == "console" {
@@ -541,8 +541,11 @@ priv fn Parser.finish_statement(mut p: Parser, end_span: Span) -> Result<(), Dia
 }
 
 priv fn Parser.namespace_misuse(p: Parser, base: Token, name: str) -> Diagnostic {
-    let has_member = p.at(1).kind == TokenKind.Dot && p.at(2).kind == TokenKind.Ident
-    let member = if has_member { p.text_of(p.at(2)) } else { "" }
+    let member_tok = p.at(2)
+    let member_is_ident = member_tok.kind == TokenKind.Ident
+        || (member_tok.kind == TokenKind.RejectedKeyword && p.word_at(2, "catch"))
+    let has_member = p.at(1).kind == TokenKind.Dot && member_is_ident
+    let member = if has_member { p.text_of(member_tok) } else { "" }
     let span = if has_member { base.span.merge(p.at(2).span) } else { base.span }
     if name == "Effect" {
         if has_member {
@@ -573,7 +576,7 @@ priv fn Parser.namespace_misuse(p: Parser, base: Token, name: str) -> Diagnostic
         diag(
             .UnsupportedApi,
             "unsupported API: ${api}",
-            "use yield* Clock.now inside Effect.gen",
+            "use yield* Clock.now or Clock.currentTimeMillis inside Effect.gen",
             span,
         )
     } else if name == "Ref" {
@@ -589,7 +592,7 @@ priv fn Parser.namespace_misuse(p: Parser, base: Token, name: str) -> Diagnostic
         diag(
             .UnsupportedApi,
             "unsupported API: ${api}",
-            "use yield* Fiber.fork/join/interrupt inside Effect.gen",
+            "use yield* Fiber.fork/join/interrupt or Effect.forkChild inside Effect.gen",
             span,
         )
     } else if name == "Schedule" {
@@ -2633,7 +2636,12 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             ))
         }
         p.advance()
-        let mtok = p.expect_ident("Effect member name")?
+        let mtok = p.at(0)
+        if mtok.kind == TokenKind.RejectedKeyword && p.word_at(0, "catch") {
+            mtok = p.advance()
+        } else {
+            mtok = p.expect_ident("Effect member name")?
+        }
         let member = p.text_of(mtok)
         let api_span = base.span.merge(mtok.span)
         if !p.imported_effect {
@@ -2740,6 +2748,25 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
                 second_effect: 0
             }
             return .Ok(p.push_effect(effect))
+        } else if member == "forkChild" {
+            let parsed = p.parse_single_effect_call("Effect.forkChild")?
+            let effect = EffectExpr {
+                kind: EffectKind.FiberFork
+                span: api_span.merge(parsed.1)
+                expr: 0
+                start: 0
+                len: 0
+                name_idx: 0
+                tool_idx: std.u32.MAX
+                first_effect: parsed.0
+                second_kind: .None
+                second_idx: 0
+                concurrency_expr: 0
+                has_concurrency: false
+                expr2: 0
+                second_effect: 0
+            }
+            return .Ok(p.push_effect(effect))
         } else if member == "succeed" || member == "fail" {
             let lp_tok = p.at(0)
             if lp_tok.kind != TokenKind.LParen {
@@ -2802,7 +2829,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             return p.parse_combinator_effect(base, member, .FlatMap, true)
         } else if member == "andThen" {
             return p.parse_combinator_effect(base, member, .AndThen, true)
-        } else if member == "catchAll" {
+        } else if member == "catchAll" || member == "catch" {
             return p.parse_combinator_effect(base, member, .CatchAll, true)
         } else if member == "orElse" {
             return p.parse_combinator_effect(base, member, .OrElse, true)
@@ -3204,7 +3231,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             return .Err(diag(
                 .UnsupportedApi,
                 "unsupported Effect API: Effect.${member}",
-                "allowed Effect APIs: gen, succeed, fail, map, flatMap, andThen, catchAll, orElse, all, forEach, race, timeout, sleep, retry, repeat",
+                "allowed Effect APIs: gen, succeed, fail, map, flatMap, andThen, catch/catchAll, orElse, forkChild, all, forEach, race, timeout, sleep, retry, repeat",
                 api_span,
             ))
         }
@@ -3288,7 +3315,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             return .Err(diag(
                 .Syntax,
                 "expected '.' after Clock",
-                "use Clock.now",
+                "use Clock.now or Clock.currentTimeMillis",
                 dot.span,
             ))
         }
@@ -3296,11 +3323,11 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
         let mtok = p.expect_ident("Clock member name")?
         let member = p.text_of(mtok)
         let api_span = base.span.merge(mtok.span)
-        if member != "now" {
+        if member != "now" && member != "currentTimeMillis" {
             return .Err(diag(
                 .UnsupportedApi,
                 "unsupported Clock API: Clock.${member}",
-                "allowed Clock API in M1: now",
+                "allowed Clock APIs: now, currentTimeMillis",
                 api_span,
             ))
         }
@@ -3308,7 +3335,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             return .Err(diag(
                 .UnsupportedApi,
                 "entry must be an Effect expression",
-                "wrap service calls in Effect.gen(function* () { yield* Clock.now })",
+                "wrap service calls in Effect.gen(function* () { yield* Clock.${member} })",
                 api_span,
             ))
         }
@@ -3324,8 +3351,8 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
         if call.kind == TokenKind.LParen {
             return .Err(diag(
                 .Syntax,
-                "Clock.now is a property, not a call",
-                "use yield* Clock.now",
+                "Clock.${member} is a property, not a call",
+                "use yield* Clock.${member}",
                 call.span,
             ))
         }
@@ -3547,7 +3574,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             return .Err(diag(
                 .Syntax,
                 "expected '.' after Fiber",
-                "use Fiber.fork, Fiber.join, or Fiber.interrupt",
+                "use Fiber.fork, Fiber.join, Fiber.interrupt, or Effect.forkChild",
                 dot.span,
             ))
         }
@@ -4940,6 +4967,17 @@ Effect.gen(function* () { const x = Math.abs(1) })"#
         }
         .Ok(_) => assert false
     }
+    let object_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { const x = Object.entries({ a: 1 }) })"#
+    match check_m1(object_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported: Object"
+            assert d.hint.contains("object literals")
+            assert !d.hint.contains("available in M2")
+        }
+        .Ok(_) => assert false
+    }
 }
 
 test "rejects unknown and duplicate registry entries" {
@@ -5348,6 +5386,119 @@ Effect.gen(function* () {
             assert block_callbacks == 3
         }
         .Err(_) => assert false
+    }
+}
+
+test "supports upstream Effect 4.2 native aliases" {
+    let catch_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const recovered = yield* Effect.catch(
+        Effect.fail("boom"),
+        (e) => Effect.succeed("caught:" + e)
+    )
+    return recovered
+})"#
+    match check_m1(catch_src, [], []) {
+        .Ok(ast) => {
+            assert ast.entry_effect.kind == EffectKind.Gen
+            let catch_count: u32 = 0
+            for e in ast.effects {
+                if e.kind == EffectKind.CatchAll {
+                    catch_count += 1
+                }
+            }
+            assert catch_count == 1
+        }
+        .Err(_) => assert false
+    }
+    let catch_entry_src = r#"import { Effect } from "effect"
+Effect.catch(Effect.fail("x"), (e) => Effect.succeed(e))"#
+    match check_m1(catch_entry_src, [], []) {
+        .Ok(ast) => assert ast.entry_effect.kind == EffectKind.CatchAll
+        .Err(_) => assert false
+    }
+    let fork_src = r#"import { Effect, Fiber } from "effect"
+Effect.gen(function* () {
+    const f = yield* Effect.forkChild(Effect.succeed(1))
+    return yield* Fiber.join(f)
+})"#
+    match check_m1(fork_src, [], []) {
+        .Ok(ast) => {
+            let fork_count: u32 = 0
+            for e in ast.effects {
+                if e.kind == EffectKind.FiberFork {
+                    fork_count += 1
+                }
+            }
+            assert fork_count == 1
+        }
+        .Err(_) => assert false
+    }
+    let clock_src = r#"import { Effect, Clock } from "effect"
+Effect.gen(function* () {
+    const started = yield* Clock.currentTimeMillis
+    return started
+})"#
+    match check_m1(clock_src, ["Clock.now"], []) {
+        .Ok(ast) => {
+            let clock_count: u32 = 0
+            for e in ast.effects {
+                if e.kind == EffectKind.ClockNow {
+                    clock_count += 1
+                }
+            }
+            assert clock_count == 1
+        }
+        .Err(_) => assert false
+    }
+    let clock_denied = r#"import { Effect, Clock } from "effect"
+Effect.gen(function* () { const started = yield* Clock.currentTimeMillis })"#
+    match check_m1(clock_denied, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.ServiceNotAllowed
+            assert d.message == "service not allowed: Clock.now"
+        }
+        .Ok(_) => assert false
+    }
+    let clock_call = r#"import { Effect, Clock } from "effect"
+Effect.gen(function* () { yield* Clock.currentTimeMillis() })"#
+    match check_m1(clock_call, ["Clock.now"], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message == "Clock.currentTimeMillis is a property, not a call"
+            assert d.hint == "use yield* Clock.currentTimeMillis"
+        }
+        .Ok(_) => assert false
+    }
+    let bad_catch = r#"import { Effect } from "effect"
+Effect.catch(Effect.fail("x"), 1)"#
+    match check_m1(bad_catch, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message == "expected arrow callback for Effect.catch"
+        }
+        .Ok(_) => assert false
+    }
+    let try_catch = r#"import { Effect } from "effect"
+Effect.gen(function* () { try { } catch (e) { } })"#
+    match check_m1(try_catch, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "unsupported: try/catch"
+        }
+        .Ok(_) => assert false
+    }
+    let unyielded_catch = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const x = Effect.catch(Effect.fail("x"), (e) => Effect.succeed(e))
+})"#
+    match check_m1(unyielded_catch, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported API: Effect.catch"
+            assert d.hint == "Effect expressions must be the program entry or yielded with yield*"
+        }
+        .Ok(_) => assert false
     }
 }
 

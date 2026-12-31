@@ -264,6 +264,9 @@ function __entry(name, argsValue) {
 }
 
 function makeEffectShimSource(effectEntryUrl) {
+  // Native upstream aliases (Effect.catch, Effect.forkChild,
+  // Clock.currentTimeMillis) pass through via the spreads below; overrides map
+  // legacy blood-effect subset spellings used by existing fixtures.
   return `
 import * as E from ${JSON.stringify(effectEntryUrl)};
 const isCatchableSchemaDefect = (defect) => E.Schema.isSchemaError(defect) || defect instanceof SyntaxError;

@@ -3463,6 +3463,48 @@ Effect.gen(function* () {
     }
 }
 
+test "upstream Effect 4.2 aliases catch forkChild and currentTimeMillis execute" {
+    let catch_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const caught = yield* Effect.catch(
+        Effect.fail("boom"),
+        (e) => Effect.succeed("caught:" + e)
+    )
+    const kept = yield* Effect.catch(
+        Effect.succeed("ok"),
+        (e) => Effect.succeed("no")
+    )
+    return caught + "/" + kept
+})"#
+    match run_m1_source(catch_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("caught:boom/ok")
+        }
+        _ => assert false
+    }
+    let fork_src = r#"import { Effect, Fiber } from "effect"
+Effect.gen(function* () {
+    const f = yield* Effect.forkChild(Effect.succeed(21))
+    const a = yield* Fiber.join(f)
+    return a + a
+})"#
+    match run_m1_source(fork_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(_), status: .Done { value: .Int { value }, .. } } => assert value == 42
+        _ => assert false
+    }
+    let clock_src = r#"import { Effect, Clock } from "effect"
+Effect.gen(function* () {
+    const started = yield* Clock.currentTimeMillis
+    yield* Effect.sleep(5)
+    const finished = yield* Clock.currentTimeMillis
+    return finished - started
+})"#
+    match run_m1_source(clock_src, ["Clock.now"], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(_), status: .Done { value: .Int { value }, .. } } => assert value == 5
+        _ => assert false
+    }
+}
+
 test "M3 Fiber self join and self interrupt fail cleanly" {
     let pool: Vec<Value> = Vec.new()
     pool.push(Value.Fiber { idx: 0 })
