@@ -52,3 +52,10 @@ jobs:
         run: node js/fuzz.mjs --seed 1 --iters 500
       - name: Run differential fixture suite
         run: node js/diff-effect4.mjs --blood-only
+      - name: Install pinned upstream Effect 4.2.2
+        run: |
+          mkdir -p "$RUNNER_TEMP/effect4-diff"
+          printf '{"private":true,"type":"module"}\n' > "$RUNNER_TEMP/effect4-diff/package.json"
+          npm --prefix "$RUNNER_TEMP/effect4-diff" install --no-audit --no-fund --save-exact effect@4.2.2
+      - name: Run full differential fixture suite against upstream Effect 4.2.2
+        run: EFFECT_NODE_MODULES="$RUNNER_TEMP/effect4-diff/node_modules" node js/diff-effect4.mjs --require-real

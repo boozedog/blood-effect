@@ -22,6 +22,7 @@ const wasmPath = process.env.BLOOD_EFFECT_WASM ?? path.join(repoRoot, "target", 
 const manifestPath = path.join(repoRoot, "fixtures", "manifest.json");
 const args = new Set(process.argv.slice(2));
 const bloodOnly = args.has("--blood-only");
+const requireReal = args.has("--require-real");
 
 const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
 const wasmBytes = readFileSync(wasmPath);
@@ -180,9 +181,10 @@ function findNodeModules() {
   if (process.env.EFFECT_NODE_MODULES) {
     candidates.push(process.env.EFFECT_NODE_MODULES);
     candidates.push(path.join(process.env.EFFECT_NODE_MODULES, "node_modules"));
+  } else {
+    candidates.push("/tmp/blood-effect-m4/node_modules");
+    candidates.push("/tmp/blood-effect-m4");
   }
-  candidates.push("/tmp/blood-effect-m4/node_modules");
-  candidates.push("/tmp/blood-effect-m4");
   for (const candidate of candidates) {
     const effectPkg = path.join(candidate, "effect", "package.json");
     if (existsSync(effectPkg)) {
@@ -264,9 +266,23 @@ function __entry(name, argsValue) {
 function makeEffectShimSource(effectEntryUrl) {
   return `
 import * as E from ${JSON.stringify(effectEntryUrl)};
+const isCatchableSchemaDefect = (defect) => E.Schema.isSchemaError(defect) || defect instanceof SyntaxError;
 export const Effect = {
   ...E.Effect,
-  catchAll: (self, handler) => E.Effect.catch(self, handler),
+  catchAll: (self, handler) => E.Effect.catchCause(self, (cause) => {
+    const reasons = cause.reasons ?? [];
+    const hasUnhandledReason = reasons.some((reason) => {
+      if (reason._tag === "Fail") return false;
+      if (reason._tag === "Die") return !isCatchableSchemaDefect(reason.defect);
+      return true;
+    });
+    if (hasUnhandledReason) return E.Effect.failCause(cause);
+    const failed = reasons.find((reason) => reason._tag === "Fail");
+    if (failed) return handler(failed.error);
+    const defect = reasons.find((reason) => reason._tag === "Die");
+    if (defect) return handler(defect.defect);
+    return E.Effect.failCause(cause);
+  }),
   orElse: (self, thunk) => E.Effect.catch(self, () => thunk()),
 };
 export const Fiber = {
@@ -409,8 +425,14 @@ if (!bloodOnly) {
   console.log("Real Effect 4 differential:");
   const realContext = await setupRealEffect();
   if (realContext === null) {
-    console.log("  SKIP: real `effect` package not found in EFFECT_NODE_MODULES or /tmp/blood-effect-m4/node_modules");
-    console.log("        install with: npm install --prefix /tmp/blood-effect-m4 effect@4.2.2");
+    if (process.env.EFFECT_NODE_MODULES || requireReal) {
+      realMismatches += 1;
+      console.log("  ERROR: real `effect` package not found in EFFECT_NODE_MODULES or --require-real path");
+      console.log("         install with: npm install --prefix /tmp/blood-effect-m4 effect@4.2.2");
+    } else {
+      console.log("  SKIP: real `effect` package not found in EFFECT_NODE_MODULES or /tmp/blood-effect-m4/node_modules");
+      console.log("        install with: npm install --prefix /tmp/blood-effect-m4 effect@4.2.2");
+    }
   } else {
     console.log(`  effect package: ${realContext.effectVersion} (${realContext.nodeModules})`);
     for (const fixture of manifest.fixtures) {

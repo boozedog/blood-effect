@@ -746,7 +746,10 @@ divergences. Full differential mode shims the names below in
 
 **API names and signatures**
 
-- `Effect.catchAll` maps to upstream `Effect.catch`; `Effect.orElse` maps to
+- `Effect.catchAll` maps to upstream `Effect.catch` in a single `catchCause`
+  pass; the differential shim additionally treats `SchemaError` and
+  `SyntaxError` defects thrown by `Schema.decode` as catchable runtime errors,
+  while unrelated JS defects still fail loudly. `Effect.orElse` maps to
   `Effect.catch`.
 - `Fiber.fork` maps to `Effect.forkChild`.
 - `Clock.now` maps to `Clock.currentTimeMillis`.
@@ -766,8 +769,15 @@ divergences. Full differential mode shims the names below in
 - `.length` counts Unicode scalar values; JavaScript counts UTF-16 code units.
 - Float `ToString` uses shortest scientific notation past 16 digits
   (`9.223372036854776e18` vs JavaScript `9223372036854776000`).
-- `Schema.Int` accepts strict integer JSON syntax only and rejects float tokens
-  such as `1.0` and `1e2`; struct decoding rejects excess fields.
+- `Effect.retry`/`Effect.repeat` validate schedules eagerly, including before
+  the first attempt even when the effect succeeds; invalid schedules fail with
+  catchable `TypeError`. Upstream Effect 4.2 does not report an invalid
+  schedule when the effect succeeds on the first try.
+- `Schema.Int` accepts strict integer JSON syntax covering the full signed
+  64-bit range and rejects float tokens such as `1.0` and `1e2`; struct
+  decoding rejects excess and duplicate keys. Upstream Effect 4.2 decodes JSON
+  through JavaScript `Number`, accepts `1.0`/`1e2`, ignores excess properties
+  and duplicate keys, and limits `Schema.Int` to `Number.MAX_SAFE_INTEGER`.
 
 ## 8. Blood 0.0.28 Implementation Notes
 
