@@ -2,12 +2,13 @@
 // Zero-dependency Blood-only benchmark smoke for CI.
 //
 // Mirrors the blood-effect workloads in js/bench.mjs without quickjs-emscripten:
-//   1. Cold-start instantiate + compile + run Effect.succeed(42)
-//   2. Pure codemode snippet (200 items, filter/map/slice)
-//   3. Concurrent host tool fanout (16 items, concurrency 4, 1ms async mock)
-//   4. Fiber spawn/join + Ref.update (20 and 50 fibers) + Wasm memory growth
-//   5. Schedule.recurs(3) + Effect.retry
-//   6. Schema.Struct JSON decode
+//   1. Cold-start compile + run Effect.succeed(42)
+//   2. Cold-instance startup from a cached WebAssembly.Module + compile + run
+//   3. Pure codemode snippet (200 items, filter/map/slice)
+//   4. Concurrent host tool fanout (16 items, concurrency 4, 1ms async mock)
+//   5. Fiber spawn/join + Ref.update (20 and 50 fibers) + Wasm memory growth
+//   6. Schedule.recurs(3) + Effect.retry
+//   7. Schema.Struct JSON decode
 //
 // Timings are compared informally against docs/bench-baseline.json (report-only;
 // shared CI runners are noisy). Exits non-zero only when a workload fails to
@@ -22,7 +23,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
-import { loadBloodEffect } from "./blood-effect.ts";
+import { compileBloodEffect, loadBloodEffect } from "./blood-effect.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
@@ -85,6 +86,7 @@ function buildPlan(options) {
   };
   return {
     cold: scenario(7, 1),
+    coldInstance: scenario(7, 1),
     codemode: scenario(21, 3),
     fanout: scenario(15, 2),
     fibers20: scenario(15, 2),
@@ -152,8 +154,7 @@ async function measureTiming(label, plan, fn, expect) {
 // Blood runtime helpers
 // ---------------------------------------------------------------------------
 
-async function bloodColdRun(bytes, source) {
-  const client = await loadBloodEffect(bytes);
+async function bloodRunClient(client, source) {
   const compiled = client.compile(source, {});
   if (compiled.ok === false) {
     throw new Error(`blood compile failed: ${JSON.stringify(compiled.error)}`);
@@ -167,6 +168,16 @@ async function bloodColdRun(bytes, source) {
   } finally {
     client.drop(compiled.handle);
   }
+}
+
+async function bloodColdRun(bytes, source) {
+  const client = await loadBloodEffect(bytes);
+  return bloodRunClient(client, source);
+}
+
+async function bloodColdInstanceRun(compiled, source) {
+  const client = await compiled.instantiate();
+  return bloodRunClient(client, source);
 }
 
 async function bloodWarmRun(client, source, options = {}) {
@@ -340,7 +351,7 @@ function buildMarkdown(context) {
   lines.push(`- Wasm: \`${wasmLabel}\` (${formatInt(wasmBytes)} bytes)`);
   lines.push(`- Node: \`${process.version}\``);
   lines.push(
-    `- Runs: cold ${plan.cold.runs}, codemode ${plan.codemode.runs}, fanout ${plan.fanout.runs}, fibers-20 ${plan.fibers20.runs}, fibers-50 ${plan.fibers50.runs}, retry ${plan.retry.runs}, schema ${plan.schema.runs}`,
+    `- Runs: cold ${plan.cold.runs}, cold-instance ${plan.coldInstance.runs}, codemode ${plan.codemode.runs}, fanout ${plan.fanout.runs}, fibers-20 ${plan.fibers20.runs}, fibers-50 ${plan.fibers50.runs}, retry ${plan.retry.runs}, schema ${plan.schema.runs}`,
   );
   lines.push("");
   lines.push("| Benchmark | Median ms | P95 ms | Baseline median ms | Delta |");
@@ -440,7 +451,8 @@ async function main() {
 
   const platformKey = `${os.platform()}-${os.arch()}`;
   const wasmLabel = displayPath(wasmPath);
-  const warm = await loadBloodEffect(bloodBytes);
+  const compiledEffect = await compileBloodEffect(bloodBytes);
+  const warm = await compiledEffect.instantiate();
   const results = [];
 
   const coldLabel = "Cold-start compile + run Effect.succeed(42)";
@@ -451,6 +463,15 @@ async function main() {
     42,
   );
   results.push(timingResult("cold_start_ms", coldLabel, cold, baselineMetrics));
+
+  const coldInstanceLabel = "Cold-instance startup + compile + run Effect.succeed(42) (cached Module)";
+  const coldInstance = await measureTiming(
+    coldInstanceLabel,
+    plan.coldInstance,
+    () => bloodColdInstanceRun(compiledEffect, succeed42Source),
+    42,
+  );
+  results.push(timingResult("cold_instance_ms", coldInstanceLabel, coldInstance, baselineMetrics));
 
   const codemodeLabel = "Pure codemode snippet (200 items, filter/map/slice)";
   const codemode = await measureTiming(

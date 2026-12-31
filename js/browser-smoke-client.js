@@ -1,7 +1,7 @@
 // Browser-side smoke checks for js/blood-effect.ts and the Wasm cdylib.
 // Served under a strict CSP by js/browser-smoke.mjs.
 
-import { loadBloodEffect } from "/blood-effect.js";
+import { compileBloodEffect, loadBloodEffect } from "/blood-effect.js";
 
 let assertions = 0;
 const checks = [];
@@ -150,6 +150,179 @@ async function run() {
     ["before", "after"],
     "run preserves logs across need_tools",
   );
+
+  chapter("compileBloodEffect reuses one Module with isolated instances");
+  const cached = await compileBloodEffect(wasmBytes);
+  assert(
+    cached.module instanceof WebAssembly.Module,
+    "compileBloodEffect yields a WebAssembly.Module",
+  );
+  assertEqual(
+    WebAssembly.Module.imports(cached.module).length,
+    0,
+    "compiled module has zero imports",
+  );
+  const fromCachedResponse = await compileBloodEffect(fetch("/blood_effect.wasm"));
+  assert(
+    fromCachedResponse.module instanceof WebAssembly.Module,
+    "compileBloodEffect accepts a Response",
+  );
+  const cachedA = await cached.instantiate();
+  const cachedB = await cached.instantiate();
+  assert(cachedA !== cachedB, "cached instantiate returns a fresh client");
+  assertEqual(cachedA.abiVersion(), 1, "cached client A ABI version is 1");
+  assertEqual(cachedB.abiVersion(), 1, "cached client B ABI version is 1");
+  const cachedCompiledA = cachedA.compile(mainSource, {
+    services: ["Console.log", "Clock.now"],
+    tools: ["search"],
+  });
+  const cachedCompiledB = cachedB.compile(mainSource, {
+    services: ["Console.log", "Clock.now"],
+    tools: ["search"],
+  });
+  assertEqual(cachedCompiledA.ok, true, "cached client A compile succeeds");
+  assertEqual(cachedCompiledB.ok, true, "cached client B compile succeeds");
+  const cachedStepA = cachedA.step(cachedCompiledA.handle);
+  const cachedStepB = cachedB.step(cachedCompiledB.handle);
+  assertEqual(cachedStepA.status, "need_tools", "cached client A suspends independently");
+  assertEqual(cachedStepB.status, "need_tools", "cached client B suspends independently");
+  assertDeepEqual(cachedStepA.logs, ["before"], "cached client A logs are isolated");
+  assertDeepEqual(cachedStepB.logs, ["before"], "cached client B logs are isolated");
+  const cachedResumeA = cachedA.resume(cachedCompiledA.handle, [
+    { call_id: cachedStepA.batch[0].call_id, ok: true, value: "a" },
+  ]);
+  const cachedResumeB = cachedB.resume(cachedCompiledB.handle, [
+    { call_id: cachedStepB.batch[0].call_id, ok: true, value: "b" },
+  ]);
+  assertEqual(cachedResumeA.status, "done", "cached client A resumes to done");
+  assertEqual(cachedResumeB.status, "done", "cached client B resumes to done");
+  assertDeepEqual(cachedResumeA.logs, ["after"], "cached client A resume logs");
+  assertDeepEqual(cachedResumeB.logs, ["after"], "cached client B resume logs");
+  assertEqual(cachedA.drop(cachedCompiledA.handle).ok, true, "cached client A drop succeeds");
+  const cachedBAfterADrop = await cachedB.run(succeedSource);
+  assertEqual(cachedBAfterADrop.status, "done", "cached client B works after A drops");
+  assertEqual(cachedBAfterADrop.value, 1, "cached client B isolated value");
+
+  chapter("AbortSignal cancellation and listener cleanup");
+  const abortSucceedSource = `import { Effect } from "effect"
+Effect.succeed(1)`;
+  const preAborted = new AbortController();
+  preAborted.abort("pre-aborted-browser");
+  let preAbortedCalls = 0;
+  let preAbortedRejection;
+  try {
+    await cachedA.run(mainSource, {
+      services: ["Console.log", "Clock.now"],
+      tools: ["search"],
+      handlers: {
+        search: () => {
+          preAbortedCalls += 1;
+          return "should-not-run";
+        },
+      },
+      signal: preAborted.signal,
+    });
+  } catch (error) {
+    preAbortedRejection = error;
+  }
+  assertEqual(
+    preAbortedRejection,
+    "pre-aborted-browser",
+    "pre-aborted browser run rejects with signal.reason",
+  );
+  assertEqual(preAbortedCalls, 0, "pre-aborted browser run does not invoke handlers");
+  const afterPreAbort = await cachedA.run(abortSucceedSource);
+  assertEqual(afterPreAbort.status, "done", "browser client usable after pre-aborted run");
+  assertEqual(afterPreAbort.value, 1, "browser post-pre-abort run value");
+
+  const unhandledBrowser = [];
+  const onBrowserUnhandled = (event) => {
+    unhandledBrowser.push(event.reason);
+    event.preventDefault();
+  };
+  window.addEventListener("unhandledrejection", onBrowserUnhandled);
+  try {
+    const stalledController = new AbortController();
+    let stalledCalls = 0;
+    const stalledStart = Date.now();
+    const stalledRun = cachedA.run(mainSource, {
+      services: ["Console.log", "Clock.now"],
+      tools: ["search"],
+      handlers: {
+        search: () => {
+          stalledCalls += 1;
+          return new Promise(() => {});
+        },
+      },
+      signal: stalledController.signal,
+    });
+    setTimeout(() => stalledController.abort("stalled-browser-tool"), 5);
+    let stalledReason;
+    try {
+      await stalledRun;
+    } catch (error) {
+      stalledReason = error;
+    }
+    assertEqual(stalledReason, "stalled-browser-tool", "stalled browser handler rejects with reason");
+    assertEqual(stalledCalls, 1, "stalled browser handler invoked once before abort");
+    assert(Date.now() - stalledStart < 1000, "stalled browser handler abort returns promptly");
+    const afterStalled = await cachedA.run(abortSucceedSource);
+    assertEqual(afterStalled.status, "done", "browser client usable after aborted tool batch");
+    assertEqual(afterStalled.value, 1, "browser post-stalled-abort value");
+
+    const lateRejectController = new AbortController();
+    const lateRejectRun = cachedA.run(mainSource, {
+      services: ["Console.log", "Clock.now"],
+      tools: ["search"],
+      handlers: {
+        search: () =>
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("late browser handler failure")), 20),
+          ),
+      },
+      signal: lateRejectController.signal,
+    });
+    setTimeout(() => lateRejectController.abort("late-browser-abort"), 2);
+    let lateRejectReason;
+    try {
+      await lateRejectRun;
+    } catch (error) {
+      lateRejectReason = error;
+    }
+    assertEqual(lateRejectReason, "late-browser-abort", "late-reject browser handler aborts promptly");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assertEqual(
+      unhandledBrowser.length,
+      0,
+      "aborted browser tool batch produced no unhandled rejections",
+    );
+  } finally {
+    window.removeEventListener("unhandledrejection", onBrowserUnhandled);
+  }
+
+  const cleanController = new AbortController();
+  let addedListeners = 0;
+  let removedListeners = 0;
+  const rawAdd = cleanController.signal.addEventListener.bind(cleanController.signal);
+  const rawRemove = cleanController.signal.removeEventListener.bind(cleanController.signal);
+  cleanController.signal.addEventListener = (type, listener, options) => {
+    if (type === "abort") addedListeners += 1;
+    return rawAdd(type, listener, options);
+  };
+  cleanController.signal.removeEventListener = (type, listener, options) => {
+    if (type === "abort") removedListeners += 1;
+    return rawRemove(type, listener, options);
+  };
+  const cleanRun = await cachedA.run(mainSource, {
+    services: ["Console.log", "Clock.now"],
+    tools: ["search"],
+    handlers: { search: () => "ok" },
+    signal: cleanController.signal,
+  });
+  assertEqual(cleanRun.status, "done", "non-aborted browser signal run completes");
+  assertEqual(cleanRun.value, 7, "non-aborted browser signal run value");
+  assertEqual(addedListeners, 1, "non-aborted browser signal attaches one abort listener");
+  assertEqual(removedListeners, 1, "non-aborted browser signal removes abort listener");
 
   chapter("repeated fresh instantiation stays stable");
   for (let i = 0; i < 5; i += 1) {
