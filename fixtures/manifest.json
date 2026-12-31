@@ -2,7 +2,7 @@
   "version": 1,
   "description": "Differential Effect 4 fixture corpus for blood-effect. Positive fixtures use only the supported Effect 4 subset; reject fixtures assert compile-time diagnostics.",
   "effect4_compat": {
-    "note": "Full differential mode maps the historical Effect 4 subset API used by blood-effect onto the installed Effect 4 release through a thin ESM shim.",
+    "note": "Full differential mode maps the historical Effect 4 subset API used by blood-effect onto the installed Effect 4 release through a thin ESM shim. Upstream Effect 4.2 spellings Effect.catch, Effect.forkChild, and Clock.currentTimeMillis are native allow-listed aliases and pass through to real Effect without shimming.",
     "mappings": [
       "Effect.catchAll(effect, handler) -> single Effect.catchCause pass catching typed failures plus SchemaError/SyntaxError defects from Schema.decode; unrelated JS defects fail loudly",
       "Effect.orElse(effect, thunk) -> Effect.catch(effect, () => thunk())",
@@ -172,6 +172,29 @@
         ],
         "logs": []
       }
+    },
+    {
+      "name": "effect42_native_aliases",
+      "path": "fixtures/effect4/effect42_native_aliases.ts",
+      "registry": {
+        "services": [
+          "Clock.now"
+        ],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": [
+          "caught:boom",
+          "ok",
+          21,
+          true,
+          true
+        ],
+        "logs": []
+      },
+      "diff_note": "Virtual Clock.currentTimeMillis starts at 0 and advances to 5 after Effect.sleep(5); real Effect reports wall-clock epoch milliseconds. The fixture compares deterministically for non-negativity and monotonic ordering instead of exact timestamps."
     },
     {
       "name": "data_literals_for_of",
