@@ -1209,6 +1209,39 @@ Effect.catchAll(Effect.gen(function* () {
     }
 }
 
+test "repeat with extreme limits stops on fuel without unbounded memory" {
+    let src = r#"import { Effect, Ref, Schedule } from "effect"
+
+export default Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const v = yield* Effect.repeat(Effect.gen(function* () {
+        const n = yield* Ref.update(r, (x) => x + 1)
+        return n
+    }), Schedule.recurs(999999999999999999999999999999999))
+    const count = yield* Ref.get(r)
+    return [v, count]
+})"#
+    let huge = Limits {
+        fuel: std.u64.MAX
+        max_memory_bytes: std.u64.MAX
+        max_fibers: std.u32.MAX
+        max_tool_calls: 500
+        max_output_bytes: std.u64.MAX
+        max_call_depth: 262_144
+    }
+    match run_m1_source(src, [], [], huge) {
+        M1Outcome { vm: .Some(vm), status: .LimitExceeded { limit, .. } } => {
+            assert limit == LimitKind.Fuel
+            assert vm.limits.fuel == 10_000_000
+            assert vm.limits.max_memory_bytes == 16_777_216
+            assert vm.limits.max_output_bytes == 65_536
+            assert vm.limits.max_fibers == 64
+            assert vm.memory_bytes < 65_536
+        }
+        _ => assert false
+    }
+}
+
 test "parser rejects premature local use duplicate callback param and deep nesting" {
     let self_ref = r#"import { Effect } from "effect"
 Effect.gen(function* () {

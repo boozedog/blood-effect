@@ -6590,8 +6590,26 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
             logs: take_logs(mut vm)
         }
     }
-    vm.limits = limits
-    vm.fuel_remaining = limits.fuel
+    // Host-supplied limits can exceed wasm32 addressable memory or practical
+    // run time. Clamp the cumulative budgets to the safe default ceilings so
+    // extreme values still fail cleanly with `limit_exceeded` instead of
+    // exhausting the Wasm allocator or running unbounded.
+    let ceilings = Limits.default_limits()
+    let bounded = limits
+    if bounded.fuel > ceilings.fuel {
+        bounded.fuel = ceilings.fuel
+    }
+    if bounded.max_memory_bytes > ceilings.max_memory_bytes {
+        bounded.max_memory_bytes = ceilings.max_memory_bytes
+    }
+    if bounded.max_output_bytes > ceilings.max_output_bytes {
+        bounded.max_output_bytes = ceilings.max_output_bytes
+    }
+    if bounded.max_fibers > ceilings.max_fibers {
+        bounded.max_fibers = ceilings.max_fibers
+    }
+    vm.limits = bounded
+    vm.fuel_remaining = bounded.fuel
     match verify_program(vm.program) {
         .Err(d) => {
             vm.state = VmState.Rejected
@@ -6599,10 +6617,10 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
         }
         .Ok(_) => {}
     }
-    if limits.max_fibers == 0 {
+    if bounded.max_fibers == 0 {
         return limit_status(mut vm, .Fibers)
     }
-    if limits.max_call_depth == 0 {
+    if bounded.max_call_depth == 0 {
         return limit_status(mut vm, .CallDepth)
     }
     let root_regs = match vm.program.functions.get_cloned(0) {
