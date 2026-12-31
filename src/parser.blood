@@ -278,13 +278,13 @@ priv fn Parser.unsupported_token(p: Parser, tok: Token) -> Diagnostic {
         } else if word == "do" {
             diag(.UnsupportedSyntax, "unsupported: do..while", "use for..of or Effect.forEach", tok.span)
         } else if word == "for" {
-            diag(.UnsupportedSyntax, "unsupported: for", "for..of is available in M2; use Effect.forEach (M2)", tok.span)
+            diag(.UnsupportedSyntax, "unsupported: for", "use for..of or Effect.forEach", tok.span)
         } else if word == "switch" || word == "case" {
             diag(.UnsupportedSyntax, "unsupported: switch", "use if/else", tok.span)
         } else if word == "try" || word == "catch" {
-            diag(.UnsupportedSyntax, "unsupported: try/catch", "use Effect.catchAll or Effect.orElse (M2)", tok.span)
+            diag(.UnsupportedSyntax, "unsupported: try/catch", "use Effect.catchAll or Effect.orElse", tok.span)
         } else if word == "finally" {
-            diag(.UnsupportedSyntax, "unsupported: finally", "use Effect.catchAll or Effect.orElse (M2)", tok.span)
+            diag(.UnsupportedSyntax, "unsupported: finally", "use Effect.catchAll or Effect.orElse", tok.span)
         } else if word == "throw" {
             diag(.UnsupportedSyntax, "unsupported: throw", "use Effect.fail(expr)", tok.span)
         } else if word == "var" {
@@ -300,7 +300,7 @@ priv fn Parser.unsupported_token(p: Parser, tok: Token) -> Diagnostic {
         } else if word == "typeof" || word == "instanceof" || word == "in" || word == "delete" || word == "void" {
             diag(.UnsupportedSyntax, "unsupported: ${word}", "M1 supports only numeric, comparison, and boolean operators", tok.span)
         } else if word == "break" || word == "continue" {
-            diag(.UnsupportedSyntax, "unsupported: ${word}", "loops and break/continue are available in M2", tok.span)
+            diag(.UnsupportedSyntax, "unsupported: ${word}", "break and continue are supported inside for..of", tok.span)
         } else {
             diag(.UnsupportedSyntax, "unsupported: ${word}", "supported M1 subset: Effect.gen, Effect.succeed, Effect.fail", tok.span)
         }
@@ -1707,8 +1707,98 @@ priv fn Parser.parse_combinator_effect(
         first_effect
         second_kind
         second_idx
+        concurrency_expr: 0
+        has_concurrency: false
     }
     .Ok(p.push_effect(effect))
+}
+
+priv fn Parser.parse_concurrency_options(
+    mut p: Parser,
+) -> Result<(u32, bool, Span), Diagnostic> {
+    let open = p.at(0)
+    if open.kind != TokenKind.LBrace {
+        return .Err(diag(
+            .Syntax,
+            "expected options object",
+            "pass { concurrency: expr } as the options argument",
+            open.span,
+        ))
+    }
+    p.advance()
+    let concurrency_expr: u32 = 0
+    let has_concurrency = false
+    if p.at(0).kind != TokenKind.RBrace {
+        let more = true
+        while more {
+            let key_tok = p.at(0)
+            if key_tok.kind != TokenKind.Ident && key_tok.kind != TokenKind.Str {
+                return .Err(diag(
+                    .Syntax,
+                    "expected option name",
+                    "supported options: concurrency",
+                    key_tok.span,
+                ))
+            }
+            let key = p.text_of(key_tok)
+            p.advance()
+            if key != "concurrency" {
+                return .Err(diag(
+                    .UnsupportedApi,
+                    "unsupported option: ${key}",
+                    "supported options: concurrency",
+                    key_tok.span,
+                ))
+            }
+            if has_concurrency {
+                return .Err(diag(
+                    .Syntax,
+                    "duplicate option: concurrency",
+                    "pass concurrency once",
+                    key_tok.span,
+                ))
+            }
+            let colon = p.at(0)
+            if colon.kind != TokenKind.Colon {
+                return .Err(diag(
+                    .Syntax,
+                    "expected ':' after option name",
+                    "use { concurrency: expr }",
+                    colon.span,
+                ))
+            }
+            p.advance()
+            if p.at(0).kind == TokenKind.Comma || p.at(0).kind == TokenKind.RBrace {
+                return .Err(diag(
+                    .Syntax,
+                    "expected option value",
+                    "use { concurrency: expr }",
+                    p.at(0).span,
+                ))
+            }
+            concurrency_expr = parse_expr(mut p)?
+            has_concurrency = true
+            if p.at(0).kind == TokenKind.Comma {
+                p.advance()
+                if p.at(0).kind == TokenKind.RBrace {
+                    more = false
+                }
+            } else {
+                more = false
+            }
+        }
+    }
+    let close = p.at(0)
+    if close.kind != TokenKind.RBrace {
+        return .Err(diag(
+            .Syntax,
+            "expected '}' closing options object",
+            "use { concurrency: expr }",
+            close.span,
+        ))
+    }
+    p.advance()
+    .Ok((concurrency_expr, has_concurrency, open.span.merge(close.span)))
 }
 
 priv fn Parser.parse_args_list(mut p: Parser, callee: str) -> Result<(u32, u32, Token), Diagnostic> {
@@ -1911,6 +2001,8 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
                 first_effect: 0
                 second_kind: .None
                 second_idx: 0
+                concurrency_expr: 0
+                has_concurrency: false
             }
             return .Ok(p.push_effect(effect))
         } else if member == "succeed" || member == "fail" {
@@ -1963,6 +2055,8 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
                 first_effect: 0
                 second_kind: .None
                 second_idx: 0
+                concurrency_expr: 0
+                has_concurrency: false
             }
             return .Ok(p.push_effect(effect))
         } else if member == "map" {
@@ -1975,13 +2069,182 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             return p.parse_combinator_effect(base, member, .CatchAll, true)
         } else if member == "orElse" {
             return p.parse_combinator_effect(base, member, .OrElse, true)
-        } else if member == "all" || member == "forEach" {
-            return .Err(diag(
-                .UnsupportedApi,
-                "unsupported Effect API: Effect.${member}",
-                "Effect.${member} is available in M2",
-                api_span,
-            ))
+        } else if member == "all" {
+            let lp = p.at(0)
+            if lp.kind != TokenKind.LParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected '(' after Effect.all",
+                    "use Effect.all([effect1, effect2], { concurrency: n }?)",
+                    lp.span,
+                ))
+            }
+            p.advance()
+            let lb = p.at(0)
+            if lb.kind != TokenKind.LBracket {
+                return .Err(diag(
+                    .Syntax,
+                    "Effect.all expects an array of effects",
+                    "pass effects directly: Effect.all([effect1, effect2])",
+                    lb.span,
+                ))
+            }
+            p.advance()
+            let local_effects: Vec<u32> = Vec.new()
+            if p.at(0).kind != TokenKind.RBracket {
+                let more = true
+                while more {
+                    let item = p.parse_effect(true)?
+                    local_effects.push(item)
+                    if p.at(0).kind == TokenKind.Comma {
+                        p.advance()
+                        if p.at(0).kind == TokenKind.RBracket {
+                            more = false
+                        }
+                    } else {
+                        more = false
+                    }
+                }
+            }
+            let rb = p.expect_kind(TokenKind.RBracket, "']' closing Effect.all array")?
+            let mut_concurrency_expr: u32 = 0
+            let mut_has_concurrency = false
+            let mut_end_span = rb.span
+            if p.at(0).kind == TokenKind.Comma {
+                p.advance()
+                let opts = p.parse_concurrency_options()?
+                mut_concurrency_expr = opts.0
+                mut_has_concurrency = opts.1
+                mut_end_span = opts.2
+            }
+            let _ = mut_end_span
+            let close = p.at(0)
+            if close.kind != TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected ')' closing Effect.all(...)",
+                    "close the call with ')'",
+                    close.span,
+                ))
+            }
+            p.advance()
+            let start = p.list_items.len().to_u32()
+            for item in move local_effects {
+                p.list_items.push(item)
+            }
+            let len = p.list_items.len().to_u32() - start
+            let effect = EffectExpr {
+                kind: EffectKind.All
+                span: base.span.merge(close.span)
+                expr: 0
+                start
+                len
+                name_idx: 0
+                tool_idx: std.u32.MAX
+                first_effect: 0
+                second_kind: .None
+                second_idx: 0
+                concurrency_expr: mut_concurrency_expr
+                has_concurrency: mut_has_concurrency
+            }
+            return .Ok(p.push_effect(effect))
+        } else if member == "forEach" {
+            let lp = p.at(0)
+            if lp.kind != TokenKind.LParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected '(' after Effect.forEach",
+                    "use Effect.forEach(array, (item, index?) => effect, { concurrency: n }?)",
+                    lp.span,
+                ))
+            }
+            p.advance()
+            if p.at(0).kind == TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "Effect.forEach requires two arguments",
+                    "pass an array and a callback",
+                    p.at(0).span,
+                ))
+            }
+            let array_expr = parse_expr(mut p)?
+            let comma = p.at(0)
+            if comma.kind != TokenKind.Comma {
+                return .Err(diag(
+                    .Syntax,
+                    "Effect.forEach requires two arguments",
+                    "pass an array and a callback",
+                    comma.span,
+                ))
+            }
+            p.advance()
+            if !p.arrow_ahead() {
+                return .Err(diag(
+                    .Syntax,
+                    "expected arrow callback for Effect.forEach",
+                    "use (item) => effect or (item, index) => effect",
+                    p.at(0).span,
+                ))
+            }
+            let cb_idx = p.parse_arrow_callback(true, 2)?
+            let cb = match p.callbacks.get_cloned(cb_idx.to_u64()) {
+                .Some(c) => c
+                .None => Callback {
+                    span: api_span
+                    param_count: 0
+                    param_name_idx: std.u32.MAX
+                    param_name2_idx: std.u32.MAX
+                    body_kind: CallbackBodyKind.Expr
+                    effect_body: true
+                    expr: 0
+                    start: 0
+                    len: 0
+                }
+            }
+            if cb.param_count < 1 || cb.param_count > 2 {
+                return .Err(diag(
+                    .Syntax,
+                    "Effect.forEach callback requires one or two parameters",
+                    "use (item) => effect or (item, index) => effect",
+                    cb.span,
+                ))
+            }
+            let mut_concurrency_expr: u32 = 0
+            let mut_has_concurrency = false
+            let mut_end_span = cb.span
+            if p.at(0).kind == TokenKind.Comma {
+                p.advance()
+                let opts = p.parse_concurrency_options()?
+                mut_concurrency_expr = opts.0
+                mut_has_concurrency = opts.1
+                mut_end_span = opts.2
+            }
+            let close = p.at(0)
+            if close.kind != TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected ')' closing Effect.forEach(...)",
+                    "close the call with ')'",
+                    close.span,
+                ))
+            }
+            p.advance()
+            let _ = mut_end_span
+            let effect = EffectExpr {
+                kind: EffectKind.ForEach
+                span: base.span.merge(close.span)
+                expr: array_expr
+                start: 0
+                len: 0
+                name_idx: 0
+                tool_idx: std.u32.MAX
+                first_effect: 0
+                second_kind: .Callback
+                second_idx: cb_idx
+                concurrency_expr: mut_concurrency_expr
+                has_concurrency: mut_has_concurrency
+            }
+            return .Ok(p.push_effect(effect))
         } else if member == "race" || member == "timeout" || member == "sleep" || member == "retry" || member == "repeat" {
             return .Err(diag(
                 .UnsupportedApi,
@@ -1993,7 +2256,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             return .Err(diag(
                 .UnsupportedApi,
                 "unsupported Effect API: Effect.${member}",
-                "allowed Effect APIs: gen, succeed, fail, map, flatMap, andThen, catchAll, orElse",
+                "allowed Effect APIs: gen, succeed, fail, map, flatMap, andThen, catchAll, orElse, all, forEach",
                 api_span,
             ))
         }
@@ -2056,6 +2319,8 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             first_effect: 0
             second_kind: .None
             second_idx: 0
+            concurrency_expr: 0
+            has_concurrency: false
         }
         return .Ok(p.push_effect(effect))
     } else if base_name == "Clock" {
@@ -2125,6 +2390,8 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             first_effect: 0
             second_kind: .None
             second_idx: 0
+            concurrency_expr: 0
+            has_concurrency: false
         }
         return .Ok(p.push_effect(effect))
     }
@@ -2215,6 +2482,8 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
         first_effect: 0
         second_kind: .None
         second_idx: 0
+        concurrency_expr: 0
+        has_concurrency: false
     }
     .Ok(p.push_effect(effect))
 }
@@ -3557,9 +3826,8 @@ test "rejects milestone gated Effect and namespace APIs" {
 Effect.gen(function* () { yield* Effect.all(1) })"#
     match check_m1(all_src, [], []) {
         .Err(d) => {
-            assert d.code == DiagCode.UnsupportedApi
-            assert d.message == "unsupported Effect API: Effect.all"
-            assert d.hint == "Effect.all is available in M2"
+            assert d.code == DiagCode.Syntax
+            assert d.message == "Effect.all expects an array of effects"
         }
         .Ok(_) => assert false
     }
@@ -3567,9 +3835,8 @@ Effect.gen(function* () { yield* Effect.all(1) })"#
 Effect.gen(function* () { yield* Effect.forEach(1) })"#
     match check_m1(for_each_src, [], []) {
         .Err(d) => {
-            assert d.code == DiagCode.UnsupportedApi
-            assert d.message == "unsupported Effect API: Effect.forEach"
-            assert d.hint == "Effect.forEach is available in M2"
+            assert d.code == DiagCode.Syntax
+            assert d.message == "Effect.forEach requires two arguments"
         }
         .Ok(_) => assert false
     }

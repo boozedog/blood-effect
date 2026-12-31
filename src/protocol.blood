@@ -749,6 +749,18 @@ priv fn push_wire_value(
     push_wire_value_depth(vm, v, mut out, 0, mut budget)
 }
 
+priv fn copy_logs(logs: Vec<str>, mut dst: Vec<str>) {
+    dst.clear()
+    let i: u64 = 0
+    while i < logs.len() {
+        match logs.get_view(i) {
+            .Some(s) => dst.push(s.to_owned())
+            .None => {}
+        }
+        i += 1
+    }
+}
+
 priv fn push_logs(mut out: std.bytes.Bytes, logs: Vec<str>) {
     let n = logs.len()
     if n == 0 {
@@ -791,7 +803,7 @@ priv fn push_batch(
                 wire_put_str(mut out, budget, ",\"tool\":")?
                 wire_put_json_str(mut out, budget, req.tool)?
                 wire_put_str(mut out, budget, ",\"args\":")?
-                push_wire_value(vm, req.args, mut out)?
+                push_wire_value_depth(vm, req.args, mut out, 0, mut budget)?
                 wire_put_str(mut out, budget, "}")?
             }
             .None => {}
@@ -805,9 +817,11 @@ priv fn write_status_body(
     mut out: std.bytes.Bytes,
     vm: Vm,
     status: VmStatus,
+    mut logs_capture: Vec<str>,
 ) -> Result<(), WireError> {
     match status {
         .Done { value, logs } => {
+            copy_logs(logs, mut logs_capture)
             out.push_str("{\"v\":1,\"status\":\"done\",\"value\":")
             push_wire_value(vm, value, mut out)?
             push_logs(mut out, logs)
@@ -815,6 +829,7 @@ priv fn write_status_body(
             .Ok(())
         }
         .Failed { error, logs } => {
+            copy_logs(logs, mut logs_capture)
             out.push_str("{\"v\":1,\"status\":\"failed\",\"error\":")
             push_wire_value(vm, unwrap_error(vm, error), mut out)?
             push_logs(mut out, logs)
@@ -822,6 +837,7 @@ priv fn write_status_body(
             .Ok(())
         }
         .Rejected { error, logs } => {
+            copy_logs(logs, mut logs_capture)
             out.push_str("{\"v\":1,\"status\":\"rejected\",\"error\":")
             out.push_str(format_diagnostic_json(error))
             push_logs(mut out, logs)
@@ -829,6 +845,7 @@ priv fn write_status_body(
             .Ok(())
         }
         .LimitExceeded { limit, logs } => {
+            copy_logs(logs, mut logs_capture)
             out.push_str("{\"v\":1,\"status\":\"limit_exceeded\",\"limit\":")
             push_json_string(mut out, limit.as_str())
             push_logs(mut out, logs)
@@ -836,6 +853,7 @@ priv fn write_status_body(
             .Ok(())
         }
         .NeedTools { batch, logs } => {
+            copy_logs(logs, mut logs_capture)
             out.push_str("{\"v\":1,\"status\":\"need_tools\",\"batch\":")
             push_batch(mut out, vm, batch)?
             push_logs(mut out, logs)
@@ -845,13 +863,16 @@ priv fn write_status_body(
     }
 }
 
-priv fn write_status(mut out: std.bytes.Bytes, vm: Vm, status: VmStatus) {
-    match write_status_body(mut out, vm, status) {
+priv fn write_status(mut out: std.bytes.Bytes, mut vm: Vm, status: VmStatus) {
+    let logs_capture: Vec<str> = Vec.new()
+    match write_status_body(mut out, vm, status, mut logs_capture) {
         .Ok(_) => {}
         .Err(err) => {
             out.clear()
             match err {
                 .Depth => {
+                    vm.state = VmState.Rejected
+                    vm.clear_pending_calls()
                     out.push_str("{\"v\":1,\"status\":\"rejected\",\"error\":")
                     out.push_str(format_diagnostic_json(diag(
                         .Protocol,
@@ -859,10 +880,15 @@ priv fn write_status(mut out: std.bytes.Bytes, vm: Vm, status: VmStatus) {
                         "return a value nested at most 64 levels deep",
                         zero_span(),
                     )))
+                    push_logs(mut out, logs_capture)
                     out.push_str("}")
                 }
                 .Memory => {
-                    out.push_str("{\"v\":1,\"status\":\"limit_exceeded\",\"limit\":\"memory\"}")
+                    vm.state = VmState.LimitExceeded
+                    vm.clear_pending_calls()
+                    out.push_str("{\"v\":1,\"status\":\"limit_exceeded\",\"limit\":\"memory\"")
+                    push_logs(mut out, logs_capture)
+                    out.push_str("}")
                 }
             }
         }
@@ -1218,52 +1244,93 @@ priv fn resume_with_results(mut vm: Vm, results: Vec<ResumeResult>) -> VmStatus 
         let none: Vec<ToolResult> = Vec.new()
         return vm.resume_tools(none.view_of())
     }
-    let pending_id = match vm.pending_call {
-        .Some(pending) => pending.call_id
-        .None => {
-            let none: Vec<ToolResult> = Vec.new()
-            return vm.resume_tools(none.view_of())
-        }
+    let ids = vm.pending_call_ids()
+    if ids.len() == 0 {
+        let none: Vec<ToolResult> = Vec.new()
+        return vm.resume_tools(none.view_of())
     }
-    if results.len() != 1 {
+    if results.len() != ids.len() {
         return VmStatus.Rejected {
             error: protocol_state_diagnostic("results must contain exactly one entry per pending call")
             logs: Vec.new()
         }
     }
-    let first_call_id: u64 = 0
-    let first_ok = false
-    let first_payload: Option<WireValue> = .None
-    for r in results {
-        first_call_id = r.call_id
-        first_ok = r.ok
-        first_payload = .Some(r.payload.clone())
+    let matched: Vec<u8> = Vec.with_capacity(ids.len())
+    let mi: u64 = 0
+    while mi < ids.len() {
+        matched.push(0)
+        mi += 1
     }
-    if first_call_id != pending_id {
+    let valid = true
+    let ri: u64 = 0
+    while ri < results.len() && valid {
+        let r = match results.get_view(ri) {
+            .Some(r) => r
+            .None => {
+                return VmStatus.Rejected {
+                    error: protocol_state_diagnostic("malformed resume result")
+                    logs: Vec.new()
+                }
+            }
+        }
+        let found = false
+        let k: u64 = 0
+        while k < ids.len() {
+            let id = match ids.get_cloned(k) {
+                .Some(v) => v
+                .None => 0
+            }
+            if id == r.call_id {
+                let already = match matched.get_cloned(k) {
+                    .Some(v) => v
+                    .None => 0
+                }
+                if already != 0 {
+                    valid = false
+                } else {
+                    let mview = std.Vec.view_of_mut(mut matched)
+                    mview[k] = 1
+                    found = true
+                }
+                k = ids.len()
+            } else {
+                k += 1
+            }
+        }
+        if !found {
+            valid = false
+        }
+        ri += 1
+    }
+    if !valid {
         return VmStatus.Rejected {
-            error: protocol_state_diagnostic("result call_id does not match the pending call")
+            error: protocol_state_diagnostic("results must match every pending call_id exactly once")
             logs: Vec.new()
         }
     }
-    let payload_value = match first_payload {
-        .Some(p) => p
-        .None => {
-            return VmStatus.Rejected {
-                error: protocol_state_diagnostic("results must contain exactly one entry per pending call")
-                logs: Vec.new()
+    let tool_results: Vec<ToolResult> = Vec.with_capacity(results.len())
+    let ri2: u64 = 0
+    while ri2 < results.len() {
+        let r = match results.get_cloned(ri2) {
+            .Some(r) => r
+            .None => ResumeResult {
+                call_id: 0
+                ok: false
+                payload: WireValue { tree: WireTree { nodes: Vec.new(), item_refs: Vec.new(), entries: Vec.new() }, root: 0 }
             }
         }
-    }
-    let payload = match wire_value_to_vm(mut vm, payload_value) {
-        .Ok(v) => v
-        .Err(kind) => {
-            vm.state = VmState.LimitExceeded
-            return VmStatus.LimitExceeded { limit: kind, logs: Vec.new() }
+        let payload = match wire_value_to_vm(mut vm, r.payload) {
+            .Ok(v) => v
+            .Err(kind) => {
+                vm.state = VmState.LimitExceeded
+                vm.clear_pending_calls()
+                return VmStatus.LimitExceeded { limit: kind, logs: Vec.new() }
+            }
         }
+        tool_results.push(ToolResult { call_id: r.call_id, ok: r.ok, payload })
+        ri2 += 1
     }
-    let one: Vec<ToolResult> = Vec.new()
-    one.push(ToolResult { call_id: first_call_id, ok: first_ok, payload })
-    vm.resume_tools(one.view_of())
+    vm.resume_tools(tool_results.view_of())
 }
 
 priv fn execute_compile(mut out: std.bytes.Bytes, move req: CompileRequest) {
@@ -1301,7 +1368,7 @@ priv fn execute_step(mut out: std.bytes.Bytes, req: StepRequest) {
     let staged = std.hot.try_with_box_mut<Vm, Vec<u8>>(handle, |mut vm: Vm| -> Vec<u8> {
         let buf = std.bytes.Bytes.new()
         let status = vm.step(limits)
-        write_status(mut buf, vm, status)
+        write_status(mut buf, mut vm, status)
         buf.into_vec()
     })
     match staged {
@@ -1316,7 +1383,7 @@ priv fn execute_resume(mut out: std.bytes.Bytes, move req: ResumeRequest) {
     let staged = std.hot.try_with_box_mut<Vm, Vec<u8>>(handle, |mut vm: Vm| -> Vec<u8> {
         let buf = std.bytes.Bytes.new()
         let status = resume_with_results(mut vm, results)
-        write_status(mut buf, vm, status)
+        write_status(mut buf, mut vm, status)
         buf.into_vec()
     })
     match staged {
@@ -2013,9 +2080,98 @@ test "wire serialization rejects shared DAG values cleanly" {
     let tool_dag_step_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_dag_step)).view_of())
     assert tool_dag_step_resp.contains("\"status\":\"limit_exceeded\"")
     assert tool_dag_step_resp.contains("\"limit\":\"memory\"")
+    let tool_dag_resume = std.text.with_capacity(128)
+    tool_dag_resume.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    tool_dag_resume.push_u64(tool_dag_handle)
+    tool_dag_resume.push(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":1}]}")
+    let tool_dag_resume_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_dag_resume)).view_of())
+    assert tool_dag_resume_resp.contains("\"status\":\"rejected\"")
+    assert tool_dag_resume_resp.contains("\"code\":\"E_HANDLE_STATE\"")
     let tool_dag_drop = std.text.with_capacity(80)
     tool_dag_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
     tool_dag_drop.push_u64(tool_dag_handle)
     tool_dag_drop.push("}")
     assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_dag_drop)).view_of()).contains("\"ok\":true")
+
+    let tool_depth_compile = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nimport { take } from \"tools\"\nEffect.gen(function* () {\n    let a = 1\n    const chars = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\".split(\"\")\n    for (const ch of chars) {\n        a = [a]\n    }\n    const r = yield* take(a)\n    return r\n})","registry":{"services":[],"tools":[{"name":"take"}]}}"#
+    let tool_depth_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_depth_compile)).view_of())
+    let tool_depth_handle: u64 = 0
+    match try { tool_depth_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < tool_depth_resp.len() - 1 {
+                tool_depth_handle = tool_depth_handle * 10u64 + (tool_depth_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => {}
+    }
+    assert tool_depth_handle != 0
+    let tool_depth_step = std.text.with_capacity(80)
+    tool_depth_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    tool_depth_step.push_u64(tool_depth_handle)
+    tool_depth_step.push("}")
+    let tool_depth_step_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_depth_step)).view_of())
+    assert tool_depth_step_resp.contains("\"status\":\"rejected\"")
+    assert tool_depth_step_resp.contains("\"code\":\"E_PROTOCOL\"")
+    let tool_depth_resume = std.text.with_capacity(128)
+    tool_depth_resume.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    tool_depth_resume.push_u64(tool_depth_handle)
+    tool_depth_resume.push(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":1}]}")
+    let tool_depth_resume_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_depth_resume)).view_of())
+    assert tool_depth_resume_resp.contains("\"status\":\"rejected\"")
+    assert tool_depth_resume_resp.contains("\"code\":\"E_HANDLE_STATE\"")
+    let tool_depth_drop = std.text.with_capacity(80)
+    tool_depth_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    tool_depth_drop.push_u64(tool_depth_handle)
+    tool_depth_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_depth_drop)).view_of()).contains("\"ok\":true")
+}
+
+test "multi-fiber need_tools batch shares wire budget and preserves logs" {
+    let src = std.text.with_capacity(1200)
+    src.push("import { Effect, Console } from \"effect\"\nimport { take } from \"tools\"\nEffect.gen(function* () {\n    yield* Console.log(\"pre\")\n    let a = 1\n    for (const x of [1,2,3,4,5,6,7,8,9,10,11,12,13]) {\n        a = [a, a]\n    }\n    return yield* Effect.all([\n")
+    let i: u64 = 0
+    while i < 20 {
+        src.push("        take(a),\n")
+        i += 1
+    }
+    src.push("    ])\n})")
+    let req = std.bytes.Bytes.new()
+    req.push_str("{\"v\":1,\"op\":\"compile\",\"source\":")
+    push_json_string(mut req, src)
+    req.push_str(",\"registry\":{\"services\":[\"Console.log\"],\"tools\":[{\"name\":\"take\"}]}}")
+    let compile_resp = std.text.from_utf8_lossy(dispatch_bytes(req.into_vec()).view_of())
+    let handle: u64 = 0
+    match try { compile_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < compile_resp.len() - 1 {
+                handle = handle * 10u64 + (compile_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert handle != 0
+    let step_req = std.text.with_capacity(80)
+    step_req.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    step_req.push_u64(handle)
+    step_req.push("}")
+    let step_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(step_req)).view_of())
+    assert step_resp.contains("\"status\":\"limit_exceeded\"")
+    assert step_resp.contains("\"limit\":\"memory\"")
+    assert step_resp.contains("\"logs\":[\"pre\"]")
+    let resume_req = std.text.with_capacity(128)
+    resume_req.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    resume_req.push_u64(handle)
+    resume_req.push(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":1}]}")
+    let resume_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(resume_req)).view_of())
+    assert resume_resp.contains("\"status\":\"rejected\"")
+    assert resume_resp.contains("\"code\":\"E_HANDLE_STATE\"")
+    let drop_req = std.text.with_capacity(80)
+    drop_req.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    drop_req.push_u64(handle)
+    drop_req.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_req)).view_of()).contains("\"ok\":true")
 }

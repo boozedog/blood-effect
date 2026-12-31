@@ -49,7 +49,11 @@ pub enum Op {
     PushHandler
     PopHandler
     Catch
+    ForkAll
+    AwaitAll
+    ForEach
     ArrNew
+    ArrAlloc
     ArrLen
     ArrGet
     ArrSet
@@ -310,7 +314,17 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                         return .Err(invalid_program("container allocation operand out of bounds"))
                     }
                 }
-                .ArrLen | .StrLen | .StrTrim => {
+                .ArrAlloc => {
+                    if !a_ok || !b_ok {
+                        return .Err(invalid_program("ARR_ALLOC operand out of bounds"))
+                    }
+                }
+                .ArrLen => {
+                    if !a_ok || !b_ok || inst.imm > 2 {
+                        return .Err(invalid_program("ARR_LEN operand out of bounds"))
+                    }
+                }
+                .StrLen | .StrTrim => {
                     if !a_ok || !b_ok {
                         return .Err(invalid_program("length/trim instruction operand out of bounds"))
                     }
@@ -346,6 +360,29 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                             }
                         }
                         .None => return .Err(invalid_program("array callback target out of bounds"))
+                    }
+                }
+                .ForkAll => {
+                    if !a_ok || !b_ok || !c_ok {
+                        return .Err(invalid_program("FORK_ALL operand out of bounds"))
+                    }
+                }
+                .AwaitAll => {
+                    if !a_ok || !b_ok {
+                        return .Err(invalid_program("AWAIT_ALL operand out of bounds"))
+                    }
+                }
+                .ForEach => {
+                    if !a_ok || !b_ok || !c_ok || !imm_fn {
+                        return .Err(invalid_program("FOR_EACH operand out of bounds"))
+                    }
+                    match p.functions.get_cloned(inst.imm.to_u64()) {
+                        .Some(callee) => {
+                            if callee.param_count != 3 {
+                                return .Err(invalid_program("FOR_EACH callback function must take three parameters"))
+                            }
+                        }
+                        .None => return .Err(invalid_program("FOR_EACH target out of bounds"))
                     }
                 }
                 .Halt => {}
@@ -772,5 +809,129 @@ test "verify_program enforces per-function registers, targets, ret balance and t
     match verify_program(p_fall) {
         .Err(d) => assert d.code == DiagCode.InvalidProgram
         .Ok(_) => assert false
+    }
+}
+
+test "M2 verifier validates concurrency opcodes and ArrLen immediate" {
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+
+    let bad_len_code: Vec<Inst> = Vec.new()
+    bad_len_code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    bad_len_code.push(Inst { op: .ArrLen, a: 0, b: 0, c: 0, imm: 3 })
+    bad_len_code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let p_bad_len = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: bad_len_code
+    }
+    match verify_program(p_bad_len) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let ok_conc_code: Vec<Inst> = Vec.new()
+    ok_conc_code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    ok_conc_code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 0 })
+    ok_conc_code.push(Inst { op: .ForkAll, a: 2, b: 0, c: 1, imm: 0 })
+    ok_conc_code.push(Inst { op: .AwaitAll, a: 0, b: 2, c: 0, imm: 0 })
+    ok_conc_code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let p_ok_conc = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: ok_conc_code.clone()
+    }
+    match verify_program(p_ok_conc) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let bad_fork_code: Vec<Inst> = Vec.new()
+    bad_fork_code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    bad_fork_code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 0 })
+    bad_fork_code.push(Inst { op: .ForkAll, a: 2, b: 0, c: 3, imm: 0 })
+    bad_fork_code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let p_bad_fork = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: bad_fork_code
+    }
+    match verify_program(p_bad_fork) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let bad_await_code: Vec<Inst> = Vec.new()
+    bad_await_code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    bad_await_code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 0 })
+    bad_await_code.push(Inst { op: .ForkAll, a: 2, b: 0, c: 1, imm: 0 })
+    bad_await_code.push(Inst { op: .AwaitAll, a: 0, b: 3, c: 0, imm: 0 })
+    bad_await_code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let p_bad_await = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: bad_await_code
+    }
+    match verify_program(p_bad_await) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let fe_code: Vec<Inst> = Vec.new()
+    fe_code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    fe_code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 0 })
+    fe_code.push(Inst { op: .ForEach, a: 2, b: 0, c: 1, imm: 1 })
+    fe_code.push(Inst { op: .Succeed, a: 2, b: 0, c: 0, imm: 0 })
+    fe_code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let bad_fe_funcs: Vec<FuncMeta> = Vec.new()
+    bad_fe_funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
+    bad_fe_funcs.push(FuncMeta { entry_pc: 4, reg_count: 3, param_count: 2, max_handler_depth: 0 })
+    let p_bad_fe = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: bad_fe_funcs
+        code: fe_code.clone()
+    }
+    match verify_program(p_bad_fe) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let ok_fe_funcs: Vec<FuncMeta> = Vec.new()
+    ok_fe_funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
+    ok_fe_funcs.push(FuncMeta { entry_pc: 4, reg_count: 3, param_count: 3, max_handler_depth: 0 })
+    let p_ok_fe = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: ok_fe_funcs
+        code: fe_code
+    }
+    match verify_program(p_ok_fe) {
+        .Ok(_) => {}
+        .Err(_) => assert false
     }
 }
