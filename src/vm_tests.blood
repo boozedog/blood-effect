@@ -3217,3 +3217,1305 @@ test "M2 crafted bytecode rejects invalid fork await and callback states" {
         _ => assert false
     }
 }
+
+priv fn m3_ref_update_bad_program(bad: Op) -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 5 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefUpdate, a: 2, b: 1, c: 0, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 2, b: 0, c: 0, imm: 0 })
+    let fn_imm: u32 = if bad == Op.FiberFork { 2 } else { 0 }
+    code.push(Inst { op: bad, a: 2, b: 0, c: 0, imm: fn_imm })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 4, reg_count: 3, param_count: 2, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 6, reg_count: 1, param_count: 1, max_handler_depth: 0 })
+    let tools: Vec<str> = Vec.new()
+    tools.push("t")
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools
+        functions: funcs
+        code
+    }
+}
+
+test "M3 Ref make get set update and shared forked updates" {
+    let src = r#"import { Effect, Ref } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(1)
+    const a = yield* Ref.get(r)
+    yield* Ref.set(r, 10)
+    const b = yield* Ref.update(r, (old) => old + 5)
+    const c = yield* Ref.get(r)
+    const d = yield* Ref.update(r, (old) => { return old * 2 })
+    return [a, b, c, d]
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(1)
+            assert arr_int(vm, idx, 1) == .Some(15)
+            assert arr_int(vm, idx, 2) == .Some(15)
+            assert arr_int(vm, idx, 3) == .Some(30)
+            assert vm.refs.cells.len() == 1
+        }
+        _ => assert false
+    }
+    let shared = r#"import { Effect, Ref, Fiber } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const f = yield* Fiber.fork(Ref.update(r, (old) => old + 1))
+    const g = yield* Fiber.fork(Ref.update(r, (old) => old + 1))
+    yield* Fiber.join(f)
+    yield* Fiber.join(g)
+    return yield* Ref.get(r)
+})"#
+    match run_m1_source(shared, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Int { value }, .. } } => {
+            assert value == 2
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Ref update failure keeps old value and rejects bad callbacks" {
+    let fail_src = r#"import { Effect, Ref } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(7)
+    const failed = yield* Effect.catchAll(Ref.update(r, (old) => old - "x"), (e) => Effect.succeed("caught"))
+    const after = yield* Ref.get(r)
+    return [failed, after]
+})"#
+    match run_m1_source(fail_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            match vm.array_get(idx, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("caught")
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 1) == .Some(7)
+        }
+        _ => assert false
+    }
+    let yield_src = r#"import { Effect, Ref } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    return yield* Ref.update(r, (old) => { yield* Effect.succeed(1) })
+})"#
+    match compile_m1_source(yield_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message.contains("yield")
+        }
+        .Ok(_) => assert false
+    }
+    let break_src = r#"import { Effect, Ref } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    return yield* Ref.update(r, (old) => { break; return old })
+})"#
+    match compile_m1_source(break_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("break outside loop")
+        }
+        .Ok(_) => assert false
+    }
+    let cont_src = r#"import { Effect, Ref } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    return yield* Ref.update(r, (old) => { continue; return old })
+})"#
+    match compile_m1_source(cont_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("continue outside loop")
+        }
+        .Ok(_) => assert false
+    }
+    let assign_src = r#"import { Effect, Ref } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    let total = 0
+    yield* Ref.update(r, (old) => { total = old; return old })
+    return total
+})"#
+    match compile_m1_source(assign_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "cannot reassign outer variable inside Ref.update"
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "M3 crafted Ref.update callback blocks suspension with TypeError" {
+    let ops: Vec<Op> = Vec.new()
+    ops.push(Op.CallTool)
+    ops.push(Op.Sleep)
+    ops.push(Op.FiberFork)
+    let passed: u64 = 0
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = match ops.get_cloned(i) {
+            .Some(o) => o
+            .None => Op.Sleep
+        }
+        let vm = Vm.new(m3_ref_update_bad_program(op))
+        match vm.step(Limits.default_limits()) {
+            .Failed { error: .Error { idx }, .. } => {
+                match vm.get_error(idx) {
+                    .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                        .Some(s) => {
+                            assert s.contains("TypeError")
+                            assert s.contains("synchronous")
+                            passed += 1
+                        }
+                        .None => assert false
+                    }
+                    _ => assert false
+                }
+                match vm.refs.cells.get_cloned(0) {
+                    .Some(.Int { value }) => assert value == 5
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        i += 1
+    }
+    assert passed == 3u64
+}
+
+test "M3 Fiber fork join success failure already-done and cleanup" {
+    let ok_src = r#"import { Effect, Fiber } from "effect"
+Effect.gen(function* () {
+    const f = yield* Fiber.fork(Effect.succeed(41))
+    const a = yield* Fiber.join(f)
+    const b = yield* Fiber.join(f)
+    return a + b
+})"#
+    match run_m1_source(ok_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(_), status: .Done { value: .Int { value }, .. } } => assert value == 82
+        _ => assert false
+    }
+    let fail_src = r#"import { Effect, Fiber } from "effect"
+Effect.gen(function* () {
+    const f = yield* Fiber.fork(Effect.fail("boom"))
+    return yield* Effect.catchAll(Fiber.join(f), (e) => Effect.succeed("caught:" + e))
+})"#
+    match run_m1_source(fail_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("caught:boom")
+        }
+        _ => assert false
+    }
+    let cleanup_src = r#"import { Effect, Fiber } from "effect"
+Effect.gen(function* () {
+    yield* Fiber.fork(Effect.sleep(1000))
+    return 5
+})"#
+    match run_m1_source(cleanup_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Int { value }, .. } } => {
+            assert value == 5
+            assert vm.live_fibers == 0
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Fiber self join and self interrupt fail cleanly" {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Fiber { idx: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    let join_code: Vec<Inst> = Vec.new()
+    join_code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    join_code.push(Inst { op: .FiberJoin, a: 1, b: 0, c: 0, imm: 0 })
+    join_code.push(Inst { op: .Succeed, a: 1, b: 0, c: 0, imm: 0 })
+    let p_join = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: join_code
+    }
+    let vm_join = Vm.new(p_join)
+    match vm_join.step(Limits.default_limits()) {
+        .Failed { error: .Error { idx }, .. } => match vm_join.get_error(idx) {
+            .Some(.Str { idx: sidx }) => match vm_join.get_str(sidx) {
+                .Some(s) => assert s.contains("cannot join the current fiber")
+                .None => assert false
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    let stop_code: Vec<Inst> = Vec.new()
+    stop_code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    stop_code.push(Inst { op: .FiberInterrupt, a: 0, b: 0, c: 0, imm: 0 })
+    stop_code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let p_stop = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code: stop_code
+    }
+    let vm_stop = Vm.new(p_stop)
+    match vm_stop.step(Limits.default_limits()) {
+        .Failed { error: .Error { idx }, .. } => match vm_stop.get_error(idx) {
+            .Some(.Str { idx: sidx }) => match vm_stop.get_str(sidx) {
+                .Some(s) => assert s.contains("cannot interrupt the current fiber")
+                .None => assert false
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Fiber interrupt discards pending tools and cancels timers" {
+    let tool_src = r#"import { Effect, Fiber } from "effect"
+import { slow } from "tools"
+Effect.gen(function* () {
+    const a = yield* Fiber.fork(slow("x"))
+    const b = yield* Fiber.fork(Effect.succeed(1))
+    yield* Fiber.join(b)
+    yield* Fiber.interrupt(a)
+    return "done"
+})"#
+    match run_m1_source(tool_src, [], ["slow"], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("done")
+            assert vm.pending_call_ids().len() == 0
+            assert vm.tool_calls_used == 1
+            assert vm.live_fibers == 0
+        }
+        _ => assert false
+    }
+    let timer_src = r#"import { Effect, Fiber, Clock } from "effect"
+Effect.gen(function* () {
+    const a = yield* Fiber.fork(Effect.sleep(500))
+    const b = yield* Fiber.fork(Effect.succeed(1))
+    yield* Fiber.join(b)
+    yield* Fiber.interrupt(a)
+    return yield* Clock.now
+})"#
+    match run_m1_source(timer_src, ["Clock.now"], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(_), status: .Done { value: .Int { value }, .. } } => assert value == 0
+        _ => assert false
+    }
+}
+
+test "M3 recursive interrupt keeps live_fibers at one" {
+    let src = r#"import { Effect, Fiber } from "effect"
+import { check } from "tools"
+Effect.gen(function* () {
+    const parent = yield* Fiber.fork(Effect.gen(function* () {
+        yield* Fiber.fork(Effect.sleep(1000))
+        yield* Fiber.fork(Effect.sleep(1000))
+        yield* Effect.sleep(1000)
+    }))
+    const b = yield* Fiber.fork(Effect.succeed(1))
+    yield* Fiber.join(b)
+    yield* Fiber.interrupt(parent)
+    yield* check()
+    return "ok"
+})"#
+    match compile_m1_source(src, [], ["check"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 1
+                    assert vm.live_fibers == 1
+                    let ok = ToolResult { call_id: 1, ok: true, payload: Value.Int { value: 7 } }
+                    match vm.resume_tools([ok]) {
+                        .Done { value: .Str { idx }, .. } => {
+                            assert vm.get_str(idx) == .Some("ok")
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M3 sleep and virtual clock are deterministic and run in parallel" {
+    let src = r#"import { Effect, Clock } from "effect"
+Effect.gen(function* () {
+    const a = yield* Clock.now
+    yield* Effect.sleep(50)
+    const b = yield* Clock.now
+    yield* Effect.sleep(100)
+    const c = yield* Clock.now
+    return [a, b, c]
+})"#
+    match run_m1_source(src, ["Clock.now"], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(0)
+            assert arr_int(vm, idx, 1) == .Some(50)
+            assert arr_int(vm, idx, 2) == .Some(150)
+            assert vm.virtual_time_ms == 150
+        }
+        _ => assert false
+    }
+    let parallel = r#"import { Effect, Fiber, Clock } from "effect"
+Effect.gen(function* () {
+    const t0 = yield* Clock.now
+    const f1 = yield* Fiber.fork(Effect.sleep(100))
+    const f2 = yield* Fiber.fork(Effect.sleep(40))
+    yield* Fiber.join(f1)
+    yield* Fiber.join(f2)
+    const t1 = yield* Clock.now
+    return [t0, t1]
+})"#
+    match run_m1_source(parallel, ["Clock.now"], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(0)
+            assert arr_int(vm, idx, 1) == .Some(100)
+            assert vm.virtual_time_ms == 100
+        }
+        _ => assert false
+    }
+    let neg = r#"import { Effect, Clock } from "effect"
+Effect.gen(function* () {
+    yield* Effect.sleep(-5)
+    return yield* Clock.now
+})"#
+    match run_m1_source(neg, ["Clock.now"], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(_), status: .Done { value: .Int { value }, .. } } => assert value == 0
+        _ => assert false
+    }
+    let bad = r#"import { Effect } from "effect"
+Effect.catchAll(Effect.sleep("x"), (e) => Effect.succeed("caught"))
+"#
+    match run_m1_source(bad, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("caught")
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Effect.race first success interrupts losers and all-fail ordering" {
+    let winner = r#"import { Effect, Clock } from "effect"
+Effect.gen(function* () {
+    const v = yield* Effect.race(
+        Effect.gen(function* () { yield* Effect.sleep(100); return "slow" }),
+        Effect.gen(function* () { yield* Effect.sleep(10); return "fast" })
+    )
+    const t = yield* Clock.now
+    return [v, t]
+})"#
+    match run_m1_source(winner, ["Clock.now"], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            match vm.array_get(idx, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("fast")
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 1) == .Some(10)
+        }
+        _ => assert false
+    }
+    let fail_slow = r#"import { Effect } from "effect"
+Effect.race(
+    Effect.gen(function* () { yield* Effect.sleep(10); return yield* Effect.fail("early") }),
+    Effect.gen(function* () { yield* Effect.sleep(50); return "later" })
+)"#
+    match run_m1_source(fail_slow, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("later")
+        }
+        _ => assert false
+    }
+    let all_fail = r#"import { Effect } from "effect"
+Effect.catchAll(
+    Effect.race(
+        Effect.gen(function* () { yield* Effect.sleep(10); return yield* Effect.fail("first") }),
+        Effect.gen(function* () { yield* Effect.sleep(5); return yield* Effect.fail("second") })
+    ),
+    (e) => Effect.succeed("caught:" + e)
+)"#
+    match run_m1_source(all_fail, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("caught:first")
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Effect.timeout fast success deadline and zero duration" {
+    let fast = r#"import { Effect, Clock } from "effect"
+Effect.gen(function* () {
+    const v = yield* Effect.timeout(
+        Effect.gen(function* () { yield* Effect.sleep(10); return "ok" }),
+        50
+    )
+    const t = yield* Clock.now
+    return [v, t]
+})"#
+    match run_m1_source(fast, ["Clock.now"], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            match vm.array_get(idx, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("ok")
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 1) == .Some(10)
+        }
+        _ => assert false
+    }
+    let slow = r#"import { Effect, Clock } from "effect"
+Effect.gen(function* () {
+    const r = yield* Effect.catchAll(
+        Effect.timeout(Effect.sleep(50), 10),
+        (e) => Effect.succeed("caught:" + e)
+    )
+    const t = yield* Clock.now
+    return [r, t]
+})"#
+    match run_m1_source(slow, ["Clock.now"], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            match vm.array_get(idx, 0) {
+                .Some(.Str { idx: sidx }) => {
+                    match vm.get_str(sidx) {
+                        .Some(s) => {
+                            assert s.contains("caught:")
+                            assert s.contains("TimeoutError")
+                        }
+                        .None => assert false
+                    }
+                }
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 1) == .Some(10)
+        }
+        _ => assert false
+    }
+    let zero = r#"import { Effect } from "effect"
+Effect.catchAll(Effect.timeout(Effect.succeed("x"), 0), (e) => Effect.succeed("timed"))"#
+    match run_m1_source(zero, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("timed")
+        }
+        _ => assert false
+    }
+    let child_fail = r#"import { Effect } from "effect"
+Effect.catchAll(Effect.timeout(Effect.fail("boom"), 50), (e) => Effect.succeed("caught:" + e))"#
+    match run_m1_source(child_fail, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("caught:boom")
+        }
+        _ => assert false
+    }
+}
+
+test "M3 non-serializable Ref and Fiber fail at wire boundary safely" {
+    let ret_top = r#"import { Effect, Ref } from "effect"
+Effect.gen(function* () {
+    return yield* Ref.make(1)
+})"#
+    match run_m1_source(ret_top, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(s) => {
+                        assert s.contains("TypeError")
+                        assert s.contains("host boundary")
+                    }
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    let ret_nested = r#"import { Effect, Fiber } from "effect"
+Effect.gen(function* () {
+    const f = yield* Fiber.fork(Effect.succeed(1))
+    return { a: [1, f] }
+})"#
+    match run_m1_source(ret_nested, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(_), status: .Failed { error: .Error { .. }, .. } } => {}
+        _ => assert false
+    }
+    let tool_arg = r#"import { Effect, Ref } from "effect"
+import { echo } from "tools"
+Effect.gen(function* () {
+    const r = yield* Ref.make(1)
+    return yield* Effect.catchAll(echo(r), (e) => Effect.succeed("caught:" + e))
+})"#
+    match run_m1_source(tool_arg, [], ["echo"], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            match vm.get_str(idx) {
+                .Some(s) => assert s.contains("caught:TypeError")
+                .None => assert false
+            }
+            assert vm.pending_call_ids().len() == 0
+        }
+        _ => assert false
+    }
+    let to_str = r#"import { Effect, Ref, Fiber } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(1)
+    const f = yield* Fiber.fork(Effect.succeed(2))
+    yield* Fiber.join(f)
+    return "" + r + "|" + f
+})"#
+    match run_m1_source(to_str, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            assert vm.get_str(idx) == .Some("[object Ref]|[object Fiber]")
+        }
+        _ => assert false
+    }
+}
+
+test "M3 fiber race timeout and ref limits fail cleanly" {
+    let fork_limit = r#"import { Effect, Fiber } from "effect"
+Effect.gen(function* () {
+    yield* Fiber.fork(Effect.sleep(10))
+    yield* Fiber.fork(Effect.sleep(10))
+    return 1
+})"#
+    let mut_lim = Limits.default_limits()
+    mut_lim.max_fibers = 2
+    match run_m1_source(fork_limit, [], [], mut_lim) {
+        M1Outcome { status: .LimitExceeded { limit, .. }, .. } => assert limit == LimitKind.Fibers
+        _ => assert false
+    }
+    let race_limit = r#"import { Effect } from "effect"
+Effect.race(Effect.succeed(1), Effect.succeed(2))"#
+    match run_m1_source(race_limit, [], [], mut_lim) {
+        M1Outcome { status: .LimitExceeded { limit, .. }, .. } => assert limit == LimitKind.Fibers
+        _ => assert false
+    }
+    let mut_one = Limits.default_limits()
+    mut_one.max_fibers = 1
+    let timeout_limit = r#"import { Effect } from "effect"
+Effect.timeout(Effect.succeed(1), 10)"#
+    match run_m1_source(timeout_limit, [], [], mut_one) {
+        M1Outcome { status: .LimitExceeded { limit, .. }, .. } => assert limit == LimitKind.Fibers
+        _ => assert false
+    }
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 1 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 1, b: 0, c: 0, imm: 0 })
+    let p = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(p)
+    let tight = Limits.default_limits()
+    tight.max_memory_bytes = 170
+    match vm.step(tight) {
+        .LimitExceeded { limit, .. } => assert limit == LimitKind.Memory
+        _ => assert false
+    }
+    assert vm.refs.cells.len() == 0
+}
+
+test "M3 verifier validates ref fiber timer opcodes" {
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 6, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 12, reg_count: 2, param_count: 2, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 13, reg_count: 1, param_count: 1, max_handler_depth: 0 })
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 1 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefGet, a: 2, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .RefSet, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefUpdate, a: 3, b: 1, c: 0, imm: 1 })
+    code.push(Inst { op: .FiberFork, a: 4, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .FiberJoin, a: 5, b: 4, c: 0, imm: 0 })
+    code.push(Inst { op: .FiberInterrupt, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Race, a: 5, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .Timeout, a: 5, b: 4, c: 0, imm: 0 })
+    code.push(Inst { op: .Sleep, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 5, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let okp = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code
+    }
+    match verify_program(okp) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let bad_ru_funcs: Vec<FuncMeta> = Vec.new()
+    bad_ru_funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    bad_ru_funcs.push(FuncMeta { entry_pc: 2, reg_count: 1, param_count: 1, max_handler_depth: 0 })
+    let bad_ru_code: Vec<Inst> = Vec.new()
+    bad_ru_code.push(Inst { op: .RefUpdate, a: 0, b: 0, c: 0, imm: 1 })
+    bad_ru_code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    bad_ru_code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let p_ru = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: bad_ru_funcs
+        code: bad_ru_code
+    }
+    match verify_program(p_ru) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let bad_ff_funcs: Vec<FuncMeta> = Vec.new()
+    bad_ff_funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    bad_ff_funcs.push(FuncMeta { entry_pc: 2, reg_count: 2, param_count: 2, max_handler_depth: 0 })
+    let bad_ff_code: Vec<Inst> = Vec.new()
+    bad_ff_code.push(Inst { op: .FiberFork, a: 0, b: 0, c: 0, imm: 1 })
+    bad_ff_code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    bad_ff_code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let p_ff = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: bad_ff_funcs
+        code: bad_ff_code
+    }
+    match verify_program(p_ff) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let bad_reg_code: Vec<Inst> = Vec.new()
+    bad_reg_code.push(Inst { op: .Sleep, a: 4, b: 0, c: 0, imm: 0 })
+    bad_reg_code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let bad_reg_funcs: Vec<FuncMeta> = Vec.new()
+    bad_reg_funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    let p_reg = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: bad_reg_funcs
+        code: bad_reg_code
+    }
+    match verify_program(p_reg) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+}
+
+test "M3 Fiber.fork children are isolated from AwaitGroup results and failures" {
+    let all_src = r#"import { Effect, Fiber } from "effect"
+Effect.gen(function* () {
+    const bgOk = yield* Fiber.fork(Effect.succeed(99))
+    const bgFail = yield* Fiber.fork(Effect.fail("bg-failed"))
+    const rs = yield* Effect.all([
+        Effect.gen(function* () { yield* Effect.sleep(10); return 1 }),
+        Effect.gen(function* () { yield* Effect.sleep(5); return 2 })
+    ])
+    const ok = yield* Fiber.join(bgOk)
+    const caught = yield* Effect.catchAll(
+        Fiber.join(bgFail),
+        (e) => Effect.succeed("caught:" + e)
+    )
+    return [rs[0], rs[1], ok, caught]
+})"#
+    match run_m1_source(all_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(1)
+            assert arr_int(vm, idx, 1) == .Some(2)
+            assert arr_int(vm, idx, 2) == .Some(99)
+            match vm.array_get(idx, 3) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("caught:bg-failed")
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    let for_each_src = r#"import { Effect, Fiber } from "effect"
+Effect.gen(function* () {
+    const bg = yield* Fiber.fork(Effect.succeed(7))
+    const items = yield* Effect.forEach([1, 2, 3], (x) => Effect.gen(function* () {
+        yield* Effect.sleep(1)
+        return x * 2
+    }))
+    const v = yield* Fiber.join(bg)
+    return [items[0], items[1], items[2], v]
+})"#
+    match run_m1_source(for_each_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(2)
+            assert arr_int(vm, idx, 1) == .Some(4)
+            assert arr_int(vm, idx, 2) == .Some(6)
+            assert arr_int(vm, idx, 3) == .Some(7)
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Effect.all fail-fast does not kill unrelated background fork" {
+    let src = r#"import { Effect, Fiber, Clock } from "effect"
+Effect.gen(function* () {
+    const bg = yield* Fiber.fork(Effect.gen(function* () {
+        yield* Effect.sleep(20)
+        return "bg"
+    }))
+    const caught = yield* Effect.catchAll(
+        Effect.all([
+            Effect.gen(function* () { yield* Effect.sleep(1); return yield* Effect.fail("boom") }),
+            Effect.sleep(50)
+        ]),
+        (e) => Effect.succeed("caught:" + e)
+    )
+    const bgv = yield* Fiber.join(bg)
+    const t = yield* Clock.now
+    return [caught, bgv, t]
+})"#
+    match run_m1_source(src, ["Clock.now"], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            match vm.array_get(idx, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("caught:boom")
+                _ => assert false
+            }
+            match vm.array_get(idx, 1) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("bg")
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 2) == .Some(20)
+        }
+        _ => assert false
+    }
+}
+
+test "M3 invalid timeout durations interrupt timed fiber before TypeError" {
+    let durs: Vec<str> = Vec.new()
+    durs.push("\"not-a-number\"")
+    durs.push("0 / 0")
+    durs.push("1 / 0")
+    durs.push("-1 / 0")
+    assert durs.len() == 4
+    let checked: u64 = 0
+    let i: u64 = 0
+    while i < durs.len() {
+        let dur = match durs.get_cloned(i) {
+            .Some(s) => s
+            .None => "\"x\""
+        }
+        let src = std.text.with_capacity(512)
+        src.push("import { Effect, Console } from \"effect\"\n")
+        src.push("import { touch } from \"tools\"\n")
+        src.push("Effect.gen(function* () {\n")
+        src.push("  const r = yield* Effect.catchAll(Effect.timeout(Effect.gen(function* () {\n")
+        src.push("    yield* Console.log(\"ran\")\n")
+        src.push("    yield* touch(\"x\")\n")
+        src.push("    return \"executed\"\n")
+        src.push("  }), ")
+        src.push(dur)
+        src.push("), (e) => Effect.succeed(\"caught:\" + e))\n")
+        src.push("  return r\n")
+        src.push("})")
+        match run_m1_source(src, ["Console.log"], ["touch"], Limits.default_limits()) {
+            M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, logs } } => {
+                match vm.get_str(idx) {
+                    .Some(s) => {
+                        assert s.contains("caught:")
+                        assert s.contains("TypeError")
+                    }
+                    .None => assert false
+                }
+                assert logs.len() == 0
+                assert vm.logs.len() == 0
+                assert vm.pending_call_ids().len() == 0
+                checked += 1
+            }
+            _ => assert false
+        }
+        i += 1
+    }
+    assert checked == 4
+}
+
+test "M3 non-finite sleep fails and clock saturation stays non-negative" {
+    let durs: Vec<str> = Vec.new()
+    durs.push("1 / 0")
+    durs.push("-1 / 0")
+    durs.push("0 / 0")
+    let i: u64 = 0
+    while i < durs.len() {
+        let dur = match durs.get_cloned(i) {
+            .Some(s) => s
+            .None => "1 / 0"
+        }
+        let src = std.text.with_capacity(256)
+        src.push("import { Effect } from \"effect\"\n")
+        src.push("Effect.catchAll(Effect.sleep(")
+        src.push(dur)
+        src.push("), (e) => Effect.succeed(\"caught:\" + e))")
+        match run_m1_source(src, [], [], Limits.default_limits()) {
+            M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+                match vm.get_str(idx) {
+                    .Some(s) => {
+                        assert s.contains("caught:TypeError")
+                        assert s.contains("finite")
+                    }
+                    .None => assert false
+                }
+            }
+            _ => assert false
+        }
+        i += 1
+    }
+    let sat_src = r#"import { Effect, Clock } from "effect"
+Effect.gen(function* () {
+    yield* Effect.sleep(9223372036854775807)
+    yield* Effect.sleep(1)
+    return yield* Clock.now
+})"#
+    match run_m1_source(sat_src, ["Clock.now"], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Int { value }, .. } } => {
+            assert value == std.i64.MAX
+            assert value >= 0
+            assert vm.virtual_time_ms == std.i64.MAX.to_u64()
+        }
+        _ => assert false
+    }
+}
+
+test "M3 timeout and interrupt payload memory limits are not swallowed" {
+    let timeout_src = r#"import { Effect } from "effect"
+Effect.timeout(Effect.sleep(50), 10)"#
+    match run_m1_source(timeout_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(s) => assert s.contains("TimeoutError")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+            let mut_lim = Limits.default_limits()
+            assert vm.memory_bytes > 55
+            mut_lim.max_memory_bytes = vm.memory_bytes - 1
+            match run_m1_source(timeout_src, [], [], mut_lim) {
+                M1Outcome { status: .LimitExceeded { limit: .Memory, .. }, .. } => {}
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    let interrupt_src = r#"import { Effect, Fiber } from "effect"
+Effect.gen(function* () {
+    const f = yield* Fiber.fork(Effect.sleep(1000))
+    yield* Fiber.interrupt(f)
+    return yield* Fiber.join(f)
+})"#
+    match run_m1_source(interrupt_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(s) => assert s.contains("InterruptError")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+            let mut_lim = Limits.default_limits()
+            assert vm.memory_bytes > 55
+            mut_lim.max_memory_bytes = vm.memory_bytes - 1
+            match run_m1_source(interrupt_src, [], [], mut_lim) {
+                M1Outcome { status: .LimitExceeded { limit: .Memory, .. }, .. } => {}
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "M3 crafted AwaitAll and FiberInterrupt inside Ref.update fail cleanly" {
+    let ops: Vec<Op> = Vec.new()
+    ops.push(Op.AwaitAll)
+    ops.push(Op.FiberInterrupt)
+    let passed: u64 = 0
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = match ops.get_cloned(i) {
+            .Some(o) => o
+            .None => Op.AwaitAll
+        }
+        let vm = Vm.new(m3_ref_update_bad_program(op))
+        match vm.step(Limits.default_limits()) {
+            .Failed { error: .Error { idx }, .. } => {
+                match vm.get_error(idx) {
+                    .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                        .Some(s) => {
+                            assert s.contains("TypeError")
+                            assert s.contains("synchronous")
+                        }
+                        .None => assert false
+                    }
+                    _ => assert false
+                }
+                assert vm.ref_updates.len() == 0
+                match vm.refs.cells.get_cloned(0) {
+                    .Some(.Int { value }) => assert value == 5
+                    _ => assert false
+                }
+                passed += 1
+            }
+            _ => assert false
+        }
+        i += 1
+    }
+    assert passed == 2
+}
+
+priv fn m3_race_bad_program(kind: u32) -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    let code: Vec<Inst> = Vec.new()
+    if kind == 0 {
+        funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+        code.push(Inst { op: .ArrNew, a: 0, b: 0, c: 0, imm: 0 })
+        code.push(Inst { op: .Race, a: 1, b: 0, c: 0, imm: 0 })
+        code.push(Inst { op: .Succeed, a: 1, b: 0, c: 0, imm: 0 })
+    } else if kind == 1 {
+        funcs.push(FuncMeta { entry_pc: 0, reg_count: 4, param_count: 0, max_handler_depth: 0 })
+        funcs.push(FuncMeta { entry_pc: 7, reg_count: 1, param_count: 1, max_handler_depth: 0 })
+        code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+        code.push(Inst { op: .ArrNew, a: 1, b: 0, c: 0, imm: 0 })
+        code.push(Inst { op: .FiberFork, a: 2, b: 0, c: 0, imm: 1 })
+        code.push(Inst { op: .ArrPush, a: 1, b: 2, c: 0, imm: 0 })
+        code.push(Inst { op: .ArrPush, a: 1, b: 2, c: 0, imm: 0 })
+        code.push(Inst { op: .Race, a: 3, b: 1, c: 0, imm: 0 })
+        code.push(Inst { op: .Succeed, a: 3, b: 0, c: 0, imm: 0 })
+        code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    } else {
+        funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
+        code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+        code.push(Inst { op: .ArrNew, a: 1, b: 0, c: 0, imm: 0 })
+        code.push(Inst { op: .ArrPush, a: 1, b: 0, c: 0, imm: 0 })
+        code.push(Inst { op: .Race, a: 2, b: 1, c: 0, imm: 0 })
+        code.push(Inst { op: .Succeed, a: 2, b: 0, c: 0, imm: 0 })
+    }
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+priv fn m3_race_mutation_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Int { value: 999 })
+    pool.push(Value.Int { value: 5 })
+    pool.push(Value.Int { value: 10 })
+    pool.push(Value.Int { value: 20 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 7, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 10, reg_count: 1, param_count: 1, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 12, reg_count: 4, param_count: 1, max_handler_depth: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .ArrNew, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 3 })
+    code.push(Inst { op: .FiberFork, a: 2, b: 1, c: 0, imm: 1 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 4 })
+    code.push(Inst { op: .FiberFork, a: 4, b: 3, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrPush, a: 0, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 0, b: 4, c: 0, imm: 0 })
+    code.push(Inst { op: .FiberFork, a: 5, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .Race, a: 6, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 6, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Sleep, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 2, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrSet, a: 0, b: 1, c: 2, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .Sleep, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 3, b: 0, c: 0, imm: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "M3 crafted Race rejects bad arrays and snapshots handles" {
+    let kinds: Vec<u32> = Vec.new()
+    kinds.push(0)
+    kinds.push(1)
+    kinds.push(2)
+    let i: u64 = 0
+    while i < kinds.len() {
+        let kind = match kinds.get_cloned(i) {
+            .Some(k) => k
+            .None => 0
+        }
+        let vm = Vm.new(m3_race_bad_program(kind))
+        match vm.step(Limits.default_limits()) {
+            .Failed { error: .Error { idx }, .. } => {
+                match vm.get_error(idx) {
+                    .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                        .Some(s) => assert s.contains("TypeError")
+                        .None => assert false
+                    }
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        i += 1
+    }
+    let vm = Vm.new(m3_race_mutation_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Int { value }, .. } => {
+            assert value == 10
+            assert vm.virtual_time_ms == 10
+        }
+        _ => assert false
+    }
+}
+
+test "M3 cyclic Fiber.join reports DeadlockError" {
+    let src = r#"import { Effect, Fiber, Ref } from "effect"
+Effect.gen(function* () {
+    const r1 = yield* Ref.make(0)
+    const r2 = yield* Ref.make(0)
+    const f1 = yield* Fiber.fork(Effect.gen(function* () {
+        yield* Effect.sleep(10)
+        const t = yield* Ref.get(r1)
+        return yield* Fiber.join(t)
+    }))
+    const f2 = yield* Fiber.fork(Effect.gen(function* () {
+        yield* Effect.sleep(10)
+        const t = yield* Ref.get(r2)
+        return yield* Fiber.join(t)
+    }))
+    yield* Ref.set(r1, f2)
+    yield* Ref.set(r2, f1)
+    yield* Fiber.join(f1)
+    return "no-deadlock"
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(s) => assert s.contains("DeadlockError")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "M3 multiple joiners wake on done fail and interrupt" {
+    let done_src = r#"import { Effect, Fiber } from "effect"
+Effect.gen(function* () {
+    const f = yield* Fiber.fork(Effect.gen(function* () {
+        yield* Effect.sleep(10)
+        return 7
+    }))
+    const g1 = yield* Fiber.fork(Effect.gen(function* () {
+        const v = yield* Fiber.join(f)
+        return v + 1
+    }))
+    const g2 = yield* Fiber.fork(Effect.gen(function* () {
+        const v = yield* Fiber.join(f)
+        return v + 2
+    }))
+    const a = yield* Fiber.join(g1)
+    const b = yield* Fiber.join(g2)
+    return [a, b]
+})"#
+    match run_m1_source(done_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(8)
+            assert arr_int(vm, idx, 1) == .Some(9)
+        }
+        _ => assert false
+    }
+    let fail_src = r#"import { Effect, Fiber } from "effect"
+Effect.gen(function* () {
+    const f = yield* Fiber.fork(Effect.fail("boom"))
+    const g1 = yield* Fiber.fork(Effect.catchAll(
+        Fiber.join(f),
+        (e) => Effect.succeed("g1:" + e)
+    ))
+    const g2 = yield* Fiber.fork(Effect.catchAll(
+        Fiber.join(f),
+        (e) => Effect.succeed("g2:" + e)
+    ))
+    const a = yield* Fiber.join(g1)
+    const b = yield* Fiber.join(g2)
+    return [a, b]
+})"#
+    match run_m1_source(fail_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            match vm.array_get(idx, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("g1:boom")
+                _ => assert false
+            }
+            match vm.array_get(idx, 1) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("g2:boom")
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    let interrupt_src = r#"import { Effect, Fiber } from "effect"
+Effect.gen(function* () {
+    const f = yield* Fiber.fork(Effect.sleep(1000))
+    const g1 = yield* Fiber.fork(Effect.catchAll(
+        Fiber.join(f),
+        (e) => Effect.succeed("g1:" + e)
+    ))
+    const g2 = yield* Fiber.fork(Effect.catchAll(
+        Fiber.join(f),
+        (e) => Effect.succeed("g2:" + e)
+    ))
+    yield* Effect.sleep(5)
+    yield* Fiber.interrupt(f)
+    const a = yield* Fiber.join(g1)
+    const b = yield* Fiber.join(g2)
+    return [a, b]
+})"#
+    match run_m1_source(interrupt_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            match vm.array_get(idx, 0) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(s) => {
+                        assert s.contains("g1:")
+                        assert s.contains("InterruptError")
+                    }
+                    .None => assert false
+                }
+                _ => assert false
+            }
+            match vm.array_get(idx, 1) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(s) => {
+                        assert s.contains("g2:")
+                        assert s.contains("InterruptError")
+                    }
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "M3 waiting tools block virtual clock timer advancement" {
+    let src = r#"import { Effect, Fiber, Clock } from "effect"
+import { slow } from "tools"
+Effect.gen(function* () {
+    const f = yield* Fiber.fork(Effect.gen(function* () {
+        const v = yield* slow("x")
+        return v
+    }))
+    const g = yield* Fiber.fork(Effect.gen(function* () {
+        yield* Effect.sleep(50)
+        return yield* Clock.now
+    }))
+    const a = yield* Fiber.join(f)
+    const b = yield* Fiber.join(g)
+    return [a, b]
+})"#
+    match compile_m1_source(src, ["Clock.now"], ["slow"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 1
+                    assert vm.virtual_time_ms == 0
+                    let ok = ToolResult {
+                        call_id: batch[0].call_id
+                        ok: true
+                        payload: Value.Int { value: 7 }
+                    }
+                    match vm.resume_tools([ok]) {
+                        .Done { value: .Array { idx }, .. } => {
+                            assert arr_int(vm, idx, 0) == .Some(7)
+                            assert arr_int(vm, idx, 1) == .Some(50)
+                            assert vm.virtual_time_ms == 50
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M3 race winner interrupts nested all with pending tool grandchildren" {
+    let src = r#"import { Effect, Fiber } from "effect"
+import { slow } from "tools"
+Effect.gen(function* () {
+    const v = yield* Effect.race(
+        Effect.all([
+            Effect.gen(function* () { return yield* slow("a") }),
+            Effect.gen(function* () { return yield* slow("b") })
+        ]),
+        Effect.gen(function* () {
+            const c = yield* Fiber.fork(Effect.succeed("fast"))
+            return yield* Fiber.join(c)
+        })
+    )
+    return v
+})"#
+    match run_m1_source(src, [], ["slow"], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, logs } } => {
+            assert vm.get_str(idx) == .Some("fast")
+            assert vm.pending_call_ids().len() == 0
+            assert logs.len() == 0
+            assert vm.virtual_time_ms == 0
+        }
+        _ => assert false
+    }
+}

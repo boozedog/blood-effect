@@ -781,4 +781,225 @@ if (!allReassign.ok) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// M3: shared Ref across concurrent fibers and tool calls.
+// ---------------------------------------------------------------------------
+const refSource = `import { Effect, Ref } from "effect"
+import { bump } from "tools"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    yield* Effect.all([
+        Effect.gen(function* () {
+            const v = yield* bump("a")
+            yield* Ref.update(r, (old) => old + v)
+        }),
+        Effect.gen(function* () {
+            const v = yield* bump("b")
+            yield* Ref.update(r, (old) => old + v)
+        })
+    ])
+    return yield* Ref.get(r)
+})`;
+const refRun = await client.run(refSource, {
+  tools: ["bump"],
+  handlers: {
+    bump: async (key) => {
+      await new Promise((resolve) => setTimeout(resolve, key === "a" ? 8 : 2));
+      return key === "a" ? 1 : 2;
+    },
+  },
+});
+assertEqual(refRun.status, "done", "M3 shared Ref program completes");
+assertEqual(refRun.value, 3, "M3 shared Ref accumulates concurrent updates");
+
+// ---------------------------------------------------------------------------
+// M3: Effect.race picks the faster sleep branch.
+// ---------------------------------------------------------------------------
+const raceRun = await client.run(`import { Effect } from "effect"
+Effect.race(Effect.sleep(100), Effect.succeed("fast"))`);
+assertEqual(raceRun.status, "done", "M3 Effect.race completes");
+assertEqual(raceRun.value, "fast", "M3 Effect.race returns the first success");
+
+// ---------------------------------------------------------------------------
+// M3: Effect.timeout fails with catchable TimeoutError.
+// ---------------------------------------------------------------------------
+const timeoutRun = await client.run(`import { Effect } from "effect"
+Effect.catchAll(
+    Effect.timeout(Effect.sleep(50), 10),
+    (e) => Effect.succeed("caught:" + e)
+)`);
+assertEqual(timeoutRun.status, "done", "M3 Effect.timeout failure is caught");
+if (timeoutRun.status === "done") {
+  assert(
+    typeof timeoutRun.value === "string" &&
+      timeoutRun.value.includes("TimeoutError"),
+    "M3 Effect.timeout reports TimeoutError",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// M3: Fiber.interrupt discards a pending tool call cleanly.
+// ---------------------------------------------------------------------------
+const interruptSource = `import { Effect, Fiber } from "effect"
+import { slow } from "tools"
+Effect.gen(function* () {
+    const a = yield* Fiber.fork(slow("x"))
+    const b = yield* Fiber.fork(Effect.succeed(1))
+    yield* Fiber.join(b)
+    yield* Fiber.interrupt(a)
+    return "cancelled"
+})`;
+let slowCalls = 0;
+const interruptRun = await client.run(interruptSource, {
+  tools: ["slow"],
+  handlers: {
+    slow: async () => {
+      slowCalls += 1;
+      return "unexpected";
+    },
+  },
+});
+assertEqual(interruptRun.status, "done", "M3 Fiber.interrupt completes");
+assertEqual(interruptRun.value, "cancelled", "M3 Fiber.interrupt result");
+assertEqual(slowCalls, 0, "M3 Fiber.interrupt discards pending tool call");
+
+// ---------------------------------------------------------------------------
+// M3: returning a Ref fails cleanly at the wire boundary.
+// ---------------------------------------------------------------------------
+const refReturnRun = await client.run(`import { Effect, Ref } from "effect"
+Effect.gen(function* () {
+    return yield* Ref.make(1)
+})`);
+assertEqual(refReturnRun.status, "failed", "M3 returning a Ref fails cleanly");
+if (refReturnRun.status === "failed") {
+  assert(
+    typeof refReturnRun.error === "string" &&
+      refReturnRun.error.includes("TypeError") &&
+      refReturnRun.error.includes("host boundary"),
+    "M3 Ref boundary failure reports TypeError",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// M3: background Fiber.fork children are isolated from Effect.all groups.
+// ---------------------------------------------------------------------------
+const forkIsolationRun = await client.run(`import { Effect, Fiber } from "effect"
+Effect.gen(function* () {
+    const bgOk = yield* Fiber.fork(Effect.succeed(99))
+    const bgFail = yield* Fiber.fork(Effect.fail("bg"))
+    const bgSleep = yield* Fiber.fork(Effect.gen(function* () {
+        yield* Effect.sleep(20)
+        return "survived"
+    }))
+    const results = yield* Effect.all([
+        Effect.gen(function* () { yield* Effect.sleep(5); return 1 }),
+        Effect.gen(function* () { yield* Effect.sleep(10); return 2 })
+    ])
+    const caughtAll = yield* Effect.catchAll(
+        Effect.all([
+            Effect.gen(function* () { yield* Effect.sleep(1); return yield* Effect.fail("boom") }),
+            Effect.sleep(50)
+        ]),
+        (e) => Effect.succeed("caught:" + e)
+    )
+    const ok = yield* Fiber.join(bgOk)
+    const fg = yield* Effect.catchAll(
+        Fiber.join(bgFail),
+        (e) => Effect.succeed("caught:" + e)
+    )
+    const sl = yield* Fiber.join(bgSleep)
+    return [results[0], results[1], caughtAll, ok, fg, sl]
+})`);
+assertEqual(forkIsolationRun.status, "done", "M3 fork isolation completes");
+if (forkIsolationRun.status === "done") {
+  assertDeepEqual(
+    forkIsolationRun.value,
+    [1, 2, "caught:boom", 99, "caught:bg", "survived"],
+    "M3 fork children do not corrupt or abort Effect.all",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// M3: invalid Effect.timeout duration interrupts before running timed effects.
+// ---------------------------------------------------------------------------
+let invalidTimeoutCalls = 0;
+const invalidTimeoutRun = await client.run(
+  `import { Effect, Console } from "effect"
+import { touch } from "tools"
+Effect.catchAll(
+    Effect.timeout(Effect.gen(function* () {
+        yield* Console.log("ran")
+        yield* touch("x")
+        return "executed"
+    }), "not-a-number"),
+    (e) => Effect.succeed("caught:" + e)
+)`,
+  {
+    services: ["Console.log"],
+    tools: ["touch"],
+    handlers: {
+      touch: async () => {
+        invalidTimeoutCalls += 1;
+        return "ok";
+      },
+    },
+  },
+);
+assertEqual(invalidTimeoutRun.status, "done", "M3 invalid timeout duration is caught");
+if (invalidTimeoutRun.status === "done") {
+  assert(
+    typeof invalidTimeoutRun.value === "string" &&
+      invalidTimeoutRun.value.includes("caught:") &&
+      invalidTimeoutRun.value.includes("TypeError"),
+    "M3 invalid timeout duration reports TypeError",
+  );
+  assert(
+    !(Array.isArray(invalidTimeoutRun.logs) && invalidTimeoutRun.logs.includes("ran")),
+    "M3 invalid timeout duration suppresses timed logs",
+  );
+}
+assertEqual(invalidTimeoutCalls, 0, "M3 invalid timeout duration suppresses timed tools");
+
+// ---------------------------------------------------------------------------
+// M3: non-finite sleep durations fail cleanly with TypeError.
+// ---------------------------------------------------------------------------
+const infiniteSleepRun = await client.run(`import { Effect } from "effect"
+Effect.catchAll(Effect.sleep(1 / 0), (e) => Effect.succeed("caught:" + e))`);
+assertEqual(infiniteSleepRun.status, "done", "M3 infinite sleep is caught");
+if (infiniteSleepRun.status === "done") {
+  assert(
+    typeof infiniteSleepRun.value === "string" &&
+      infiniteSleepRun.value.includes("caught:") &&
+      infiniteSleepRun.value.includes("TypeError"),
+    "M3 infinite sleep reports TypeError",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// M3: virtual clock saturates non-negatively instead of wrapping.
+// ---------------------------------------------------------------------------
+const saturationRun = await client.run(
+  `import { Effect, Clock } from "effect"
+Effect.gen(function* () {
+    yield* Effect.sleep(9223372036854775807)
+    yield* Effect.sleep(1)
+    return yield* Clock.now
+})`,
+  { services: ["Clock.now"] },
+);
+assertEqual(saturationRun.status, "done", "M3 clock saturation completes");
+if (saturationRun.status === "done") {
+  assert(
+    String(saturationRun.value) === "9223372036854775807" ||
+      (typeof saturationRun.value === "number" && saturationRun.value >= 0),
+    "M3 saturated Clock.now stays non-negative",
+  );
+  assert(
+    typeof saturationRun.value === "bigint"
+      ? saturationRun.value >= 0n
+      : saturationRun.value >= 0,
+    "M3 saturated Clock.now is non-negative",
+  );
+}
+
 console.log(`ok: ${assertions} assertions passed`);

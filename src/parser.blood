@@ -27,6 +27,8 @@ priv struct Parser {
     imported_effect: bool
     imported_console: bool
     imported_clock: bool
+    imported_ref: bool
+    imported_fiber: bool
     imported_tools: Vec<u32>
     exprs: Vec<Expr>
     stmts: Vec<Stmt>
@@ -368,7 +370,7 @@ priv fn Parser.banned_global(p: Parser, name: str, span: Span) -> Option<Diagnos
         .Some(diag(.UnsupportedApi, "unsupported: Date", "use Clock.now for virtual time", span))
     } else if name == "Promise" {
         .Some(diag(.UnsupportedApi, "unsupported: Promise", "use Effect combinators", span))
-    } else if name == "Ref" || name == "Fiber" || name == "Schedule" || name == "Schema" {
+    } else if name == "Schedule" || name == "Schema" {
         .Some(diag(.UnsupportedApi, "unsupported: ${name}", "${name} is available in M3", span))
     } else if name == "__proto__" || name == "constructor" || name == "prototype" {
         .Some(diag(.UnsupportedApi, "unsupported: ${name}", "prototype access is not allowed", span))
@@ -562,6 +564,22 @@ priv fn Parser.namespace_misuse(p: Parser, base: Token, name: str) -> Diagnostic
             .UnsupportedApi,
             "unsupported API: ${api}",
             "use yield* Clock.now inside Effect.gen",
+            span,
+        )
+    } else if name == "Ref" {
+        let api = if has_member { "Ref.${member}" } else { "Ref" }
+        diag(
+            .UnsupportedApi,
+            "unsupported API: ${api}",
+            "use yield* Ref.make/get/set/update inside Effect.gen",
+            span,
+        )
+    } else if name == "Fiber" {
+        let api = if has_member { "Fiber.${member}" } else { "Fiber" }
+        diag(
+            .UnsupportedApi,
+            "unsupported API: ${api}",
+            "use yield* Fiber.fork/join/interrupt inside Effect.gen",
             span,
         )
     } else {
@@ -1709,6 +1727,8 @@ priv fn Parser.parse_combinator_effect(
         second_idx
         concurrency_expr: 0
         has_concurrency: false
+        expr2: 0
+        second_effect: 0
     }
     .Ok(p.push_effect(effect))
 }
@@ -1838,6 +1858,149 @@ priv fn Parser.parse_args_list(mut p: Parser, callee: str) -> Result<(u32, u32, 
     .Ok((start, len, close))
 }
 
+priv fn Parser.parse_single_expr_call(
+    mut p: Parser,
+    what: str,
+) -> Result<(u32, Span), Diagnostic> {
+    let lp = p.at(0)
+    if lp.kind != TokenKind.LParen {
+        return .Err(diag(
+            .Syntax,
+            "expected '(' after ${what}",
+            "pass exactly one expression",
+            lp.span,
+        ))
+    }
+    p.advance()
+    if p.at(0).kind == TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "${what} requires one argument",
+            "pass exactly one expression",
+            p.at(0).span,
+        ))
+    }
+    let value = parse_expr(mut p)?
+    if p.at(0).kind == TokenKind.Comma {
+        return .Err(diag(
+            .Syntax,
+            "${what} takes exactly one argument",
+            "pass exactly one expression",
+            p.at(0).span,
+        ))
+    }
+    let close = p.at(0)
+    if close.kind != TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "expected ')' closing ${what}(...)",
+            "close the call with ')'",
+            close.span,
+        ))
+    }
+    p.advance()
+    .Ok((value, close.span))
+}
+
+priv fn Parser.parse_single_effect_call(
+    mut p: Parser,
+    what: str,
+) -> Result<(u32, Span), Diagnostic> {
+    let lp = p.at(0)
+    if lp.kind != TokenKind.LParen {
+        return .Err(diag(
+            .Syntax,
+            "expected '(' after ${what}",
+            "pass one effect expression",
+            lp.span,
+        ))
+    }
+    p.advance()
+    if p.at(0).kind == TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "${what} requires one argument",
+            "pass one effect expression",
+            p.at(0).span,
+        ))
+    }
+    let effect = p.parse_effect(true)?
+    if p.at(0).kind == TokenKind.Comma {
+        return .Err(diag(
+            .Syntax,
+            "${what} takes exactly one argument",
+            "pass one effect expression",
+            p.at(0).span,
+        ))
+    }
+    let close = p.at(0)
+    if close.kind != TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "expected ')' closing ${what}(...)",
+            "close the call with ')'",
+            close.span,
+        ))
+    }
+    p.advance()
+    .Ok((effect, close.span))
+}
+
+priv fn Parser.parse_two_expr_call(
+    mut p: Parser,
+    what: str,
+) -> Result<(u32, u32, Span), Diagnostic> {
+    let lp = p.at(0)
+    if lp.kind != TokenKind.LParen {
+        return .Err(diag(
+            .Syntax,
+            "expected '(' after ${what}",
+            "pass two expressions",
+            lp.span,
+        ))
+    }
+    p.advance()
+    if p.at(0).kind == TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "${what} requires two arguments",
+            "pass two expressions",
+            p.at(0).span,
+        ))
+    }
+    let first = parse_expr(mut p)?
+    let comma = p.at(0)
+    if comma.kind != TokenKind.Comma {
+        return .Err(diag(
+            .Syntax,
+            "${what} requires two arguments",
+            "pass two expressions",
+            comma.span,
+        ))
+    }
+    p.advance()
+    let second = parse_expr(mut p)?
+    let close = p.at(0)
+    if close.kind == TokenKind.Comma {
+        return .Err(diag(
+            .Syntax,
+            "${what} takes exactly two arguments",
+            "pass two expressions",
+            close.span,
+        ))
+    }
+    if close.kind != TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "expected ')' closing ${what}(...)",
+            "close the call with ')'",
+            close.span,
+        ))
+    }
+    p.advance()
+    .Ok((first, second, close.span))
+}
+
 priv fn Parser.parse_effect(mut p: Parser, allow_tools: bool) -> Result<u32, Diagnostic> {
     p.enter_nesting(p.at(0).span)?
     let result = parse_effect_inner(mut p, allow_tools)
@@ -1859,7 +2022,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
         ))
     }
     let base_name = p.text_of(base)
-    if base_name == "Ref" || base_name == "Fiber" || base_name == "Schedule" || base_name == "Schema" {
+    if base_name == "Schedule" || base_name == "Schema" {
         let has_member = p.at(1).kind == TokenKind.Dot && p.at(2).kind == TokenKind.Ident
         let api = if has_member {
             "${base_name}.${p.text_of(p.at(2))}"
@@ -2003,6 +2166,8 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
                 second_idx: 0
                 concurrency_expr: 0
                 has_concurrency: false
+                expr2: 0
+                second_effect: 0
             }
             return .Ok(p.push_effect(effect))
         } else if member == "succeed" || member == "fail" {
@@ -2057,6 +2222,8 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
                 second_idx: 0
                 concurrency_expr: 0
                 has_concurrency: false
+                expr2: 0
+                second_effect: 0
             }
             return .Ok(p.push_effect(effect))
         } else if member == "map" {
@@ -2146,6 +2313,8 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
                 second_idx: 0
                 concurrency_expr: mut_concurrency_expr
                 has_concurrency: mut_has_concurrency
+                expr2: 0
+                second_effect: 0
             }
             return .Ok(p.push_effect(effect))
         } else if member == "forEach" {
@@ -2243,9 +2412,146 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
                 second_idx: cb_idx
                 concurrency_expr: mut_concurrency_expr
                 has_concurrency: mut_has_concurrency
+                expr2: 0
+                second_effect: 0
             }
             return .Ok(p.push_effect(effect))
-        } else if member == "race" || member == "timeout" || member == "sleep" || member == "retry" || member == "repeat" {
+        } else if member == "race" {
+            let lp = p.at(0)
+            if lp.kind != TokenKind.LParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected '(' after Effect.race",
+                    "use Effect.race(effectA, effectB)",
+                    lp.span,
+                ))
+            }
+            p.advance()
+            let first_effect = p.parse_effect(true)?
+            let comma = p.at(0)
+            if comma.kind != TokenKind.Comma {
+                return .Err(diag(
+                    .Syntax,
+                    "Effect.race requires two arguments",
+                    "pass two effects: Effect.race(effectA, effectB)",
+                    comma.span,
+                ))
+            }
+            p.advance()
+            let second_effect = p.parse_effect(true)?
+            let close = p.at(0)
+            if close.kind == TokenKind.Comma {
+                return .Err(diag(
+                    .Syntax,
+                    "Effect.race takes exactly two arguments",
+                    "pass two effects: Effect.race(effectA, effectB)",
+                    close.span,
+                ))
+            }
+            if close.kind != TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected ')' closing Effect.race(...)",
+                    "close the call with ')'",
+                    close.span,
+                ))
+            }
+            p.advance()
+            let effect = EffectExpr {
+                kind: EffectKind.Race
+                span: base.span.merge(close.span)
+                expr: 0
+                start: 0
+                len: 0
+                name_idx: 0
+                tool_idx: std.u32.MAX
+                first_effect
+                second_kind: .None
+                second_idx: 0
+                concurrency_expr: 0
+                has_concurrency: false
+                expr2: 0
+                second_effect
+            }
+            return .Ok(p.push_effect(effect))
+        } else if member == "timeout" {
+            let lp = p.at(0)
+            if lp.kind != TokenKind.LParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected '(' after Effect.timeout",
+                    "use Effect.timeout(effect, ms)",
+                    lp.span,
+                ))
+            }
+            p.advance()
+            let first_effect = p.parse_effect(true)?
+            let comma = p.at(0)
+            if comma.kind != TokenKind.Comma {
+                return .Err(diag(
+                    .Syntax,
+                    "Effect.timeout requires two arguments",
+                    "pass an effect and a duration: Effect.timeout(effect, ms)",
+                    comma.span,
+                ))
+            }
+            p.advance()
+            let duration = parse_expr(mut p)?
+            let close = p.at(0)
+            if close.kind == TokenKind.Comma {
+                return .Err(diag(
+                    .Syntax,
+                    "Effect.timeout takes exactly two arguments",
+                    "pass an effect and a duration: Effect.timeout(effect, ms)",
+                    close.span,
+                ))
+            }
+            if close.kind != TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected ')' closing Effect.timeout(...)",
+                    "close the call with ')'",
+                    close.span,
+                ))
+            }
+            p.advance()
+            let effect = EffectExpr {
+                kind: EffectKind.Timeout
+                span: base.span.merge(close.span)
+                expr: duration
+                start: 0
+                len: 0
+                name_idx: 0
+                tool_idx: std.u32.MAX
+                first_effect
+                second_kind: .None
+                second_idx: 0
+                concurrency_expr: 0
+                has_concurrency: false
+                expr2: 0
+                second_effect: 0
+            }
+            return .Ok(p.push_effect(effect))
+        } else if member == "sleep" {
+            let parsed = p.parse_single_expr_call("Effect.sleep")?
+            let effect = EffectExpr {
+                kind: EffectKind.Sleep
+                span: base.span.merge(parsed.1)
+                expr: parsed.0
+                start: 0
+                len: 0
+                name_idx: 0
+                tool_idx: std.u32.MAX
+                first_effect: 0
+                second_kind: .None
+                second_idx: 0
+                concurrency_expr: 0
+                has_concurrency: false
+                expr2: 0
+                second_effect: 0
+            }
+            return .Ok(p.push_effect(effect))
+        } else if member == "retry" || member == "repeat" {
             return .Err(diag(
                 .UnsupportedApi,
                 "unsupported Effect API: Effect.${member}",
@@ -2256,7 +2562,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             return .Err(diag(
                 .UnsupportedApi,
                 "unsupported Effect API: Effect.${member}",
-                "allowed Effect APIs: gen, succeed, fail, map, flatMap, andThen, catchAll, orElse, all, forEach",
+                "allowed Effect APIs: gen, succeed, fail, map, flatMap, andThen, catchAll, orElse, all, forEach, race, timeout, sleep",
                 api_span,
             ))
         }
@@ -2321,6 +2627,8 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             second_idx: 0
             concurrency_expr: 0
             has_concurrency: false
+            expr2: 0
+            second_effect: 0
         }
         return .Ok(p.push_effect(effect))
     } else if base_name == "Clock" {
@@ -2392,8 +2700,270 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             second_idx: 0
             concurrency_expr: 0
             has_concurrency: false
+            expr2: 0
+            second_effect: 0
         }
         return .Ok(p.push_effect(effect))
+    } else if base_name == "Ref" {
+        if !p.imported_ref {
+            return .Err(diag(
+                .UnsupportedApi,
+                "Ref is not imported",
+                "add import { Ref } from \"effect\"",
+                base.span,
+            ))
+        }
+        p.advance()
+        let dot = p.at(0)
+        if dot.kind != TokenKind.Dot {
+            return .Err(diag(
+                .Syntax,
+                "expected '.' after Ref",
+                "use Ref.make, Ref.get, Ref.set, or Ref.update",
+                dot.span,
+            ))
+        }
+        p.advance()
+        let mtok = p.expect_ident("Ref member name")?
+        let member = p.text_of(mtok)
+        let api_span = base.span.merge(mtok.span)
+        if member == "make" {
+            let parsed = p.parse_single_expr_call("Ref.make")?
+            let effect = EffectExpr {
+                kind: EffectKind.RefMake
+                span: api_span.merge(parsed.1)
+                expr: parsed.0
+                start: 0
+                len: 0
+                name_idx: 0
+                tool_idx: std.u32.MAX
+                first_effect: 0
+                second_kind: .None
+                second_idx: 0
+                concurrency_expr: 0
+                has_concurrency: false
+                expr2: 0
+                second_effect: 0
+            }
+            return .Ok(p.push_effect(effect))
+        }
+        if member == "get" {
+            let parsed = p.parse_single_expr_call("Ref.get")?
+            let effect = EffectExpr {
+                kind: EffectKind.RefGet
+                span: api_span.merge(parsed.1)
+                expr: parsed.0
+                start: 0
+                len: 0
+                name_idx: 0
+                tool_idx: std.u32.MAX
+                first_effect: 0
+                second_kind: .None
+                second_idx: 0
+                concurrency_expr: 0
+                has_concurrency: false
+                expr2: 0
+                second_effect: 0
+            }
+            return .Ok(p.push_effect(effect))
+        }
+        if member == "set" {
+            let parsed = p.parse_two_expr_call("Ref.set")?
+            let effect = EffectExpr {
+                kind: EffectKind.RefSet
+                span: api_span.merge(parsed.2)
+                expr: parsed.0
+                start: 0
+                len: 0
+                name_idx: 0
+                tool_idx: std.u32.MAX
+                first_effect: 0
+                second_kind: .None
+                second_idx: 0
+                concurrency_expr: 0
+                has_concurrency: false
+                expr2: parsed.1
+                second_effect: 0
+            }
+            return .Ok(p.push_effect(effect))
+        }
+        if member == "update" {
+            let lp = p.at(0)
+            if lp.kind != TokenKind.LParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected '(' after Ref.update",
+                    "use Ref.update(ref, (old) => newValue)",
+                    lp.span,
+                ))
+            }
+            p.advance()
+            if p.at(0).kind == TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "Ref.update requires two arguments",
+                    "pass a ref and an arrow callback",
+                    p.at(0).span,
+                ))
+            }
+            let ref_expr = parse_expr(mut p)?
+            let comma = p.at(0)
+            if comma.kind != TokenKind.Comma {
+                return .Err(diag(
+                    .Syntax,
+                    "Ref.update requires two arguments",
+                    "pass a ref and an arrow callback",
+                    comma.span,
+                ))
+            }
+            p.advance()
+            if !p.arrow_ahead() {
+                return .Err(diag(
+                    .Syntax,
+                    "expected arrow callback for Ref.update",
+                    "use (old) => newValue or (old) => { ... }",
+                    p.at(0).span,
+                ))
+            }
+            let cb_idx = p.parse_arrow_callback(false, 1)?
+            let cb = match p.callbacks.get_cloned(cb_idx.to_u64()) {
+                .Some(c) => c
+                .None => Callback {
+                    span: api_span
+                    param_count: 0
+                    param_name_idx: std.u32.MAX
+                    param_name2_idx: std.u32.MAX
+                    body_kind: .Expr
+                    effect_body: false
+                    expr: 0
+                    start: 0
+                    len: 0
+                }
+            }
+            if cb.param_count != 1 {
+                return .Err(diag(
+                    .Syntax,
+                    "Ref.update callback requires one parameter",
+                    "use (old) => newValue or (old) => { ... }",
+                    cb.span,
+                ))
+            }
+            let close = p.at(0)
+            if close.kind == TokenKind.Comma {
+                return .Err(diag(
+                    .Syntax,
+                    "Ref.update takes exactly two arguments",
+                    "pass a ref and an arrow callback",
+                    close.span,
+                ))
+            }
+            if close.kind != TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected ')' closing Ref.update(...)",
+                    "close the call with ')'",
+                    close.span,
+                ))
+            }
+            p.advance()
+            let effect = EffectExpr {
+                kind: EffectKind.RefUpdate
+                span: api_span.merge(close.span)
+                expr: ref_expr
+                start: 0
+                len: 0
+                name_idx: 0
+                tool_idx: std.u32.MAX
+                first_effect: 0
+                second_kind: .Callback
+                second_idx: cb_idx
+                concurrency_expr: 0
+                has_concurrency: false
+                expr2: 0
+                second_effect: 0
+            }
+            return .Ok(p.push_effect(effect))
+        }
+        return .Err(diag(
+            .UnsupportedApi,
+            "unsupported Ref API: Ref.${member}",
+            "allowed Ref APIs: make, get, set, update",
+            api_span,
+        ))
+    } else if base_name == "Fiber" {
+        if !p.imported_fiber {
+            return .Err(diag(
+                .UnsupportedApi,
+                "Fiber is not imported",
+                "add import { Fiber } from \"effect\"",
+                base.span,
+            ))
+        }
+        p.advance()
+        let dot = p.at(0)
+        if dot.kind != TokenKind.Dot {
+            return .Err(diag(
+                .Syntax,
+                "expected '.' after Fiber",
+                "use Fiber.fork, Fiber.join, or Fiber.interrupt",
+                dot.span,
+            ))
+        }
+        p.advance()
+        let mtok = p.expect_ident("Fiber member name")?
+        let member = p.text_of(mtok)
+        let api_span = base.span.merge(mtok.span)
+        if member == "fork" {
+            let parsed = p.parse_single_effect_call("Fiber.fork")?
+            let effect = EffectExpr {
+                kind: EffectKind.FiberFork
+                span: api_span.merge(parsed.1)
+                expr: 0
+                start: 0
+                len: 0
+                name_idx: 0
+                tool_idx: std.u32.MAX
+                first_effect: parsed.0
+                second_kind: .None
+                second_idx: 0
+                concurrency_expr: 0
+                has_concurrency: false
+                expr2: 0
+                second_effect: 0
+            }
+            return .Ok(p.push_effect(effect))
+        }
+        if member == "join" || member == "interrupt" {
+            let parsed = p.parse_single_expr_call("Fiber.${member}")?
+            let kind: EffectKind = if member == "join" {
+                EffectKind.FiberJoin
+            } else {
+                EffectKind.FiberInterrupt
+            }
+            let effect = EffectExpr {
+                kind
+                span: api_span.merge(parsed.1)
+                expr: parsed.0
+                start: 0
+                len: 0
+                name_idx: 0
+                tool_idx: std.u32.MAX
+                first_effect: 0
+                second_kind: .None
+                second_idx: 0
+                concurrency_expr: 0
+                has_concurrency: false
+                expr2: 0
+                second_effect: 0
+            }
+            return .Ok(p.push_effect(effect))
+        }
+        return .Err(diag(
+            .UnsupportedApi,
+            "unsupported Fiber API: Fiber.${member}",
+            "allowed Fiber APIs: fork, join, interrupt",
+            api_span,
+        ))
     }
     if !allow_tools {
         return .Err(diag(
@@ -2484,6 +3054,8 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
         second_idx: 0
         concurrency_expr: 0
         has_concurrency: false
+        expr2: 0
+        second_effect: 0
     }
     .Ok(p.push_effect(effect))
 }
@@ -3172,7 +3744,11 @@ priv fn Parser.parse_import(mut p: Parser) -> Result<(), Diagnostic> {
                 p.imported_console = true
             } else if spec.name == "Clock" {
                 p.imported_clock = true
-            } else if spec.name == "Ref" || spec.name == "Fiber" || spec.name == "Schedule" || spec.name == "Schema" {
+            } else if spec.name == "Ref" {
+                p.imported_ref = true
+            } else if spec.name == "Fiber" {
+                p.imported_fiber = true
+            } else if spec.name == "Schedule" || spec.name == "Schema" {
                 return .Err(diag(
                     .UnsupportedApi,
                     "unsupported effect import: ${spec.name}",
@@ -3183,7 +3759,7 @@ priv fn Parser.parse_import(mut p: Parser) -> Result<(), Diagnostic> {
                 return .Err(diag(
                     .UnsupportedApi,
                     "unsupported effect import: ${spec.name}",
-                    "allowed effect imports in M1: Effect, Console, Clock",
+                    "allowed effect imports: Effect, Console, Clock, Ref, Fiber",
                     spec.span,
                 ))
             }
@@ -3293,6 +3869,8 @@ priv fn parse_program(mut p: Parser) -> Result<ProgramAst, Diagnostic> {
         tools: std.mem.take(mut p.tools)
         imported_console: p.imported_console
         imported_clock: p.imported_clock
+        imported_ref: p.imported_ref
+        imported_fiber: p.imported_fiber
         imported_tools: std.mem.take(mut p.imported_tools)
         has_export_default
         entry_effect
@@ -3329,6 +3907,8 @@ pub fn parse_m1(source: str, registry: Registry) -> Result<ProgramAst, Diagnosti
         imported_effect: false
         imported_console: false
         imported_clock: false
+        imported_ref: false
+        imported_fiber: false
         imported_tools: Vec.new()
         exprs: Vec.new()
         stmts: Vec.new()
@@ -3841,32 +4421,32 @@ Effect.gen(function* () { yield* Effect.forEach(1) })"#
         .Ok(_) => assert false
     }
     let sleep_src = r#"import { Effect } from "effect"
-Effect.gen(function* () { yield* Effect.sleep(1) })"#
+Effect.gen(function* () { yield* Effect.retry(Effect.sleep(1), 0) })"#
     match check_m1(sleep_src, [], []) {
         .Err(d) => {
             assert d.code == DiagCode.UnsupportedApi
-            assert d.message == "unsupported Effect API: Effect.sleep"
-            assert d.hint == "Effect.sleep is available in M3"
+            assert d.message == "unsupported Effect API: Effect.retry"
+            assert d.hint == "Effect.retry is available in M3"
         }
         .Ok(_) => assert false
     }
-    let ref_import = r#"import { Effect, Ref } from "effect"
+    let ref_import = r#"import { Effect, Schedule } from "effect"
 Effect.succeed(1)"#
     match check_m1(ref_import, [], []) {
         .Err(d) => {
             assert d.code == DiagCode.UnsupportedApi
-            assert d.message == "unsupported effect import: Ref"
-            assert d.hint == "Ref is available in M3"
+            assert d.message == "unsupported effect import: Schedule"
+            assert d.hint == "Schedule is available in M3"
         }
         .Ok(_) => assert false
     }
-    let ref_call = r#"import { Effect } from "effect"
-Effect.gen(function* () { yield* Ref.make(0) })"#
+    let ref_call = r#"import { Effect, Ref } from "effect"
+Effect.gen(function* () { yield* Ref.modify(0, (x) => x) })"#
     match check_m1(ref_call, [], []) {
         .Err(d) => {
             assert d.code == DiagCode.UnsupportedApi
-            assert d.message == "unsupported API: Ref.make"
-            assert d.hint == "Ref is available in M3"
+            assert d.message == "unsupported Ref API: Ref.modify"
+            assert d.hint == "allowed Ref APIs: make, get, set, update"
         }
         .Ok(_) => assert false
     }

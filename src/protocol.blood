@@ -533,6 +533,7 @@ priv fn unwrap_error(vm: Vm, v: Value) -> Value {
 priv enum WireError {
     Depth
     Memory
+    InternalHandle
 }
 
 @derive(Copy)
@@ -736,7 +737,7 @@ priv fn push_wire_value_depth(
             let inner = unwrap_error(vm, v)
             push_wire_value_depth(vm, inner, mut out, depth, mut budget)
         }
-        _ => wire_put_str(mut out, budget, "null")
+        .Ref { .. } | .Fiber { .. } => .Err(.InternalHandle)
     }
 }
 
@@ -887,6 +888,14 @@ priv fn write_status(mut out: std.bytes.Bytes, mut vm: Vm, status: VmStatus) {
                     vm.state = VmState.LimitExceeded
                     vm.clear_pending_calls()
                     out.push_str("{\"v\":1,\"status\":\"limit_exceeded\",\"limit\":\"memory\"")
+                    push_logs(mut out, logs_capture)
+                    out.push_str("}")
+                }
+                .InternalHandle => {
+                    vm.state = VmState.Failed
+                    vm.clear_pending_calls()
+                    out.push_str("{\"v\":1,\"status\":\"failed\",\"error\":")
+                    push_json_string(mut out, "TypeError: Ref and Fiber values cannot cross the host boundary")
                     push_logs(mut out, logs_capture)
                     out.push_str("}")
                 }
