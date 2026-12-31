@@ -1266,6 +1266,628 @@ export default Effect.gen(function* () {
     }
 }
 
+test "capturing Ref.update repeat reuses capture env with flat arena and memory" {
+    let small_src = r#"import { Effect, Ref, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const a = 1
+    const b = 2
+    const c = 3
+    const d = 4
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Ref.update(r, (x) => x + a + b + c + d)
+    }), Schedule.recurs(5))
+    const count = yield* Ref.get(r)
+    return last + count
+})"#
+    let large_src = r#"import { Effect, Ref, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const a = 1
+    const b = 2
+    const c = 3
+    const d = 4
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Ref.update(r, (x) => x + a + b + c + d)
+    }), Schedule.recurs(2000))
+    const count = yield* Ref.get(r)
+    return last + count
+})"#
+    let small_mem: u64 = 0
+    match compile_m1_source(small_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value: n }, .. } => assert n == 120
+                _ => assert false
+            }
+            assert vm.arrays.spans.len() == 0
+            assert vm.arrays.elems.len() == 0
+            small_mem = vm.memory_bytes
+        }
+        .Err(_) => assert false
+    }
+    match compile_m1_source(large_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value: n }, .. } => assert n == 40_020
+                _ => assert false
+            }
+            assert vm.arrays.spans.len() == 0
+            assert vm.arrays.elems.len() == 0
+            assert vm.memory_bytes == small_mem
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "multiple capturing Ref.update call sites reuse envs in one repeat loop" {
+    let src = r#"import { Effect, Ref, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const r1 = yield* Ref.make(0)
+    const r2 = yield* Ref.make(0)
+    const a = 1
+    const b = 10
+    yield* Effect.repeat(Effect.gen(function* () {
+        yield* Ref.update(r1, (x) => x + a)
+        yield* Ref.update(r2, (x) => x + b)
+    }), Schedule.recurs(1000))
+    const v1 = yield* Ref.get(r1)
+    const v2 = yield* Ref.get(r2)
+    return [v1, v2]
+})"#
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    assert arr_int(vm, idx, 0) == .Some(1001)
+                    assert arr_int(vm, idx, 1) == .Some(10_010)
+                }
+                _ => assert false
+            }
+            assert vm.arrays.spans.len() == 1
+            assert vm.arrays.elems.len() == 2
+        }
+        .Err(_) => assert false
+    }
+}
+
+priv fn nested_ref_update_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 5 })
+    pool.push(Value.Int { value: 7 })
+    pool.push(Value.Int { value: 10 })
+    pool.push(Value.Int { value: 100 })
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Int { value: 1 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .RefNew, a: 2, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 4, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 4, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .RefUpdate, a: 5, b: 1, c: 3, imm: 1 })
+    code.push(Inst { op: .RefGet, a: 7, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 6, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 6, b: 5, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 6, b: 7, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 6, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 4 })
+    code.push(Inst { op: .ArrGet, a: 2, b: 1, c: 3, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 5, b: 0, c: 0, imm: 5 })
+    code.push(Inst { op: .ArrGet, a: 4, b: 1, c: 5, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 6, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 7, b: 0, c: 0, imm: 3 })
+    code.push(Inst { op: .ArrPush, a: 6, b: 7, c: 0, imm: 0 })
+    code.push(Inst { op: .RefUpdate, a: 8, b: 4, c: 6, imm: 2 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 4 })
+    code.push(Inst { op: .ArrGet, a: 4, b: 1, c: 3, imm: 0 })
+    code.push(Inst { op: .Add, a: 9, b: 8, c: 4, imm: 0 })
+    code.push(Inst { op: .Ret, a: 9, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 4 })
+    code.push(Inst { op: .ArrGet, a: 2, b: 1, c: 3, imm: 0 })
+    code.push(Inst { op: .Add, a: 3, b: 0, c: 2, imm: 0 })
+    code.push(Inst { op: .Ret, a: 3, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 8, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 14, reg_count: 10, param_count: 2, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 26, reg_count: 4, param_count: 2, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "nested capturing Ref.update preserves outer capture env" {
+    let vm = Vm.new(nested_ref_update_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Array { idx }, .. } => {
+            assert arr_int(vm, idx, 0) == .Some(117)
+            assert arr_int(vm, idx, 1) == .Some(107)
+        }
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 1
+    assert vm.arrays.elems.len() == 2
+}
+
+priv fn aliased_ref_env_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Int { value: 42 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 2, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrPush, a: 2, b: 3, c: 0, imm: 0 })
+    code.push(Inst { op: .RefUpdate, a: 4, b: 1, c: 2, imm: 1 })
+    code.push(Inst { op: .ArrGet, a: 5, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 5, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 6, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 8, reg_count: 2, param_count: 2, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "crafted aliased caller array as Ref.update env does not dangle" {
+    let vm = Vm.new(aliased_ref_env_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Int { value: n }, .. } => assert n == 42
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 1
+    assert vm.arrays.elems.len() == 1
+    assert arr_int(vm, 0, 0) == .Some(42)
+}
+
+priv fn ret_ref_env_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Int { value: 7 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 2, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrPush, a: 2, b: 3, c: 0, imm: 0 })
+    code.push(Inst { op: .RefUpdate, a: 4, b: 1, c: 2, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 1, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 5, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 7, reg_count: 2, param_count: 2, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "crafted Ref.update callback returning env does not dangle" {
+    let vm = Vm.new(ret_ref_env_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Array { idx }, .. } => {
+            assert vm.array_len(idx) == .Some(1)
+            assert arr_int(vm, idx, 0) == .Some(7)
+        }
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 1
+    assert vm.arrays.elems.len() == 1
+}
+
+priv fn fail_ref_env_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Int { value: 9 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 2, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrPush, a: 2, b: 3, c: 0, imm: 0 })
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 9 })
+    code.push(Inst { op: .RefUpdate, a: 4, b: 1, c: 2, imm: 1 })
+    code.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Catch, a: 5, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrGet, a: 6, b: 5, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 6, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Fail, a: 1, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 7, param_count: 0, max_handler_depth: 1 })
+    funcs.push(FuncMeta { entry_pc: 12, reg_count: 2, param_count: 2, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "crafted Ref.update callback failing with env does not dangle caught value" {
+    let vm = Vm.new(fail_ref_env_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Int { value: n }, .. } => assert n == 9
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 1
+    assert vm.arrays.elems.len() == 1
+}
+
+priv fn refset_ref_env_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Int { value: 42 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefNew, a: 2, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .RefSet, a: 1, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 4, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 4, c: 0, imm: 0 })
+    code.push(Inst { op: .RefUpdate, a: 5, b: 1, c: 3, imm: 1 })
+    code.push(Inst { op: .RefGet, a: 6, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrGet, a: 7, b: 6, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 7, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefSet, a: 0, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 8, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 11, reg_count: 2, param_count: 2, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "crafted Ref.update callback storing env via RefSet does not dangle" {
+    let vm = Vm.new(refset_ref_env_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Int { value: n }, .. } => assert n == 42
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 1
+    assert vm.arrays.elems.len() == 1
+}
+
+priv fn arrset_ref_env_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Int { value: 1 })
+    pool.push(Value.Int { value: 42 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrAlloc, a: 2, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .RefNew, a: 3, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 5, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .ArrPush, a: 4, b: 5, c: 0, imm: 0 })
+    code.push(Inst { op: .RefUpdate, a: 6, b: 3, c: 4, imm: 1 })
+    code.push(Inst { op: .RefGet, a: 7, b: 3, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrGet, a: 8, b: 7, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrGet, a: 9, b: 8, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 9, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 2, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrSet, a: 0, b: 2, c: 1, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 10, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 12, reg_count: 3, param_count: 2, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "crafted Ref.update callback storing env via in-bounds ArrSet does not dangle" {
+    let vm = Vm.new(arrset_ref_env_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Int { value: n }, .. } => assert n == 42
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 2
+    assert vm.arrays.elems.len() == 2
+}
+
+priv fn mutated_capture_env_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Int { value: 10 })
+    pool.push(Value.Int { value: 20 })
+    pool.push(Value.Int { value: 1 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .ArrNew, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrPush, a: 0, b: 3, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefNew, a: 1, b: 4, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 2, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 2, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefUpdate, a: 5, b: 1, c: 2, imm: 1 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 3 })
+    code.push(Inst { op: .ArrGet, a: 6, b: 0, c: 3, imm: 0 })
+    code.push(Inst { op: .ArrGet, a: 7, b: 0, c: 4, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 8, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 8, b: 6, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 8, b: 7, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 8, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrGet, a: 2, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .ArrPush, a: 2, b: 3, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 9, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 15, reg_count: 4, param_count: 2, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "capturing Ref.update mutating earlier captured array keeps env intact" {
+    let vm = Vm.new(mutated_capture_env_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Array { idx }, .. } => {
+            assert arr_int(vm, idx, 0) == .Some(20)
+            assert arr_int(vm, idx, 1) == .Some(10)
+        }
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 3
+    assert vm.arrays.elems.len() == 6
+}
+
+priv fn nested_shared_ref_env_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Int { value: 42 })
+    pool.push(Value.Int { value: 99 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefNew, a: 2, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 4, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 4, c: 0, imm: 0 })
+    code.push(Inst { op: .RefUpdate, a: 5, b: 2, c: 3, imm: 1 })
+    code.push(Inst { op: .ArrGet, a: 6, b: 5, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 6, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefUpdate, a: 2, b: 0, c: 1, imm: 2 })
+    code.push(Inst { op: .ArrNew, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 4, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 4, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 7, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 9, reg_count: 5, param_count: 2, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 14, reg_count: 2, param_count: 2, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "crafted nested Ref.update sharing env does not reclaim reused user array" {
+    let vm = Vm.new(nested_shared_ref_env_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Int { value: n }, .. } => assert n == 99
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 2
+    assert vm.arrays.elems.len() == 2
+}
+
+test "capturing Ref.update returning arrays preserves every element" {
+    let src = r#"import { Effect, Ref, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const a = 1
+    const b = 2
+    return yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Ref.update(r, (x) => [x, a, b])
+    }), Schedule.recurs(5))
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            let cur = idx
+            let ok = true
+            let depth: u64 = 0
+            while depth < 5 {
+                if arr_int(vm, cur, 1) != .Some(1) || arr_int(vm, cur, 2) != .Some(2) {
+                    ok = false
+                }
+                cur = match arr_child_array(vm, cur, 0) {
+                    .Some(child) => child
+                    .None => {
+                        ok = false
+                        cur
+                    }
+                }
+                depth += 1
+            }
+            assert ok
+            assert arr_int(vm, cur, 0) == .Some(0)
+            assert arr_int(vm, cur, 1) == .Some(1)
+            assert arr_int(vm, cur, 2) == .Some(2)
+            assert vm.arrays.spans.len() == 12
+        }
+        _ => assert false
+    }
+}
+
+test "capturing Ref.update returning objects preserves every field" {
+    let src = r#"import { Effect, Ref, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const r = yield* Ref.make({ v: 0 })
+    const a = 3
+    const b = 4
+    return yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Ref.update(r, (o) => ({ prev: o, a: a, b: b }))
+    }), Schedule.recurs(4))
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value, .. } } => {
+            assert object_chain_ab_ok(vm, value, 5, 3, 4)
+            assert vm.arrays.spans.len() == 0
+            assert vm.arrays.elems.len() == 0
+        }
+        _ => assert false
+    }
+}
+
+test "capturing Ref.update returning a captured array leaves it intact" {
+    let src = r#"import { Effect, Ref, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const base = [10, 20, 30]
+    const r = yield* Ref.make(0)
+    yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Ref.update(r, (x) => base)
+    }), Schedule.recurs(200))
+    const got = yield* Ref.get(r)
+    return [got[0], got[1], got[2]]
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(10)
+            assert arr_int(vm, idx, 1) == .Some(20)
+            assert arr_int(vm, idx, 2) == .Some(30)
+        }
+        _ => assert false
+    }
+    let src2 = r#"import { Effect, Ref, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const base = [10, 20, 30]
+    const r = yield* Ref.make(0)
+    yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Ref.update(r, (x) => base)
+    }), Schedule.recurs(200))
+    const got = yield* Ref.get(r)
+    return got
+})"#
+    match run_m1_source(src2, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(10)
+            assert arr_int(vm, idx, 1) == .Some(20)
+            assert arr_int(vm, idx, 2) == .Some(30)
+            assert vm.arrays.spans.len() == 1
+            assert vm.arrays.elems.len() == 3
+        }
+        _ => assert false
+    }
+}
+
+test "capturing Ref.update failure unwinds and reclaims its env" {
+    let src = r#"import { Effect, Ref, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const a = 1
+    const b = 2
+    const out = yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Effect.catchAll(
+            Ref.update(r, (x) => x + a + b - "bad"),
+            (e) => Effect.succeed(-1)
+        )
+    }), Schedule.recurs(50))
+    const count = yield* Ref.get(r)
+    return out + count
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Int { value: n }, .. } } => {
+            assert n == -1
+            assert vm.arrays.spans.len() == 0
+            assert vm.arrays.elems.len() == 0
+        }
+        _ => assert false
+    }
+}
+
+test "capturing callbacks across Fiber.fork, Effect.all and Ref.set stay isolated" {
+    let src = r#"import { Effect, Ref, Fiber, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const a = 5
+    const b = 7
+    const f = yield* Fiber.fork(Ref.update(r, (x) => x + a))
+    yield* Effect.all([
+        Ref.update(r, (x) => x + b),
+        Ref.update(r, (x) => x + a)
+    ])
+    yield* Fiber.join(f)
+    const sum = yield* Ref.get(r)
+    const stored = [a, b, sum]
+    yield* Ref.set(r, stored)
+    const after = yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Ref.update(r, (x) => {
+            const keep = a
+            return x
+        })
+    }), Schedule.recurs(50))
+    return [after[0], after[1], after[2], stored[0], stored[1], stored[2]]
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(5)
+            assert arr_int(vm, idx, 1) == .Some(7)
+            assert arr_int(vm, idx, 2) == .Some(17)
+            assert arr_int(vm, idx, 3) == .Some(5)
+            assert arr_int(vm, idx, 4) == .Some(7)
+            assert arr_int(vm, idx, 5) == .Some(17)
+        }
+        _ => assert false
+    }
+}
+
 test "repeat Console.log empty string hits output framing budget" {
     let src = r#"import { Effect, Console, Schedule } from "effect"
 export default Effect.repeat(Console.log(""), Schedule.recurs(999999))"#
@@ -1353,6 +1975,13 @@ priv fn arr_int(vm: Vm, idx: u32, pos: u64) -> Option<i64> {
     }
 }
 
+priv fn arr_child_array(vm: Vm, idx: u32, pos: u64) -> Option<u32> {
+    match vm.array_get(idx, pos) {
+        .Some(.Array { idx: child }) => .Some(child)
+        _ => .None
+    }
+}
+
 priv fn arr_bool(vm: Vm, idx: u32, pos: u64) -> Option<bool> {
     match vm.array_get(idx, pos) {
         .Some(.Bool { value }) => .Some(value)
@@ -1382,6 +2011,40 @@ priv fn obj_field(vm: Vm, idx: u32, name: str) -> Option<Value> {
         i += 1
     }
     .None
+}
+
+priv fn object_chain_ab_ok(vm: Vm, start: Value, levels: u32, a: i64, b: i64) -> bool {
+    let cur = start
+    let left = levels
+    while left > 0 {
+        let oidx = match cur {
+            .Object { idx } => idx
+            _ => return false
+        }
+        let a_ok = match obj_field(vm, oidx, "a") {
+            .Some(.Int { value: n }) => n == a
+            _ => false
+        }
+        let b_ok = match obj_field(vm, oidx, "b") {
+            .Some(.Int { value: n }) => n == b
+            _ => false
+        }
+        if !a_ok || !b_ok {
+            return false
+        }
+        cur = match obj_field(vm, oidx, "prev") {
+            .Some(prev) => prev
+            .None => return false
+        }
+        left -= 1
+    }
+    match cur {
+        .Object { idx } => match obj_field(vm, idx, "v") {
+            .Some(.Int { value: n }) => n == 0
+            _ => false
+        }
+        _ => false
+    }
 }
 
 priv fn compile_error(src: str) -> Option<Diagnostic> {
@@ -6339,6 +7002,94 @@ Effect.gen(function* () {
         }
         _ => assert false
     }
+}
+
+priv fn ref_update_loop_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Int { value: 1 })
+    pool.push(Value.Int { value: 7 })
+    pool.push(Value.Int { value: 64 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 3 })
+    code.push(Inst { op: .LdConst, a: 2, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .LdConst, a: 4, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .RefNew, a: 5, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 6, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 6, b: 3, c: 0, imm: 0 })
+    code.push(Inst { op: .RefUpdate, a: 7, b: 5, c: 6, imm: 1 })
+    code.push(Inst { op: .Add, a: 0, b: 0, c: 4, imm: 0 })
+    code.push(Inst { op: .Lt, a: 8, b: 0, c: 1, imm: 0 })
+    code.push(Inst { op: .JmpIfTrue, a: 8, b: 0, c: 0, imm: 6 })
+    code.push(Inst { op: .Succeed, a: 7, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 2, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrGet, a: 3, b: 1, c: 2, imm: 0 })
+    code.push(Inst { op: .Add, a: 0, b: 0, c: 3, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 9, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 13, reg_count: 4, param_count: 2, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+priv fn prepare_ref_update_loop_vm() -> Vm {
+    let vm = Vm.new(ref_update_loop_program())
+    vm.limits = Limits.default_limits()
+    vm.fuel_remaining = 100_000
+    vm.memory_bytes = 0
+    vm.state = VmState.Running
+    vm.active_fiber = 0
+    vm.frame_base = 0
+    vm.pc = 0
+    std.Vec.reserve(mut vm.frames, 4)
+    vm.frames_cap = 4
+    vm.frames.push(Frame {
+        fn_id: 0
+        ret_pc: 0
+        ret_dst: 0
+        base: 0
+        reg_count: 9
+        handler_base: 0
+        sync_cb: false
+        ref_update: false
+    })
+    std.Vec.reserve(mut vm.refs.cells, 1)
+    std.Vec.reserve(mut vm.arrays.elems, 8)
+    std.Vec.reserve(mut vm.arrays.spans, 4)
+    vm.arrays_elems_cap = 8
+    vm.arrays_spans_cap = 4
+    std.Vec.reserve(mut vm.ref_updates, 4)
+    vm.ref_updates_cap = 4
+    vm
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_ref_update_loop_zero_alloc(mut vm: Vm) -> bool {
+    match run(mut vm) {
+        .Done { value: .Int { value: n }, .. } => n == 448 && vm.arrays.spans.is_empty()
+        _ => false
+    }
+}
+
+test "capturing Ref.update reuse loop allocates zero heap in steady state" {
+    let vm = prepare_ref_update_loop_vm()
+    let before = std.perf.heap_allocs()
+    let ok = run_ref_update_loop_zero_alloc(mut vm)
+    let after = std.perf.heap_allocs()
+    assert ok
+    assert after == before
+    assert vm.arrays.spans.is_empty()
+    assert vm.arrays.elems.is_empty()
 }
 
 // ---------------------------------------------------------------------------

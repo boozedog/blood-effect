@@ -130,6 +130,7 @@ priv struct RaceGroup {
 priv struct RefUpdateState {
     ref_idx: u32
     frame_depth: u32
+    env_idx: u32
 }
 
 struct Fiber {
@@ -296,6 +297,9 @@ pub struct Vm {
     handlers_cap: u64
     array_ops_cap: u64
     ref_updates_cap: u64
+    arrays_elems_cap: u64
+    arrays_spans_cap: u64
+    ref_env_reuse: Vec<u8>
     pub live_fibers: u32
     active_fiber: u32
 }
@@ -580,6 +584,219 @@ priv fn program_memory(p: Program) -> u64 {
 /// Creates a fresh VM handle for a compiled program. Limits are supplied on
 /// the first `step`; string payloads may be interned before that with default
 /// limits.
+priv fn ref_env_fn_end(p: Program, start: u64) -> u64 {
+    let mut_end = p.code.len()
+    let q: u64 = 0
+    while q < p.functions.len() {
+        match p.functions.get_cloned(q) {
+            .Some(other) => {
+                let ep = other.entry_pc.to_u64()
+                if ep > start && ep < mut_end {
+                    mut_end = ep
+                }
+            }
+            .None => {}
+        }
+        q += 1
+    }
+    mut_end
+}
+
+priv fn ref_env_range_has(base: u16, count: u16, reg: u16) -> bool {
+    let lo = base.to_u64()
+    let hi = lo + count.to_u64()
+    let r = reg.to_u64()
+    r >= lo && r < hi
+}
+
+/// True when an instruction reads, writes, or passes `reg` through any
+/// meaningful register operand (including CallFn/CallSvc/ArrSlice register
+/// ranges). Fields the VM ignores are not counted.
+priv fn inst_mentions_reg(inst: Inst, reg: u16) -> bool {
+    let a = inst.a == reg
+    let b = inst.b == reg
+    let c = inst.c == reg
+    match inst.op {
+        .LdConst => a
+        .Move | .Neg | .Not | .Add | .Sub | .Mul | .Div | .Mod | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .StrConcat => a || b || c
+        .Jmp | .PopHandler | .PushHandler | .Halt => false
+        .JmpIfFalse | .JmpIfTrue | .Ret | .Succeed | .Fail | .Catch | .ArrNew | .ObjNew | .FiberInterrupt | .Sleep => a
+        .CallFn | .CallSvc => a || ref_env_range_has(inst.b, inst.c, reg)
+        .CallTool => a || b
+        .ForkAll | .ForEach | .ArrMap | .ArrFilter | .ArrFind | .ArrGet | .ArrSet | .ObjGet | .ObjSet | .ObjHas | .StrIncludes | .StrSplit | .RefUpdate | .Race | .Timeout | .ScheduleExponential | .ScheduleNext => a || b || c
+        .AwaitAll | .ArrAlloc | .ArrLen | .StrLen | .StrTrim | .RefNew | .RefGet | .RefSet | .FiberFork | .FiberJoin | .ScheduleRecurs | .ScheduleSpaced | .SchemaDecode => a || b
+        .ArrPush => a || b
+        .ArrSlice => a || ref_env_range_has(inst.b, inst.c, reg)
+    }
+}
+
+/// Static proof for a Ref.update callback body (hidden env is parameter 1):
+/// the env handle may only be read as ArrGet's array source and must never be
+/// written, moved, returned, failed, stored, or passed to a call/range.
+priv fn fn_env_non_escaping(p: Program, fn_id: u32) -> bool {
+    let callee = match p.functions.get_cloned(fn_id.to_u64()) {
+        .Some(f) => f
+        .None => return false
+    }
+    if callee.param_count != 2 {
+        return false
+    }
+    let start = callee.entry_pc.to_u64()
+    let end = ref_env_fn_end(p, start)
+    let pc = start
+    while pc < end {
+        let inst = match p.code.get_cloned(pc) {
+            .Some(i) => i
+            .None => return false
+        }
+        let unsafe = if inst.op == .ArrGet && inst.b == 1 && inst.a != 1 && inst.c != 1 {
+            false
+        } else {
+            inst_mentions_reg(inst, 1)
+        }
+        if unsafe {
+            return false
+        }
+        pc += 1
+    }
+    true
+}
+
+/// Static proof at a Ref.update call site: env_reg must be freshly created by
+/// exactly one ArrNew in this function, may only be touched by ArrPush into
+/// itself (value != env_reg) until this RefUpdate, no jump/handler target may
+/// enter (arr_new_pc .. pc], and env_reg must never be touched anywhere else
+/// in the function (so it is dead after this call and cannot be aliased).
+priv fn caller_ref_env_fresh_dead(
+    p: Program,
+    start: u64,
+    end: u64,
+    pc: u32,
+    env_reg: u16,
+) -> bool {
+    let pc_u = pc.to_u64()
+    if start > pc_u || pc_u >= end {
+        return false
+    }
+    let arr_new_found = false
+    let arr_new_pc: u64 = 0
+    let q = start
+    while q < end {
+        let inst = match p.code.get_cloned(q) {
+            .Some(i) => i
+            .None => return false
+        }
+        if inst.op == .ArrNew && inst.a == env_reg {
+            if arr_new_found {
+                return false
+            }
+            arr_new_found = true
+            arr_new_pc = q
+        }
+        q += 1
+    }
+    if !arr_new_found || arr_new_pc >= pc_u {
+        return false
+    }
+    let q2 = start
+    while q2 < end {
+        let inst = match p.code.get_cloned(q2) {
+            .Some(i) => i
+            .None => return false
+        }
+        if q2 == arr_new_pc {
+            if inst.op != .ArrNew || inst.a != env_reg {
+                return false
+            }
+        } else if q2 > arr_new_pc && q2 < pc_u {
+            if inst_mentions_reg(inst, env_reg) {
+                let ok_push = inst.op == .ArrPush && inst.a == env_reg && inst.b != env_reg
+                if !ok_push {
+                    return false
+                }
+            }
+        } else if q2 == pc_u {
+            let ok_update = inst.op == .RefUpdate && inst.c == env_reg && inst.a != env_reg && inst.b != env_reg
+            if !ok_update {
+                return false
+            }
+        } else if inst_mentions_reg(inst, env_reg) {
+            return false
+        }
+        q2 += 1
+    }
+    let q3 = start
+    while q3 < end {
+        let inst = match p.code.get_cloned(q3) {
+            .Some(i) => i
+            .None => return false
+        }
+        match inst.op {
+            .Jmp | .JmpIfFalse | .JmpIfTrue | .PushHandler => {
+                let target = inst.imm.to_u64()
+                if target > arr_new_pc && target <= pc_u {
+                    return false
+                }
+            }
+            _ => {}
+        }
+        q3 += 1
+    }
+    true
+}
+
+priv fn ref_update_env_reusable(
+    p: Program,
+    start: u64,
+    end: u64,
+    pc: u32,
+    inst: Inst,
+) -> bool {
+    if !fn_env_non_escaping(p, inst.imm) {
+        return false
+    }
+    caller_ref_env_fresh_dead(p, start, end, pc, inst.c)
+}
+
+/// Precomputes, for every instruction PC, whether a RefUpdate there is backed
+/// by a statically proven fresh, dead, non-escaping capture env. Crafted
+/// bytecode that fails either proof simply keeps env_idx disabled.
+priv fn compute_ref_env_reuse(p: Program) -> Vec<u8> {
+    let flags: Vec<u8> = Vec.with_capacity(p.code.len())
+    let i: u64 = 0
+    while i < p.code.len() {
+        flags.push(0u8)
+        i += 1
+    }
+    let fn_idx: u64 = 0
+    while fn_idx < p.functions.len() {
+        match p.functions.get_cloned(fn_idx) {
+            .Some(f) => {
+                let start = f.entry_pc.to_u64()
+                let end = ref_env_fn_end(p, start)
+                let pc = start
+                while pc < end {
+                    match p.code.get_cloned(pc) {
+                        .Some(inst) => {
+                            if inst.op == .RefUpdate {
+                                if ref_update_env_reusable(p, start, end, pc.to_u32(), inst) {
+                                    let view = std.Vec.view_of_mut(mut flags)
+                                    view[pc] = 1u8
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    pc += 1
+                }
+            }
+            .None => {}
+        }
+        fn_idx += 1
+    }
+    flags
+}
+
 pub fn Vm.new(program: Program) -> Vm {
     let bytes: Vec<u8> = Vec.with_capacity(program.strings.len())
     for b in program.strings {
@@ -652,6 +869,9 @@ pub fn Vm.new(program: Program) -> Vm {
         handlers_cap: 0
         array_ops_cap: 0
         ref_updates_cap: 0
+        arrays_elems_cap: 0
+        arrays_spans_cap: 0
+        ref_env_reuse: compute_ref_env_reuse(program)
         live_fibers: 0
         active_fiber: std.u32.MAX
     }
@@ -768,21 +988,28 @@ pub fn Vm.array_alloc(mut vm: Vm, len: u32) -> Result<u32, LimitKind> {
     }
     let old_spans_len = vm.arrays.spans.len()
     let new_spans_len = memory_add_cost(old_spans_len, 1u64)?
-    let elems_plan = vec_len_growth_plan(off, end, 0u64, mem_size_of_value())?
-    let spans_plan = vec_len_growth_plan(
-        old_spans_len,
+    let elems_plan = vec_growth_plan(
+        vm.arrays_elems_cap,
+        end,
+        mem_size_of_value(),
+        1u64,
+    )?
+    let spans_plan = vec_growth_plan(
+        vm.arrays_spans_cap,
         new_spans_len,
-        0u64,
         mem_size_of_span_range(),
+        1u64,
     )?
     let cost = memory_add_cost(elems_plan.cost, spans_plan.cost)?
     charge_memory(mut vm, cost)?
-    if elems_plan.target > off {
+    if elems_plan.target > vm.arrays_elems_cap {
         std.Vec.reserve(mut vm.arrays.elems, elems_plan.target - off)
     }
-    if spans_plan.target > old_spans_len {
+    if spans_plan.target > vm.arrays_spans_cap {
         std.Vec.reserve(mut vm.arrays.spans, spans_plan.target - old_spans_len)
     }
+    vm.arrays_elems_cap = elems_plan.target
+    vm.arrays_spans_cap = spans_plan.target
     let idx = old_spans_len.to_u32()
     let mut_i: u32 = 0
     while mut_i < len {
@@ -872,11 +1099,18 @@ pub fn Vm.array_append_checked(mut vm: Vm, idx: u32, value: Value) -> Result<(),
     if new_elems_len > std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
-    let plan = vec_len_growth_plan(old_elems_len, new_elems_len, 0u64, mem_size_of_value())?
+    let old_cap = vm.arrays_elems_cap
+    let plan = vec_growth_plan(
+        old_cap,
+        new_elems_len,
+        mem_size_of_value(),
+        1u64,
+    )?
     charge_memory(mut vm, plan.cost)?
-    if plan.target > old_elems_len {
+    if plan.target > old_cap {
         std.Vec.reserve(mut vm.arrays.elems, plan.target - old_elems_len)
     }
+    vm.arrays_elems_cap = plan.target
     if contig {
         vm.arrays.elems.push(value)
     } else {
@@ -951,11 +1185,18 @@ pub fn Vm.array_set_checked(mut vm: Vm, idx: u32, pos: u64, value: Value) -> Res
     if new_elems_len > std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
-    let plan = vec_len_growth_plan(old_elems_len, new_elems_len, 0u64, mem_size_of_value())?
+    let old_cap = vm.arrays_elems_cap
+    let plan = vec_growth_plan(
+        old_cap,
+        new_elems_len,
+        mem_size_of_value(),
+        1u64,
+    )?
     charge_memory(mut vm, plan.cost)?
-    if plan.target > old_elems_len {
+    if plan.target > old_cap {
         std.Vec.reserve(mut vm.arrays.elems, plan.target - old_elems_len)
     }
+    vm.arrays_elems_cap = plan.target
     if !contig {
         let i: u64 = 0
         while i < sp.len.to_u64() {
@@ -982,6 +1223,33 @@ pub fn Vm.array_set_checked(mut vm: Vm, idx: u32, pos: u64, value: Value) -> Res
     sview[idx.to_u64()].off = new_off.to_u32()
     sview[idx.to_u64()].len = new_len.to_u32()
     .Ok(())
+}
+
+/// Reclaims a dead Ref.update capture env when it is still the newest array
+/// arena allocation. Compiler-generated Ref.update callbacks only copy the
+/// hidden env into locals and never expose its handle to user code, so if no
+/// later array was allocated the env span can be truncated away. Charged
+/// arena capacity is intentionally retained as a high-water mark, so a later
+/// reuse at the same depth does not double-charge `memory_bytes`.
+priv fn reclaim_ref_env(mut vm: Vm, env_idx: u32) {
+    if env_idx == std.u32.MAX {
+        return
+    }
+    let idx = env_idx.to_u64()
+    if idx + 1u64 != vm.arrays.spans.len() {
+        return
+    }
+    let sp = match vm.arrays.spans.get_cloned(idx) {
+        .Some(s) => s
+        .None => return
+    }
+    let off = sp.off.to_u64()
+    let end = off + sp.len.to_u64()
+    if end != vm.arrays.elems.len() {
+        return
+    }
+    vm.arrays.elems.truncate(off)
+    vm.arrays.spans.truncate(idx)
 }
 
 pub fn Vm.object_new(mut vm: Vm) -> Result<u32, LimitKind> {
@@ -2334,9 +2602,10 @@ priv fn dispatch_failure(mut vm: Vm, payload: Value) -> Option<u32> {
                 let n = vm.ref_updates.len()
                 let st = match vm.ref_updates.get_cloned(n - 1) {
                     .Some(st) => st
-                    .None => RefUpdateState { ref_idx: 0, frame_depth: std.u32.MAX }
+                    .None => RefUpdateState { ref_idx: 0, frame_depth: std.u32.MAX, env_idx: std.u32.MAX }
                 }
                 if st.frame_depth.to_u64() > target_depth {
+                    reclaim_ref_env(mut vm, st.env_idx)
                     vm.ref_updates.truncate(n - 1)
                 } else {
                     clean_refs = false
@@ -4620,7 +4889,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                     let st = match vm.ref_updates.get_cloned(nrefs - 1) {
                         .Some(st) => st
-                        .None => RefUpdateState { ref_idx: 0, frame_depth: 0 }
+                        .None => RefUpdateState { ref_idx: 0, frame_depth: 0, env_idx: std.u32.MAX }
                     }
                     vm.ref_updates.truncate(nrefs - 1)
                     let ci = st.ref_idx.to_u64()
@@ -4629,6 +4898,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         view[ci] = value
                     }
                     write_reg(mut vm, callee_frame.base, finished.ret_dst, value)
+                    reclaim_ref_env(mut vm, st.env_idx)
                     vm.pc = finished.ret_pc
                     continue(finished.ret_pc)
                 }
@@ -5977,9 +6247,22 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     std.Vec.reserve(mut vm.ref_updates, update_plan.target - old_ref_updates_len)
                 }
                 vm.ref_updates_cap = update_plan.target
+                let reuse_env = match vm.ref_env_reuse.get_cloned(pc.to_u64()) {
+                    .Some(flag) => flag == 1u8
+                    .None => false
+                }
+                let env_idx = if reuse_env {
+                    match env_v {
+                        .Array { idx } => idx
+                        _ => std.u32.MAX
+                    }
+                } else {
+                    std.u32.MAX
+                }
                 vm.ref_updates.push(RefUpdateState {
                     ref_idx: ridx
                     frame_depth: vm.frames.len().to_u32()
+                    env_idx
                 })
                 vm.frame_base = new_base
                 vm.pc = callee.entry_pc
