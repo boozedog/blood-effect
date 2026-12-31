@@ -1,0 +1,735 @@
+// Zero-dependency host wrapper for the blood-effect WebAssembly ABI.
+// Usable in browsers, Electron, mobile WebViews, and Node (type stripping).
+
+export type Handle = bigint | number | string;
+
+export interface DiagnosticSpan {
+  start_line: number;
+  start_col: number;
+  end_line: number;
+  end_col: number;
+  byte_start: number;
+  byte_end: number;
+}
+
+export interface Diagnostic {
+  code: string;
+  message: string;
+  hint: string;
+  span: DiagnosticSpan;
+}
+
+export interface ToolRegistration {
+  name: string;
+  description?: string;
+}
+
+export interface RegistryInput {
+  services?: string[];
+  tools?: Array<string | ToolRegistration>;
+}
+
+export interface Limits {
+  fuel?: number | bigint;
+  max_memory_bytes?: number | bigint;
+  max_fibers?: number | bigint;
+  max_tool_calls?: number | bigint;
+  max_output_bytes?: number | bigint;
+  max_call_depth?: number | bigint;
+}
+
+export interface CompileOk {
+  v: 1;
+  ok: true;
+  handle: bigint;
+}
+
+export interface CompileErr {
+  v: 1;
+  ok: false;
+  error: Diagnostic;
+}
+
+export type CompileResult = CompileOk | CompileErr;
+
+export interface ToolRequest {
+  call_id: number | bigint;
+  tool_id: number;
+  tool: string;
+  args: unknown;
+}
+
+export interface DoneStatus {
+  v: 1;
+  status: "done";
+  value: unknown;
+  logs?: string[];
+}
+
+export interface FailedStatus {
+  v: 1;
+  status: "failed";
+  error: unknown;
+  logs?: string[];
+}
+
+export interface RejectedStatus {
+  v: 1;
+  status: "rejected";
+  error: Diagnostic;
+  logs?: string[];
+}
+
+export interface LimitExceededStatus {
+  v: 1;
+  status: "limit_exceeded";
+  limit: string;
+  logs?: string[];
+}
+
+export interface NeedToolsStatus {
+  v: 1;
+  status: "need_tools";
+  batch: ToolRequest[];
+  logs?: string[];
+}
+
+export type Status =
+  | DoneStatus
+  | FailedStatus
+  | RejectedStatus
+  | LimitExceededStatus
+  | NeedToolsStatus;
+
+export interface DropOk {
+  v: 1;
+  ok: true;
+}
+
+export type DropResult = DropOk | RejectedStatus;
+
+export type ResumeResultInput =
+  | { call_id: number | bigint; ok: true; value?: unknown }
+  | { call_id: number | bigint; ok: false; error?: unknown };
+
+export type ToolHandler = (
+  args: unknown,
+  request: ToolRequest,
+) => unknown | Promise<unknown>;
+
+export interface RunOptions {
+  services?: string[];
+  tools?: Array<string | ToolRegistration>;
+  limits?: Limits;
+  handlers?: Record<string, ToolHandler>;
+}
+
+export interface BloodEffectClient {
+  abiVersion(): number;
+  dispatch(request: string | Uint8Array | Record<string, unknown>): Record<string, unknown>;
+  compile(source: string, registry?: RegistryInput): CompileResult;
+  step(handle: Handle, limits?: Limits): Status;
+  resume(handle: Handle, results: ResumeResultInput[]): Status;
+  drop(handle: Handle): DropResult;
+  run(source: string, options?: RunOptions): Promise<CompileResult | Status>;
+}
+
+export type WasmSource =
+  | ArrayBuffer
+  | ArrayBufferView
+  | WebAssembly.Module
+  | WebAssembly.Instance
+  | Response
+  | Promise<ArrayBuffer | ArrayBufferView | WebAssembly.Module | WebAssembly.Instance | Response>;
+
+interface BloodExports {
+  memory: WebAssembly.Memory;
+  __wasm_call_ctors?: () => void;
+  blood_alloc(size: number, align: number): number;
+  blood_free(ptr: number, size: number): void;
+  blood_effect_abi_version(): number;
+  blood_effect_dispatch(ptr: number, len: number): bigint | number;
+  blood_effect_response_len(handle: bigint): number;
+  blood_effect_response_copy(handle: bigint, ptr: number, len: number): number;
+  blood_effect_response_free(handle: bigint): void;
+}
+
+const SAFE_INT = 9007199254740991n;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8");
+const constructedInstances = new WeakSet<WebAssembly.Instance>();
+
+function defineField(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function toBigInt(value: unknown, what = "handle"): bigint {
+  if (typeof value === "bigint") {
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) {
+      throw new TypeError(`blood-effect: ${what} number must be a safe integer; pass a bigint`);
+    }
+    return BigInt(value);
+  }
+  if (typeof value === "string") {
+    if (!/^[0-9]+$/.test(value)) {
+      throw new TypeError(`blood-effect: invalid ${what} string`);
+    }
+    return BigInt(value);
+  }
+  throw new TypeError(`blood-effect: invalid ${what}`);
+}
+
+// Exact JSON parser: JSON integers outside Number's safe range become BigInt.
+// Wasm handles are opaque u64 values (std.hot tags high bits) and must survive
+// compile -> step/resume/drop without precision loss.
+function parseJsonExact(text: string): unknown {
+  let i = 0;
+  const n = text.length;
+
+  function fail(message: string): never {
+    throw new SyntaxError(`blood-effect: invalid JSON response (${message}) at ${i}`);
+  }
+
+  function skipWs(): void {
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 32 || c === 10 || c === 13 || c === 9) {
+        i += 1;
+      } else {
+        break;
+      }
+    }
+  }
+
+  function parseString(): string {
+    if (text.charCodeAt(i) !== 34) {
+      fail("expected string");
+    }
+    const start = i;
+    i += 1;
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 34) {
+        i += 1;
+        return JSON.parse(text.slice(start, i)) as string;
+      }
+      if (c === 92) {
+        i += 2;
+        continue;
+      }
+      if (c < 32) {
+        fail("control character in string");
+      }
+      i += 1;
+    }
+    return fail("unterminated string");
+  }
+
+  function parseNumber(): number | bigint {
+    const start = i;
+    if (text[i] === "-") {
+      i += 1;
+    }
+    let digits = 0;
+    while (i < n && text.charCodeAt(i) >= 48 && text.charCodeAt(i) <= 57) {
+      i += 1;
+      digits += 1;
+    }
+    if (digits === 0) {
+      fail("invalid number");
+    }
+    let isInteger = true;
+    if (text[i] === ".") {
+      isInteger = false;
+      i += 1;
+      let frac = 0;
+      while (i < n && text.charCodeAt(i) >= 48 && text.charCodeAt(i) <= 57) {
+        i += 1;
+        frac += 1;
+      }
+      if (frac === 0) {
+        fail("invalid fraction");
+      }
+    }
+    if (text[i] === "e" || text[i] === "E") {
+      isInteger = false;
+      i += 1;
+      if (text[i] === "+" || text[i] === "-") {
+        i += 1;
+      }
+      let exp = 0;
+      while (i < n && text.charCodeAt(i) >= 48 && text.charCodeAt(i) <= 57) {
+        i += 1;
+        exp += 1;
+      }
+      if (exp === 0) {
+        fail("invalid exponent");
+      }
+    }
+    const raw = text.slice(start, i);
+    if (isInteger) {
+      const big = BigInt(raw);
+      const magnitude = big < 0n ? -big : big;
+      return magnitude <= SAFE_INT ? Number(big) : big;
+    }
+    const value = Number(raw);
+    if (!Number.isFinite(value)) {
+      fail("number out of range");
+    }
+    return value;
+  }
+
+  function parseValue(): unknown {
+    skipWs();
+    if (i >= n) {
+      return fail("unexpected end");
+    }
+    const ch = text[i];
+    if (ch === "{") {
+      i += 1;
+      const obj: Record<string, unknown> = {};
+      skipWs();
+      if (text[i] === "}") {
+        i += 1;
+        return obj;
+      }
+      while (true) {
+        skipWs();
+        const key = parseString();
+        skipWs();
+        if (text[i] !== ":") {
+          fail("expected ':'");
+        }
+        i += 1;
+        defineField(obj, key, parseValue());
+        skipWs();
+        if (text[i] === ",") {
+          i += 1;
+          continue;
+        }
+        if (text[i] === "}") {
+          i += 1;
+          return obj;
+        }
+        fail("expected ',' or '}'");
+      }
+    }
+    if (ch === "[") {
+      i += 1;
+      const arr: unknown[] = [];
+      skipWs();
+      if (text[i] === "]") {
+        i += 1;
+        return arr;
+      }
+      while (true) {
+        arr.push(parseValue());
+        skipWs();
+        if (text[i] === ",") {
+          i += 1;
+          continue;
+        }
+        if (text[i] === "]") {
+          i += 1;
+          return arr;
+        }
+        fail("expected ',' or ']'");
+      }
+    }
+    if (ch === '"') {
+      return parseString();
+    }
+    if (text.startsWith("true", i)) {
+      i += 4;
+      return true;
+    }
+    if (text.startsWith("false", i)) {
+      i += 5;
+      return false;
+    }
+    if (text.startsWith("null", i)) {
+      i += 4;
+      return null;
+    }
+    if (ch === "-" || (ch >= "0" && ch <= "9")) {
+      return parseNumber();
+    }
+    fail("unexpected token");
+  }
+
+  const value = parseValue();
+  skipWs();
+  if (i !== n) {
+    fail("trailing data");
+  }
+  return value;
+}
+
+// Exact JSON serializer: BigInt is emitted as a raw JSON integer token so u64
+// handles reach the Wasm protocol without precision loss.
+function stringifyJson(value: unknown): string {
+  if (value === null) {
+    return "null";
+  }
+  const type = typeof value;
+  if (type === "boolean") {
+    return value ? "true" : "false";
+  }
+  if (type === "string") {
+    return JSON.stringify(value);
+  }
+  if (type === "bigint") {
+    return (value as bigint).toString();
+  }
+  if (type === "number") {
+    const num = value as number;
+    if (!Number.isFinite(num)) {
+      throw new TypeError("blood-effect: non-finite numbers must use wire value encoding");
+    }
+    return Object.is(num, -0) ? "-0" : String(num);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : stringifyJson(item))).join(",")}]`;
+  }
+  if (type === "object") {
+    const obj = value as Record<string, unknown>;
+    const parts: string[] = [];
+    for (const key of Object.keys(obj)) {
+      const item = obj[key];
+      if (item === undefined) {
+        continue;
+      }
+      parts.push(`${JSON.stringify(key)}:${stringifyJson(item)}`);
+    }
+    return `{${parts.join(",")}}`;
+  }
+  throw new TypeError(`blood-effect: cannot encode ${type} as JSON`);
+}
+
+function encodeWireValue(value: unknown, path: string): unknown {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  const type = typeof value;
+  if (type === "boolean" || type === "string") {
+    return value;
+  }
+  if (type === "bigint") {
+    const big = value as bigint;
+    if (big >= -SAFE_INT && big <= SAFE_INT) {
+      return Number(big);
+    }
+    return { $int: big.toString() };
+  }
+  if (type === "number") {
+    const num = value as number;
+    if (Number.isNaN(num)) {
+      return { $float: "NaN" };
+    }
+    if (num === Infinity) {
+      return { $float: "Infinity" };
+    }
+    if (num === -Infinity) {
+      return { $float: "-Infinity" };
+    }
+    if (Object.is(num, -0)) {
+      return { $float: "-0" };
+    }
+    return num;
+  }
+  const got = Array.isArray(value) ? "array" : type;
+  throw new TypeError(
+    `blood-effect: M1 wire values support only null, boolean, number, bigint, and string (${path} got ${got})`,
+  );
+}
+
+function decodeWireValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(decodeWireValue);
+  }
+  if (value !== null && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj);
+    if (keys.length === 1) {
+      const key = keys[0];
+      if (key === "$int" && typeof obj.$int === "string" && /^-?[0-9]+$/.test(obj.$int)) {
+        return BigInt(obj.$int);
+      }
+      if (key === "$float" && typeof obj.$float === "string") {
+        if (obj.$float === "NaN") {
+          return Number.NaN;
+        }
+        if (obj.$float === "Infinity") {
+          return Infinity;
+        }
+        if (obj.$float === "-Infinity") {
+          return -Infinity;
+        }
+        if (obj.$float === "-0") {
+          return -0;
+        }
+      }
+      if (key === "$obj" && obj.$obj !== null && typeof obj.$obj === "object" && !Array.isArray(obj.$obj)) {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(obj.$obj as Record<string, unknown>)) {
+          defineField(out, k, decodeWireValue(v));
+        }
+        return out;
+      }
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      defineField(out, k, decodeWireValue(v));
+    }
+    return out;
+  }
+  return value;
+}
+
+function decodeStatus(response: Record<string, unknown>): Status {
+  const status = { ...response } as Record<string, unknown>;
+  if (status.status === "done" && "value" in status) {
+    status.value = decodeWireValue(status.value);
+  } else if (status.status === "failed" && "error" in status) {
+    status.error = decodeWireValue(status.error);
+  } else if (status.status === "need_tools" && Array.isArray(status.batch)) {
+    status.batch = (status.batch as unknown[]).map((entry) => {
+      const req = { ...(entry as Record<string, unknown>) };
+      req.args = decodeWireValue(req.args);
+      return req;
+    });
+  }
+  return status as unknown as Status;
+}
+
+function errorPayload(error: unknown): unknown {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (typeof error === "string" || typeof error === "number" || typeof error === "bigint" || typeof error === "boolean" || error === null) {
+    return error;
+  }
+  return String(error);
+}
+
+export async function loadBloodEffect(source: WasmSource): Promise<BloodEffectClient> {
+  const resolved = await source;
+  let instance: WebAssembly.Instance;
+  if (resolved instanceof WebAssembly.Instance) {
+    instance = resolved;
+  } else {
+    let module: WebAssembly.Module;
+    if (resolved instanceof WebAssembly.Module) {
+      module = resolved;
+    } else {
+      let bytes: ArrayBuffer | ArrayBufferView;
+      if (resolved instanceof Response) {
+        bytes = await resolved.arrayBuffer();
+      } else if (resolved instanceof ArrayBuffer || ArrayBuffer.isView(resolved)) {
+        bytes = resolved;
+      } else {
+        throw new TypeError("blood-effect: unsupported Wasm source");
+      }
+      module = await WebAssembly.compile(bytes);
+    }
+    instance = await WebAssembly.instantiate(module, {});
+  }
+
+  const exports = instance.exports as unknown as BloodExports;
+  const required: Array<keyof BloodExports> = [
+    "memory",
+    "blood_alloc",
+    "blood_free",
+    "blood_effect_abi_version",
+    "blood_effect_dispatch",
+    "blood_effect_response_len",
+    "blood_effect_response_copy",
+    "blood_effect_response_free",
+  ];
+  for (const name of required) {
+    if (!(name in exports)) {
+      throw new Error(`blood-effect: missing Wasm export ${name}`);
+    }
+  }
+  if (!constructedInstances.has(instance)) {
+    constructedInstances.add(instance);
+    if (typeof exports.__wasm_call_ctors === "function") {
+      exports.__wasm_call_ctors();
+    }
+  }
+  const memory = exports.memory;
+
+  function sendRequestBytes(requestBytes: Uint8Array): string {
+    const len = requestBytes.length;
+    let requestPtr = 0;
+    if (len > 0) {
+      requestPtr = exports.blood_alloc(len, 16) >>> 0;
+      if (requestPtr === 0) {
+        throw new Error("blood-effect: blood_alloc failed for request");
+      }
+      new Uint8Array(memory.buffer, requestPtr, len).set(requestBytes);
+    }
+    let rawHandle: bigint | number;
+    try {
+      rawHandle = exports.blood_effect_dispatch(requestPtr, len);
+    } finally {
+      if (requestPtr !== 0) {
+        exports.blood_free(requestPtr, len);
+      }
+    }
+    const handle = toBigInt(rawHandle, "response handle");
+    if (handle === 0n) {
+      throw new Error("blood-effect: dispatch returned no response handle");
+    }
+    try {
+      const responseLen = exports.blood_effect_response_len(handle) >>> 0;
+      if (responseLen === 0) {
+        return "";
+      }
+      const outPtr = exports.blood_alloc(responseLen, 16) >>> 0;
+      if (outPtr === 0) {
+        throw new Error("blood-effect: blood_alloc failed for response");
+      }
+      try {
+        const copied = exports.blood_effect_response_copy(handle, outPtr, responseLen) >>> 0;
+        if (copied === 0) {
+          return "";
+        }
+        if (copied > responseLen) {
+          throw new Error("blood-effect: response_copy exceeded staged length");
+        }
+        const view = new Uint8Array(memory.buffer, outPtr, copied);
+        return decoder.decode(view);
+      } finally {
+        exports.blood_free(outPtr, responseLen);
+      }
+    } finally {
+      exports.blood_effect_response_free(handle);
+    }
+  }
+
+  function dispatchRaw(request: string | Uint8Array | Record<string, unknown>): Record<string, unknown> {
+    let bytes: Uint8Array;
+    if (typeof request === "string") {
+      bytes = encoder.encode(request);
+    } else if (request instanceof Uint8Array) {
+      bytes = request;
+    } else {
+      bytes = encoder.encode(stringifyJson(request));
+    }
+    const text = sendRequestBytes(bytes);
+    const parsed = parseJsonExact(text);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("blood-effect: protocol response must be a JSON object");
+    }
+    return parsed as Record<string, unknown>;
+  }
+
+  function compile(source: string, registry: RegistryInput = {}): CompileResult {
+    const services = registry.services ?? [];
+    const tools = (registry.tools ?? []).map((tool) => {
+      if (typeof tool === "string") {
+        return { name: tool };
+      }
+      return tool.description === undefined
+        ? { name: tool.name }
+        : { name: tool.name, description: tool.description };
+    });
+    const response = dispatchRaw({
+      v: 1,
+      op: "compile",
+      source,
+      registry: { services, tools },
+    });
+    if (response.ok === true) {
+      return { v: 1, ok: true, handle: toBigInt(response.handle, "program handle") };
+    }
+    return response as unknown as CompileErr;
+  }
+
+  function step(handle: Handle, limits?: Limits): Status {
+    const request: Record<string, unknown> = { v: 1, op: "step", handle: toBigInt(handle) };
+    if (limits !== undefined) {
+      request.limits = limits;
+    }
+    return decodeStatus(dispatchRaw(request));
+  }
+
+  function resume(handle: Handle, results: ResumeResultInput[]): Status {
+    const encoded = results.map((result) => {
+      if (result.ok === true) {
+        return {
+          call_id: result.call_id,
+          ok: true,
+          value: encodeWireValue(result.value, "resume result value"),
+        };
+      }
+      return {
+        call_id: result.call_id,
+        ok: false,
+        error: encodeWireValue(result.error, "resume result error"),
+      };
+    });
+    return decodeStatus(
+      dispatchRaw({ v: 1, op: "resume", handle: toBigInt(handle), results: encoded }),
+    );
+  }
+
+  function drop(handle: Handle): DropResult {
+    return dispatchRaw({ v: 1, op: "drop", handle: toBigInt(handle) }) as unknown as DropResult;
+  }
+
+  async function run(source: string, options: RunOptions = {}): Promise<CompileResult | Status> {
+    const compiled = compile(source, { services: options.services, tools: options.tools });
+    if (!compiled.ok) {
+      return compiled;
+    }
+    const handle = compiled.handle;
+    try {
+      let status: Status = step(handle, options.limits);
+      while (status.status === "need_tools") {
+        const batch = status.batch;
+        const results: ResumeResultInput[] = await Promise.all(
+          batch.map(async (request) => {
+            const handler = options.handlers?.[request.tool];
+            if (!handler) {
+              return {
+                call_id: request.call_id,
+                ok: false as const,
+                error: `no handler for tool: ${request.tool}`,
+              };
+            }
+            try {
+              const value = await handler(request.args, request);
+              return { call_id: request.call_id, ok: true as const, value };
+            } catch (error) {
+              return { call_id: request.call_id, ok: false as const, error: errorPayload(error) };
+            }
+          }),
+        );
+        status = resume(handle, results);
+      }
+      return status;
+    } finally {
+      drop(handle);
+    }
+  }
+
+  return {
+    abiVersion: () => exports.blood_effect_abi_version() >>> 0,
+    dispatch: dispatchRaw,
+    compile,
+    step,
+    resume,
+    drop,
+    run,
+  };
+}

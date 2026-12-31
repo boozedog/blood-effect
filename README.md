@@ -20,11 +20,37 @@ Run untrusted codemode programs safely and predictably. Programs are parsed and 
 - No general-purpose language beyond the Effect 4 subset admitted by the allow-list gate.
 - No ambient host access: capabilities are only available through the `NeedTools` protocol.
 
+## WebAssembly ABI
+
+The `wasm32-unknown-unknown` cdylib exports the versioned JSON protocol ABI (spec §6.5):
+
+- `blood_effect_abi_version() -> u32`
+- `blood_effect_dispatch(request: [u8]) -> u64`
+- `blood_effect_response_len(response_handle: u64) -> u32`
+- `blood_effect_response_copy(response_handle: u64, out: [u8]) -> u32`
+- `blood_effect_response_free(response_handle: u64)`
+
+The runtime also exports `memory`, `blood_alloc`, and `blood_free` for host scratch buffers. Requests are UTF-8 JSON with `"v": 1` (`compile`, `step`, `resume`, `drop`). Live programs are opaque `std.hot` handles; there are no host imports and no mutable globals.
+
+## JavaScript wrapper and smoke test
+
+`js/blood-effect.ts` is a zero-dependency TypeScript wrapper usable in browsers, Electron, mobile WebViews, and Node. It handles `__wasm_call_ctors()`, `blood_alloc`/`blood_free`, linear-memory view refresh after calls, exact `u64` handle serialization via `BigInt`, and the `compile -> step -> need_tools -> Promise.all -> resume -> drop` loop.
+
+```ts
+import { loadBloodEffect } from "./js/blood-effect.ts";
+
+const client = await loadBloodEffect(bytes); // Uint8Array / ArrayBuffer / Module / Instance / Response
+const result = await client.run(source, {
+  services: ["Console.log", "Clock.now"],
+  tools: [{ name: "search", description: "lookup" }],
+  handlers: { search: async (args) => `found:${args}` },
+});
+```
+
 ## Local commands
 
 ```sh
 blood-gate
-blood build --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect.wasm
+blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect.wasm
+node js/smoke.mjs
 ```
-
-The library exports `blood_effect_abi_version` and the parser-gate diagnostic entry `blood_effect_check_m1_json`, plus the standard `blood_alloc` and `blood_free` host helpers.

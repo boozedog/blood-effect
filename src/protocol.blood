@@ -1,0 +1,1233 @@
+namespace blood_effect
+
+/// One scalar wire value decoded from a `resume` result.
+priv enum WireValue {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    Str { value: str }
+}
+
+/// One decoded `resume` result matched by `call_id`.
+priv struct ResumeResult {
+    call_id: u64
+    ok: bool
+    payload: WireValue
+}
+
+/// Decoded `resume` request.
+priv struct ResumeRequest {
+    handle: u64
+    results: Vec<ResumeResult>
+}
+
+/// Decoded `step` request.
+@derive(Copy)
+priv struct StepRequest {
+    handle: u64
+    limits: Limits
+}
+
+/// Decoded `compile` request.
+priv struct CompileRequest {
+    source: str
+    services: Vec<str>
+    tools: Vec<str>
+}
+
+/// Staged response JSON bytes owned by a `std.hot` box handle.
+priv struct ResponseBox {
+    data: Vec<u8>
+    consumed: bool
+}
+
+priv fn protocol_diagnostic(message: str) -> Diagnostic {
+    diag(.Protocol, message, "send a valid v:1 JSON request", zero_span())
+}
+
+priv fn bad_handle_diagnostic() -> Diagnostic {
+    diag(.BadHandle, "unknown or dropped handle", "compile a program and use the returned handle", zero_span())
+}
+
+priv fn invalid_utf8_diagnostic() -> Diagnostic {
+    diag(.InvalidUtf8, "invalid UTF-8 request", "requests must be valid UTF-8 JSON", zero_span())
+}
+
+priv fn nonscalar_diagnostic(what: str) -> Diagnostic {
+    diag(
+        .Protocol,
+        "non-scalar value not supported in M1 for ${what}",
+        "M1 wire values must be null, boolean, number, or string",
+        zero_span(),
+    )
+}
+
+priv fn json_kind(c: std.json.Cursor, what: str) -> Result<std.json.Kind, Diagnostic> {
+    match try { c.kind()? } {
+        .Ok(k) => .Ok(k)
+        .Err(_) => .Err(protocol_diagnostic("malformed JSON for ${what}"))
+    }
+}
+
+priv fn json_field(c: std.json.Cursor, key: str) -> Result<Option<std.json.Cursor>, Diagnostic> {
+    match try { c.get_field(key)? } {
+        .Ok(found) => .Ok(found)
+        .Err(_) => .Err(protocol_diagnostic("malformed JSON while reading ${key}"))
+    }
+}
+
+priv fn string_node(c: std.json.Cursor, what: str) -> Result<str, Diagnostic> {
+    match json_kind(c, what)? {
+        .Str => match try { c.as_str()? } {
+            .Ok(s) => .Ok(s)
+            .Err(_) => .Err(protocol_diagnostic("invalid string for ${what}"))
+        }
+        _ => .Err(protocol_diagnostic("${what} must be a JSON string"))
+    }
+}
+
+priv fn bool_node(c: std.json.Cursor, what: str) -> Result<bool, Diagnostic> {
+    match json_kind(c, what)? {
+        .Bool => match try { c.as_bool()? } {
+            .Ok(v) => .Ok(v)
+            .Err(_) => .Err(protocol_diagnostic("invalid boolean for ${what}"))
+        }
+        _ => .Err(protocol_diagnostic("${what} must be a JSON boolean"))
+    }
+}
+
+priv fn parse_u64_decimal(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - 48).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1
+    }
+    .Some(acc)
+}
+
+priv fn parse_i64_decimal(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    let neg = s.byte(0) == '-'
+    let start: u64 = if neg { 1 } else { 0 }
+    if start >= s.len() {
+        return .None
+    }
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let acc: u64 = 0
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - 48).to_u64()
+        if acc > (limit - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            .Some(std.i64.MIN)
+        } else {
+            .Some(-acc.to_i64())
+        }
+    } else {
+        .Some(acc.to_i64())
+    }
+}
+
+priv fn float_from_tag(s: str) -> Option<f64> {
+    if s == "NaN" {
+        .Some(std.f64.NAN)
+    } else if s == "Infinity" {
+        .Some(std.f64.INFINITY)
+    } else if s == "-Infinity" {
+        .Some(std.f64.NEG_INFINITY)
+    } else if s == "-0" {
+        .Some(std.f64.from_bits(9223372036854775808u64))
+    } else {
+        .None
+    }
+}
+
+priv fn decode_single_int_member(c: std.json.Cursor, what: str) -> Result<u64, Diagnostic> {
+    let it = c
+    let first = match try { it.next_field()? } {
+        .Ok(opt) => opt
+        .Err(_) => return .Err(protocol_diagnostic("malformed JSON object"))
+    }
+    match first {
+        .None => .Err(protocol_diagnostic("${what} is an empty object"))
+        .Some(field) => {
+            if !std.json.key_eq(field.key_raw, "$$int") {
+                return .Err(protocol_diagnostic("${what} must be a non-negative integer"))
+            }
+            let sv = string_node(field.value, what)?
+            let value = match parse_u64_decimal(sv) {
+                .Some(v) => v
+                .None => return .Err(protocol_diagnostic("invalid $$int decimal for ${what}"))
+            }
+            match try { it.next_field()? } {
+                .Ok(.Some(_)) => .Err(protocol_diagnostic("${what} must have exactly one member"))
+                .Ok(.None) => .Ok(value)
+                .Err(_) => .Err(protocol_diagnostic("malformed JSON object"))
+            }
+        }
+    }
+}
+
+priv fn u64_node(c: std.json.Cursor, what: str) -> Result<u64, Diagnostic> {
+    match json_kind(c, what)? {
+        .Number => match try { c.as_u64()? } {
+            .Ok(v) => .Ok(v)
+            .Err(_) => .Err(protocol_diagnostic("${what} must be a non-negative integer"))
+        }
+        .Object => decode_single_int_member(c, what),
+        _ => .Err(protocol_diagnostic("${what} must be a non-negative integer"))
+    }
+}
+
+priv fn decode_wire_number(c: std.json.Cursor, what: str) -> Result<WireValue, Diagnostic> {
+    let raw = match try { c.raw()? } {
+        .Ok(bytes) => bytes
+        .Err(_) => return .Err(protocol_diagnostic("malformed JSON number for ${what}"))
+    }
+    let is_float = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '.' || b == 'e' || b == 'E' {
+            is_float = true
+        }
+        i += 1
+    }
+    if is_float {
+        match try { c.as_f64()? } {
+            .Ok(f) => .Ok(WireValue.Float { value: f })
+            .Err(_) => .Err(protocol_diagnostic("invalid JSON number for ${what}"))
+        }
+    } else {
+        match try { c.as_i64()? } {
+            .Ok(n) => .Ok(WireValue.Int { value: n })
+            .Err(_) => match try { c.as_f64()? } {
+                .Ok(f) => .Ok(WireValue.Float { value: f })
+                .Err(_) => .Err(protocol_diagnostic("JSON number out of range for ${what}"))
+            }
+        }
+    }
+}
+
+priv fn decode_wire_object(c: std.json.Cursor, what: str) -> Result<WireValue, Diagnostic> {
+    let it = c
+    let first = match try { it.next_field()? } {
+        .Ok(opt) => opt
+        .Err(_) => return .Err(protocol_diagnostic("malformed JSON object"))
+    }
+    match first {
+        .None => .Err(nonscalar_diagnostic(what)),
+        .Some(field) => {
+            let is_int = std.json.key_eq(field.key_raw, "$$int")
+            let is_float = std.json.key_eq(field.key_raw, "$$float")
+            let decoded: Result<WireValue, Diagnostic> = if is_int {
+                let sv = string_node(field.value, what)?
+                match parse_i64_decimal(sv) {
+                    .Some(v) => .Ok(WireValue.Int { value: v })
+                    .None => .Err(protocol_diagnostic("invalid $$int decimal for ${what}"))
+                }
+            } else if is_float {
+                let sv = string_node(field.value, what)?
+                match float_from_tag(sv) {
+                    .Some(v) => .Ok(WireValue.Float { value: v })
+                    .None => .Err(protocol_diagnostic("invalid $$float tag for ${what}"))
+                }
+            } else {
+                .Err(nonscalar_diagnostic(what))
+            }
+            match decoded {
+                .Err(d) => .Err(d),
+                .Ok(value) => match try { it.next_field()? } {
+                    .Ok(.None) => .Ok(value)
+                    .Ok(.Some(_)) => .Err(nonscalar_diagnostic(what))
+                    .Err(_) => .Err(protocol_diagnostic("malformed JSON object"))
+                }
+            }
+        }
+    }
+}
+
+priv fn decode_wire_value(c: std.json.Cursor, what: str) -> Result<WireValue, Diagnostic> {
+    match json_kind(c, what)? {
+        .Null => match try { c.as_null()? } {
+            .Ok(_) => .Ok(WireValue.Null)
+            .Err(_) => .Err(protocol_diagnostic("invalid null for ${what}"))
+        }
+        .Bool => {
+            let value = bool_node(c, what)?
+            .Ok(WireValue.Bool { value })
+        }
+        .Str => {
+            let value = string_node(c, what)?
+            .Ok(WireValue.Str { value })
+        }
+        .Number => decode_wire_number(c, what),
+        .Array => .Err(nonscalar_diagnostic(what)),
+        .Object => decode_wire_object(c, what),
+    }
+}
+
+priv fn push_wire_int(mut out: std.bytes.Bytes, value: i64) {
+    if value >= -9007199254740991 && value <= 9007199254740991 {
+        out.push_i64(value)
+    } else {
+        out.push_str("{\"$$int\":\"")
+        out.push_i64(value)
+        out.push_str("\"}")
+    }
+}
+
+priv fn push_wire_float(mut out: std.bytes.Bytes, x: f64) {
+    if std.f64.is_nan(x) {
+        out.push_str("{\"$$float\":\"NaN\"}")
+    } else if std.f64.is_infinite(x) {
+        if x > 0.0 {
+            out.push_str("{\"$$float\":\"Infinity\"}")
+        } else {
+            out.push_str("{\"$$float\":\"-Infinity\"}")
+        }
+    } else if x == 0.0 && std.f64.to_bits(x) == 9223372036854775808u64 {
+        out.push_str("{\"$$float\":\"-0\"}")
+    } else {
+        let text = std.text.with_capacity(32)
+        text.push_f64_shortest_compact(x)
+        out.push_str(text)
+    }
+}
+
+priv fn unwrap_error(vm: Vm, v: Value) -> Value {
+    loop (cur: Value = v, depth: u64 = 0) {
+        if depth > 16 {
+            return Value.Null
+        }
+        match cur {
+            .Error { idx } => match vm.get_error(idx) {
+                .Some(inner) => continue(inner, depth + 1)
+                .None => return Value.Null
+            }
+            _ => return cur
+        }
+    }
+}
+
+priv fn push_wire_value(vm: Vm, v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Unit | .Null => out.push_str("null")
+        .Bool { value } => {
+            if value {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+        }
+        .Int { value } => push_wire_int(mut out, value)
+        .Float { value } => push_wire_float(mut out, value)
+        .Str { idx } => match vm.get_str(idx) {
+            .Some(s) => push_json_string(mut out, s)
+            .None => out.push_str("null")
+        }
+        .Error { .. } => {
+            let inner = unwrap_error(vm, v)
+            push_wire_value(vm, inner, mut out)
+        }
+        _ => out.push_str("null")
+    }
+}
+
+priv fn push_logs(mut out: std.bytes.Bytes, logs: Vec<str>) {
+    let n = logs.len()
+    if n == 0 {
+        return
+    }
+    out.push_str(",\"logs\":[")
+    let i: u64 = 0
+    while i < n {
+        if i > 0 {
+            out.push_str(",")
+        }
+        match logs.get_view(i) {
+            .Some(s) => push_json_string(mut out, s)
+            .None => out.push_str("null")
+        }
+        i += 1
+    }
+    out.push_str("]")
+}
+
+priv fn push_batch(mut out: std.bytes.Bytes, vm: Vm, batch: Vec<ToolRequest>) {
+    out.push_str("[")
+    let i: u64 = 0
+    let n = batch.len()
+    while i < n {
+        match batch.get_view(i) {
+            .Some(req) => {
+                if i > 0 {
+                    out.push_str(",")
+                }
+                out.push_str("{\"call_id\":")
+                out.push_u64(req.call_id)
+                out.push_str(",\"tool_id\":")
+                out.push_u64(req.tool_id.to_u64())
+                out.push_str(",\"tool\":")
+                push_json_string(mut out, req.tool)
+                out.push_str(",\"args\":")
+                push_wire_value(vm, req.args, mut out)
+                out.push_str("}")
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    out.push_str("]")
+}
+
+priv fn write_status(mut out: std.bytes.Bytes, vm: Vm, status: VmStatus) {
+    match status {
+        .Done { value, logs } => {
+            out.push_str("{\"v\":1,\"status\":\"done\",\"value\":")
+            push_wire_value(vm, value, mut out)
+            push_logs(mut out, logs)
+            out.push_str("}")
+        }
+        .Failed { error, logs } => {
+            out.push_str("{\"v\":1,\"status\":\"failed\",\"error\":")
+            push_wire_value(vm, unwrap_error(vm, error), mut out)
+            push_logs(mut out, logs)
+            out.push_str("}")
+        }
+        .Rejected { error, logs } => {
+            out.push_str("{\"v\":1,\"status\":\"rejected\",\"error\":")
+            out.push_str(format_diagnostic_json(error))
+            push_logs(mut out, logs)
+            out.push_str("}")
+        }
+        .LimitExceeded { limit, logs } => {
+            out.push_str("{\"v\":1,\"status\":\"limit_exceeded\",\"limit\":")
+            push_json_string(mut out, limit.as_str())
+            push_logs(mut out, logs)
+            out.push_str("}")
+        }
+        .NeedTools { batch, logs } => {
+            out.push_str("{\"v\":1,\"status\":\"need_tools\",\"batch\":")
+            push_batch(mut out, vm, batch)
+            push_logs(mut out, logs)
+            out.push_str("}")
+        }
+    }
+}
+
+priv fn write_rejected(mut out: std.bytes.Bytes, d: Diagnostic) {
+    out.push_str("{\"v\":1,\"status\":\"rejected\",\"error\":")
+    out.push_str(format_diagnostic_json(d))
+    out.push_str("}")
+}
+
+priv fn write_compile_error(mut out: std.bytes.Bytes, d: Diagnostic) {
+    out.push_str("{\"v\":1,\"ok\":false,\"error\":")
+    out.push_str(format_diagnostic_json(d))
+    out.push_str("}")
+}
+
+priv fn decode_version_and_op(root: std.json.Cursor) -> Result<str, Diagnostic> {
+    let version_cursor = match json_field(root, "v")? {
+        .Some(c) => c
+        .None => return .Err(protocol_diagnostic("missing v"))
+    }
+    match json_kind(version_cursor, "v")? {
+        .Number => match try { version_cursor.as_u64()? } {
+            .Ok(version) => {
+                if version != 1 {
+                    return .Err(protocol_diagnostic("unsupported protocol version: expected v: 1"))
+                }
+            }
+            .Err(_) => return .Err(protocol_diagnostic("invalid protocol version"))
+        }
+        _ => return .Err(protocol_diagnostic("invalid protocol version"))
+    }
+    let op_cursor = match json_field(root, "op")? {
+        .Some(c) => c
+        .None => return .Err(protocol_diagnostic("missing op"))
+    }
+    string_node(op_cursor, "op")
+}
+
+priv fn decode_string_array(c: std.json.Cursor, what: str) -> Result<Vec<str>, Diagnostic> {
+    match json_kind(c, what)? {
+        .Array => {}
+        _ => return .Err(protocol_diagnostic("${what} must be a JSON array"))
+    }
+    let out: Vec<str> = Vec.new()
+    let it = c
+    loop {
+        let elem = match try { it.next_elem()? } {
+            .Ok(.Some(e)) => e
+            .Ok(.None) => break
+            .Err(_) => return .Err(protocol_diagnostic("malformed JSON array"))
+        };
+        out.push(string_node(elem, what)?)
+    }
+    .Ok(out)
+}
+
+priv fn decode_registry(root: std.json.Cursor) -> Result<(Vec<str>, Vec<str>), Diagnostic> {
+    let services: Vec<str> = Vec.new()
+    let tools: Vec<str> = Vec.new()
+    let registry_cursor = match json_field(root, "registry")? {
+        .Some(c) => c
+        .None => return .Ok((services, tools))
+    }
+    match json_kind(registry_cursor, "registry")? {
+        .Object => {}
+        _ => return .Err(protocol_diagnostic("registry must be a JSON object"))
+    }
+    match json_field(registry_cursor, "services")? {
+        .Some(services_cursor) => {
+            let list = decode_string_array(services_cursor, "registry.services")?
+            let i: u64 = 0
+            while i < list.len() {
+                match list.get_cloned(i) {
+                    .Some(s) => services.push(s)
+                    .None => {}
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    match json_field(registry_cursor, "tools")? {
+        .Some(tools_cursor) => {
+            match json_kind(tools_cursor, "registry.tools")? {
+                .Array => {}
+                _ => return .Err(protocol_diagnostic("registry.tools must be a JSON array"))
+            }
+            let it = tools_cursor
+            loop {
+                let elem = match try { it.next_elem()? } {
+                    .Ok(.Some(e)) => e
+                    .Ok(.None) => break
+                    .Err(_) => return .Err(protocol_diagnostic("malformed JSON array"))
+                };
+                match json_kind(elem, "registry.tools entry")? {
+                    .Object => {}
+                    _ => return .Err(protocol_diagnostic("registry.tools entries must be JSON objects"))
+                }
+                let name_cursor = match json_field(elem, "name")? {
+                    .Some(c) => c
+                    .None => return .Err(protocol_diagnostic("registered tool is missing name"))
+                }
+                let name = string_node(name_cursor, "registry.tools[].name")?
+                match json_field(elem, "description")? {
+                    .Some(description_cursor) => {
+                        let _ = string_node(description_cursor, "registry.tools[].description")?
+                    }
+                    .None => {}
+                }
+                tools.push(name)
+            }
+        }
+        .None => {}
+    }
+    .Ok((services, tools))
+}
+
+priv fn decode_compile_request(root: std.json.Cursor) -> Result<CompileRequest, Diagnostic> {
+    let source_cursor = match json_field(root, "source")? {
+        .Some(c) => c
+        .None => return .Err(protocol_diagnostic("compile request is missing source"))
+    }
+    let source = string_node(source_cursor, "source")?
+    let (services, tools) = decode_registry(root)?
+    .Ok(CompileRequest { source, services, tools })
+}
+
+priv fn decode_handle(root: std.json.Cursor) -> Result<u64, Diagnostic> {
+    let handle_cursor = match json_field(root, "handle")? {
+        .Some(c) => c
+        .None => return .Err(protocol_diagnostic("request is missing handle"))
+    }
+    u64_node(handle_cursor, "handle")
+}
+
+priv fn decode_limits(root: std.json.Cursor) -> Result<Limits, Diagnostic> {
+    let limits = Limits.default_limits()
+    let limits_cursor = match json_field(root, "limits")? {
+        .Some(c) => c
+        .None => return .Ok(limits)
+    }
+    match json_kind(limits_cursor, "limits")? {
+        .Object => {}
+        _ => return .Err(protocol_diagnostic("limits must be a JSON object"))
+    }
+    match json_field(limits_cursor, "fuel")? {
+        .Some(c) => {
+            limits.fuel = u64_node(c, "limits.fuel")?
+        }
+        .None => {}
+    }
+    match json_field(limits_cursor, "max_memory_bytes")? {
+        .Some(c) => {
+            limits.max_memory_bytes = u64_node(c, "limits.max_memory_bytes")?
+        }
+        .None => {}
+    }
+    match json_field(limits_cursor, "max_fibers")? {
+        .Some(c) => {
+            let v = u64_node(c, "limits.max_fibers")?
+            if v > std.u32.MAX.to_u64() {
+                return .Err(protocol_diagnostic("limits.max_fibers overflows u32"))
+            }
+            limits.max_fibers = v.to_u32()
+        }
+        .None => {}
+    }
+    match json_field(limits_cursor, "max_tool_calls")? {
+        .Some(c) => {
+            limits.max_tool_calls = u64_node(c, "limits.max_tool_calls")?
+        }
+        .None => {}
+    }
+    match json_field(limits_cursor, "max_output_bytes")? {
+        .Some(c) => {
+            limits.max_output_bytes = u64_node(c, "limits.max_output_bytes")?
+        }
+        .None => {}
+    }
+    match json_field(limits_cursor, "max_call_depth")? {
+        .Some(c) => {
+            let v = u64_node(c, "limits.max_call_depth")?
+            if v > std.u32.MAX.to_u64() {
+                return .Err(protocol_diagnostic("limits.max_call_depth overflows u32"))
+            }
+            limits.max_call_depth = v.to_u32()
+        }
+        .None => {}
+    }
+    .Ok(limits)
+}
+
+priv fn decode_step_request(root: std.json.Cursor) -> Result<StepRequest, Diagnostic> {
+    let handle = decode_handle(root)?
+    let limits = decode_limits(root)?
+    .Ok(StepRequest { handle, limits })
+}
+
+priv fn decode_resume_request(root: std.json.Cursor) -> Result<ResumeRequest, Diagnostic> {
+    let handle = decode_handle(root)?
+    let results: Vec<ResumeResult> = Vec.new()
+    let results_cursor = match json_field(root, "results")? {
+        .Some(c) => c
+        .None => return .Err(protocol_diagnostic("resume request is missing results"))
+    }
+    match json_kind(results_cursor, "results")? {
+        .Array => {}
+        _ => return .Err(protocol_diagnostic("results must be a JSON array"))
+    }
+    let it = results_cursor
+    loop {
+        let elem = match try { it.next_elem()? } {
+            .Ok(.Some(e)) => e
+            .Ok(.None) => break
+            .Err(_) => return .Err(protocol_diagnostic("malformed JSON array"))
+        };
+        match json_kind(elem, "results entry")? {
+            .Object => {}
+            _ => return .Err(protocol_diagnostic("results entries must be JSON objects"))
+        }
+        let call_id_cursor = match json_field(elem, "call_id")? {
+            .Some(c) => c
+            .None => return .Err(protocol_diagnostic("result is missing call_id"))
+        }
+        let call_id = u64_node(call_id_cursor, "call_id")?
+        let ok_cursor = match json_field(elem, "ok")? {
+            .Some(c) => c
+            .None => return .Err(protocol_diagnostic("result is missing ok"))
+        }
+        let ok = bool_node(ok_cursor, "ok")?
+        let field_key = if ok { "value" } else { "error" }
+        let payload_cursor = match json_field(elem, field_key)? {
+            .Some(c) => c
+            .None => return .Err(protocol_diagnostic("result is missing ${field_key}"))
+        }
+        let payload = decode_wire_value(payload_cursor, field_key)?
+        results.push(ResumeResult { call_id, ok, payload })
+    }
+    .Ok(ResumeRequest { handle, results })
+}
+
+priv fn protocol_state_diagnostic(message: str) -> Diagnostic {
+    diag(
+        .Protocol,
+        message,
+        "results must match every pending call_id exactly once",
+        zero_span(),
+    )
+}
+
+priv fn wire_value_to_vm(mut vm: Vm, w: WireValue) -> Result<Value, LimitKind> {
+    match w {
+        .Null => .Ok(Value.Null)
+        .Bool { value } => .Ok(Value.Bool { value })
+        .Int { value } => .Ok(Value.Int { value })
+        .Float { value } => .Ok(Value.Float { value })
+        .Str { value } => match vm.intern_str(value) {
+            .Ok(idx) => .Ok(Value.Str { idx })
+            .Err(kind) => .Err(kind)
+        }
+    }
+}
+
+priv fn resume_with_results(mut vm: Vm, results: Vec<ResumeResult>) -> VmStatus {
+    if vm.state != VmState.NeedTools {
+        let none: Vec<ToolResult> = Vec.new()
+        return vm.resume_tools(none.view_of())
+    }
+    let pending_id = match vm.pending_call {
+        .Some(pending) => pending.call_id
+        .None => {
+            let none: Vec<ToolResult> = Vec.new()
+            return vm.resume_tools(none.view_of())
+        }
+    }
+    if results.len() != 1 {
+        return VmStatus.Rejected {
+            error: protocol_state_diagnostic("results must contain exactly one entry per pending call")
+            logs: Vec.new()
+        }
+    }
+    let first = match results.get_cloned(0) {
+        .Some(r) => r
+        .None => {
+            return VmStatus.Rejected {
+                error: protocol_state_diagnostic("results must contain exactly one entry per pending call")
+                logs: Vec.new()
+            }
+        }
+    }
+    if first.call_id != pending_id {
+        return VmStatus.Rejected {
+            error: protocol_state_diagnostic("result call_id does not match the pending call")
+            logs: Vec.new()
+        }
+    }
+    let payload = match wire_value_to_vm(mut vm, first.payload) {
+        .Ok(v) => v
+        .Err(kind) => {
+            vm.state = VmState.LimitExceeded
+            return VmStatus.LimitExceeded { limit: kind, logs: Vec.new() }
+        }
+    }
+    let one: Vec<ToolResult> = Vec.new()
+    one.push(ToolResult { call_id: first.call_id, ok: first.ok, payload })
+    vm.resume_tools(one.view_of())
+}
+
+priv fn execute_compile(mut out: std.bytes.Bytes, move req: CompileRequest) {
+    let program = match compile_m1_source(req.source, req.services, req.tools) {
+        .Ok(p) => p
+        .Err(d) => {
+            write_compile_error(mut out, d)
+            return
+        }
+    }
+    let vm = Vm.new(program)
+    match std.hot.try_box_new<Vm>(move vm) {
+        .Ok(handle) => {
+            out.push_str("{\"v\":1,\"ok\":true,\"handle\":")
+            out.push_u64(handle)
+            out.push_str("}")
+        }
+        .Err(_) => {
+            write_compile_error(
+                mut out,
+                diag(
+                    .HandleState,
+                    "cannot allocate VM handle",
+                    "drop unused program handles and retry",
+                    zero_span(),
+                ),
+            )
+        }
+    }
+}
+
+priv fn execute_step(mut out: std.bytes.Bytes, req: StepRequest) {
+    let handle = req.handle
+    let limits = req.limits
+    let staged = std.hot.try_with_box_mut<Vm, Vec<u8>>(handle, |mut vm: Vm| -> Vec<u8> {
+        let buf = std.bytes.Bytes.new()
+        let status = vm.step(limits)
+        write_status(mut buf, vm, status)
+        buf.into_vec()
+    })
+    match staged {
+        .Some(bytes) => out.push_bytes(bytes.view_of())
+        .None => write_rejected(mut out, bad_handle_diagnostic())
+    }
+}
+
+priv fn execute_resume(mut out: std.bytes.Bytes, move req: ResumeRequest) {
+    let handle = req.handle
+    let results = req.results
+    let staged = std.hot.try_with_box_mut<Vm, Vec<u8>>(handle, |mut vm: Vm| -> Vec<u8> {
+        let buf = std.bytes.Bytes.new()
+        let status = resume_with_results(mut vm, results)
+        write_status(mut buf, vm, status)
+        buf.into_vec()
+    })
+    match staged {
+        .Some(bytes) => out.push_bytes(bytes.view_of())
+        .None => write_rejected(mut out, bad_handle_diagnostic())
+    }
+}
+
+priv fn execute_drop(mut out: std.bytes.Bytes, handle: u64) {
+    if std.hot.try_box_drop<Vm>(handle) {
+        out.push_str("{\"v\":1,\"ok\":true}")
+    } else {
+        write_rejected(mut out, bad_handle_diagnostic())
+    }
+}
+
+priv fn handle_request(mut out: std.bytes.Bytes, request: [u8]) {
+    match try { std.bytes.validate_utf8(request)? } {
+        .Ok(_) => {}
+        .Err(_) => {
+            write_rejected(mut out, invalid_utf8_diagnostic())
+            return
+        }
+    }
+    let cursor = std.json.Cursor.new(request)
+    let root = match try { cursor.next_doc()? } {
+        .Ok(.Some(doc)) => doc
+        .Ok(.None) => {
+            write_rejected(mut out, protocol_diagnostic("empty request"))
+            return
+        }
+        .Err(_) => {
+            write_rejected(mut out, protocol_diagnostic("malformed JSON request"))
+            return
+        }
+    }
+    if !cursor.at_end() {
+        write_rejected(mut out, protocol_diagnostic("trailing data after JSON request"))
+        return
+    }
+    match json_kind(root, "request") {
+        .Ok(.Object) => {}
+        .Ok(_) => {
+            write_rejected(mut out, protocol_diagnostic("request must be a JSON object"))
+            return
+        }
+        .Err(d) => {
+            write_rejected(mut out, d)
+            return
+        }
+    }
+    let op = match decode_version_and_op(root) {
+        .Ok(o) => o
+        .Err(d) => {
+            write_rejected(mut out, d)
+            return
+        }
+    }
+    if op == "compile" {
+        match decode_compile_request(root) {
+            .Ok(req) => execute_compile(mut out, move req)
+            .Err(d) => write_compile_error(mut out, d)
+        }
+        return
+    }
+    if op == "step" {
+        match decode_step_request(root) {
+            .Ok(req) => execute_step(mut out, req)
+            .Err(d) => write_rejected(mut out, d)
+        }
+        return
+    }
+    if op == "resume" {
+        match decode_resume_request(root) {
+            .Ok(req) => execute_resume(mut out, move req)
+            .Err(d) => write_rejected(mut out, d)
+        }
+        return
+    }
+    if op == "drop" {
+        match decode_handle(root) {
+            .Ok(handle) => execute_drop(mut out, handle)
+            .Err(d) => write_rejected(mut out, d)
+        }
+        return
+    }
+    write_rejected(mut out, protocol_diagnostic("unknown op: ${op}"))
+}
+
+/// Dispatches one JSON protocol request, returning the response JSON bytes.
+pub fn dispatch_bytes(request: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    handle_request(mut out, request)
+    out.into_vec()
+}
+
+/// Executes one request and stages its response in a `std.hot` box.
+pub fn stage_response(request: [u8]) -> u64 {
+    let data = dispatch_bytes(request)
+    let staged = ResponseBox { data, consumed: false }
+    match std.hot.try_box_new<ResponseBox>(move staged) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+/// Byte length of a staged response, or 0 for an unknown handle.
+pub fn response_len(response_handle: u64) -> u32 {
+    let found: Option<u32> = std.hot.try_with_box<ResponseBox, u32>(
+        response_handle,
+        |b: ResponseBox| -> u32 {
+            let n = b.data.len()
+            if n > std.u32.MAX.to_u64() {
+                std.u32.MAX
+            } else {
+                n.to_u32()
+            }
+        },
+    )
+    match found {
+        .Some(n) => n
+        .None => 0
+    }
+}
+
+/// Copies the staged response into `out` and consumes it. When `out` is too
+/// small, copies nothing and returns the required byte count without consuming.
+pub fn response_copy(response_handle: u64, mut out: [u8]) -> u32 {
+    match std.hot.try_box_take<ResponseBox>(response_handle) {
+        .None => 0,
+        .Some(rb) => {
+            let n = rb.data.len()
+            let copied: u32 = if rb.consumed {
+                0
+            } else if out.len() < n {
+                if n > std.u32.MAX.to_u64() {
+                    std.u32.MAX
+                } else {
+                    n.to_u32()
+                }
+            } else {
+                let data = rb.data.view_of()
+                let i: u64 = 0
+                while i < n {
+                    out[i] = data[i]
+                    i += 1
+                }
+                rb.consumed = true
+                n.to_u32()
+            }
+            let leftover = std.hot.try_box_put<ResponseBox>(response_handle, move rb)
+            let _ = leftover
+            copied
+        }
+    }
+}
+
+/// Frees a staged response box; unknown handles are ignored.
+pub fn response_free(response_handle: u64) {
+    let _ = std.hot.try_box_drop<ResponseBox>(response_handle)
+}
+
+test "protocol compile step resume drop lifecycle preserves log deltas and handle state" {
+    let compile_req = r#"{"v":1,"op":"compile","source":"import { Effect, Console, Clock } from \"effect\"\nimport { search } from \"tools\"\nEffect.gen(function* () {\n    yield* Console.log(\"before\")\n    yield* Clock.now\n    yield* search(\"alpha\")\n    yield* Console.log(\"after\")\n    return 7\n})","registry":{"services":["Console.log","Clock.now"],"tools":[{"name":"search","description":"lookup"}]}}"#
+    let compile_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(compile_req)).view_of())
+    assert compile_resp.contains("\"v\":1,\"ok\":true,\"handle\":")
+    let handle: u64 = 0
+    match try { compile_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < compile_resp.len() - 1 {
+                handle = handle * 10u64 + (compile_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert handle != 0
+
+    let step_req = std.text.with_capacity(80)
+    step_req.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    step_req.push_u64(handle)
+    step_req.push("}")
+    let step_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(step_req)).view_of())
+    assert step_resp.contains("\"v\":1,\"status\":\"need_tools\"")
+    assert step_resp.contains("\"call_id\":1")
+    assert step_resp.contains("\"tool\":\"search\"")
+    assert step_resp.contains("\"args\":\"alpha\"")
+    assert step_resp.contains("\"logs\":[\"before\"]")
+    assert !step_resp.contains("after")
+
+    let bad_id_req = std.text.with_capacity(128)
+    bad_id_req.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    bad_id_req.push_u64(handle)
+    bad_id_req.push(",\"results\":[{\"call_id\":2,\"ok\":true,\"value\":\"x\"}]}")
+    let bad_id_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(bad_id_req)).view_of())
+    assert bad_id_resp.contains("\"status\":\"rejected\"")
+    assert bad_id_resp.contains("\"code\":\"E_PROTOCOL\"")
+
+    let bad_value_req = std.text.with_capacity(128)
+    bad_value_req.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    bad_value_req.push_u64(handle)
+    bad_value_req.push(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":[1]}]}")
+    let bad_value_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(bad_value_req)).view_of())
+    assert bad_value_resp.contains("\"status\":\"rejected\"")
+    assert bad_value_resp.contains("\"code\":\"E_PROTOCOL\"")
+
+    let resume_req = std.text.with_capacity(128)
+    resume_req.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    resume_req.push_u64(handle)
+    resume_req.push(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":\"beta\"}]}")
+    let resume_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(resume_req)).view_of())
+    assert resume_resp.contains("\"status\":\"done\"")
+    assert resume_resp.contains("\"value\":7")
+    assert resume_resp.contains("\"logs\":[\"after\"]")
+    assert !resume_resp.contains("before")
+
+    let second_step = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(step_req)).view_of())
+    assert second_step.contains("\"status\":\"rejected\"")
+    assert second_step.contains("\"code\":\"E_HANDLE_STATE\"")
+
+    let drop_req = std.text.with_capacity(80)
+    drop_req.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    drop_req.push_u64(handle)
+    drop_req.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_req)).view_of()) == "{\"v\":1,\"ok\":true}"
+    let double_drop = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_req)).view_of())
+    assert double_drop.contains("\"status\":\"rejected\"")
+    assert double_drop.contains("\"code\":\"E_BAD_HANDLE\"")
+}
+
+test "protocol tool failure, fuel limit and compile diagnostics" {
+    let tool_compile = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nimport { search } from \"tools\"\nEffect.gen(function* () {\n    yield* search(\"x\")\n    return 1\n})","registry":{"services":[],"tools":[{"name":"search"}]}}"#
+    let compile_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_compile)).view_of())
+    let handle: u64 = 0
+    match try { compile_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < compile_resp.len() - 1 {
+                handle = handle * 10u64 + (compile_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert handle != 0
+    let step_req = std.text.with_capacity(80)
+    step_req.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    step_req.push_u64(handle)
+    step_req.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(step_req)).view_of()).contains("\"status\":\"need_tools\"")
+    let fail_req = std.text.with_capacity(128)
+    fail_req.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    fail_req.push_u64(handle)
+    fail_req.push(",\"results\":[{\"call_id\":1,\"ok\":false,\"error\":\"timeout\"}]}")
+    let fail_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(fail_req)).view_of())
+    assert fail_resp.contains("\"status\":\"failed\"")
+    assert fail_resp.contains("\"error\":\"timeout\"")
+    let drop_req = std.text.with_capacity(80)
+    drop_req.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    drop_req.push_u64(handle)
+    drop_req.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_req)).view_of()).contains("\"ok\":true")
+
+    let limit_compile = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nEffect.succeed(1)","registry":{"services":[],"tools":[]}}"#
+    let limit_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(limit_compile)).view_of())
+    let limit_handle: u64 = 0
+    match try { limit_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < limit_resp.len() - 1 {
+                limit_handle = limit_handle * 10u64 + (limit_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    let limit_step = std.text.with_capacity(96)
+    limit_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    limit_step.push_u64(limit_handle)
+    limit_step.push(",\"limits\":{\"fuel\":0}}")
+    let limit_step_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(limit_step)).view_of())
+    assert limit_step_resp.contains("\"status\":\"limit_exceeded\"")
+    assert limit_step_resp.contains("\"limit\":\"fuel\"")
+
+    let limit_drop = std.text.with_capacity(80)
+    limit_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    limit_drop.push_u64(limit_handle)
+    limit_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(limit_drop)).view_of()).contains("\"ok\":true")
+
+    let ok_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(limit_compile)).view_of())
+    assert ok_resp.contains("\"ok\":true")
+    let retry_handle: u64 = 0
+    match try { ok_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < ok_resp.len() - 1 {
+                retry_handle = retry_handle * 10u64 + (ok_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    let retry_step = std.text.with_capacity(80)
+    retry_step.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    retry_step.push_u64(retry_handle)
+    retry_step.push("}")
+    let retry_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(retry_step)).view_of())
+    assert retry_resp.contains("\"status\":\"done\"")
+    assert retry_resp.contains("\"value\":1")
+    let retry_drop = std.text.with_capacity(80)
+    retry_drop.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    retry_drop.push_u64(retry_handle)
+    retry_drop.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(retry_drop)).view_of()).contains("\"ok\":true")
+
+    let bad_compile = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nEffect.gen(function* () {\n    const v = \"é\"; while (true) {}\n})","registry":{"services":[],"tools":[]}}"#
+    let bad_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(bad_compile)).view_of())
+    assert bad_resp.contains("\"v\":1,\"ok\":false")
+    assert bad_resp.contains("\"code\":\"E_UNSUPPORTED_SYNTAX\"")
+    assert bad_resp.contains("\"message\":\"unsupported: while\"")
+    assert bad_resp.contains("\"hint\":\"use for..of or Effect.forEach\"")
+    assert bad_resp.contains("\"span\":{\"start_line\":3,\"start_col\":20,\"end_line\":3,\"end_col\":25,\"byte_start\":78,\"byte_end\":83}")
+}
+
+test "protocol rejects malformed frames, limits and handles" {
+    let bad_v = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str("{\"v\":2,\"op\":\"drop\",\"handle\":1}")).view_of())
+    assert bad_v.contains("\"status\":\"rejected\"")
+    assert bad_v.contains("\"code\":\"E_PROTOCOL\"")
+    let missing_v = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str("{\"op\":\"drop\",\"handle\":1}")).view_of())
+    assert missing_v.contains("\"code\":\"E_PROTOCOL\"")
+    let malformed = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str("{\"v\":1")).view_of())
+    assert malformed.contains("\"code\":\"E_PROTOCOL\"")
+    let unknown_op = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str("{\"v\":1,\"op\":\"bogus\"}")).view_of())
+    assert unknown_op.contains("\"code\":\"E_PROTOCOL\"")
+    let bad_handle = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str("{\"v\":1,\"op\":\"drop\",\"handle\":123456789}")).view_of())
+    assert bad_handle.contains("\"code\":\"E_BAD_HANDLE\"")
+    let negative_limit = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str("{\"v\":1,\"op\":\"step\",\"handle\":1,\"limits\":{\"fuel\":-1}}")).view_of())
+    assert negative_limit.contains("\"code\":\"E_PROTOCOL\"")
+    let overflow_limit = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str("{\"v\":1,\"op\":\"step\",\"handle\":1,\"limits\":{\"max_fibers\":4294967296}}")).view_of())
+    assert overflow_limit.contains("\"code\":\"E_PROTOCOL\"")
+
+    let bad = std.bytes.Bytes.with_capacity(1)
+    bad.push_byte(255)
+    let resp = dispatch_bytes(bad.view_of())
+    let text = std.text.from_utf8_lossy(resp.view_of())
+    assert text.contains("\"status\":\"rejected\"")
+    assert text.contains("\"code\":\"E_INVALID_UTF8\"")
+}
+
+test "wire value escapes encode and round-trip through tool results" {
+    let out = std.bytes.Bytes.new()
+    push_wire_int(mut out, 42)
+    assert std.text.from_utf8_lossy(out.view_of()) == "42"
+    out.clear()
+    push_wire_int(mut out, -9007199254740992)
+    assert std.text.from_utf8_lossy(out.view_of()) == "{\"$$int\":\"-9007199254740992\"}"
+    out.clear()
+    push_wire_float(mut out, std.f64.NAN)
+    assert std.text.from_utf8_lossy(out.view_of()) == "{\"$$float\":\"NaN\"}"
+    out.clear()
+    push_wire_float(mut out, std.f64.INFINITY)
+    assert std.text.from_utf8_lossy(out.view_of()) == "{\"$$float\":\"Infinity\"}"
+    out.clear()
+    push_wire_float(mut out, std.f64.NEG_INFINITY)
+    assert std.text.from_utf8_lossy(out.view_of()) == "{\"$$float\":\"-Infinity\"}"
+    out.clear()
+    push_wire_float(mut out, std.f64.from_bits(9223372036854775808u64))
+    assert std.text.from_utf8_lossy(out.view_of()) == "{\"$$float\":\"-0\"}"
+    out.clear()
+    push_wire_float(mut out, 1.5)
+    assert std.text.from_utf8_lossy(out.view_of()) == "1.5"
+
+    let compile_req = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nimport { search } from \"tools\"\nEffect.gen(function* () {\n    yield* search(\"x\")\n    return 7\n})","registry":{"services":[],"tools":[{"name":"search"}]}}"#
+    let cases: Vec<str> = Vec.new()
+    cases.push("42")
+    cases.push("{\"$$int\":\"9007199254740992\"}")
+    cases.push("{\"$$int\":\"-9007199254740992\"}")
+    cases.push("{\"$$float\":\"NaN\"}")
+    cases.push("{\"$$float\":\"Infinity\"}")
+    cases.push("{\"$$float\":\"-Infinity\"}")
+    cases.push("{\"$$float\":\"-0\"}")
+    let expected: Vec<str> = Vec.new()
+    expected.push("\"error\":42")
+    expected.push("\"error\":{\"$$int\":\"9007199254740992\"}")
+    expected.push("\"error\":{\"$$int\":\"-9007199254740992\"}")
+    expected.push("\"error\":{\"$$float\":\"NaN\"}")
+    expected.push("\"error\":{\"$$float\":\"Infinity\"}")
+    expected.push("\"error\":{\"$$float\":\"-Infinity\"}")
+    expected.push("\"error\":{\"$$float\":\"-0\"}")
+    let i: u64 = 0
+    while i < cases.len() {
+        let compile_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(compile_req)).view_of())
+        let handle: u64 = 0
+        match try { compile_resp.find("\"handle\":")? } {
+            .Ok(pos) => {
+                let j = pos + 9
+                while j < compile_resp.len() - 1 {
+                    handle = handle * 10u64 + (compile_resp.byte(j) - 48).to_u64()
+                    j += 1
+                }
+            }
+            .Err(_) => assert false
+        }
+        assert handle != 0
+        let step_req = std.text.with_capacity(80)
+        step_req.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+        step_req.push_u64(handle)
+        step_req.push("}")
+        assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(step_req)).view_of()).contains("\"status\":\"need_tools\"")
+        let case_json = match cases.get_cloned(i) {
+            .Some(c) => c
+            .None => ""
+        }
+        let resume_req = std.text.with_capacity(192)
+        resume_req.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
+        resume_req.push_u64(handle)
+        resume_req.push(",\"results\":[{\"call_id\":1,\"ok\":false,\"error\":")
+        resume_req.push(case_json)
+        resume_req.push("}]}")
+        let resume_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(resume_req)).view_of())
+        match expected.get_cloned(i) {
+            .Some(want) => assert resume_resp.contains(want)
+            .None => assert false
+        }
+        let drop_req = std.text.with_capacity(80)
+        drop_req.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+        drop_req.push_u64(handle)
+        drop_req.push("}")
+        assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_req)).view_of()).contains("\"ok\":true")
+        i += 1
+    }
+}

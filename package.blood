@@ -1,5 +1,15 @@
 Package {
     name: "blood-effect"
     version: "0.1.0"
-    ffi: Ffi { symbols: ["blood_effect_abi_version", "blood_effect_check_m1_json", "blood_effect_verify_m1", "blood_effect_run_m1"] }
+    ffi: Ffi {
+        symbols: [
+            "blood_alloc",
+            "blood_free",
+            "blood_effect_abi_version",
+            "blood_effect_dispatch",
+            "blood_effect_response_len",
+            "blood_effect_response_copy",
+            "blood_effect_response_free",
+        ]
+    }
 }

@@ -1,0 +1,27 @@
+namespace blood_effect
+
+/// Result of compiling and stepping an M1 source string once.
+pub struct M1Outcome {
+    pub vm: Option<Vm>
+    pub status: VmStatus
+}
+
+/// Compiles and runs an M1 source string with the supplied limits.
+pub fn run_m1_source(
+    source: str,
+    services: [str],
+    tools: [str],
+    limits: Limits,
+) -> M1Outcome {
+    match compile_m1_source(source, services, tools) {
+        .Ok(program) => {
+            let vm = Vm.new(program)
+            let status = vm.step(limits)
+            M1Outcome { vm: .Some(vm), status }
+        }
+        .Err(d) => M1Outcome {
+            vm: .None
+            status: VmStatus.Rejected { error: d, logs: Vec.new() }
+        }
+    }
+}
