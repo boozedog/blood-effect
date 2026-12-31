@@ -38,6 +38,20 @@ jobs:
         run: nix flake check --print-build-logs
       - name: Build wasm32 cdylib
         run: nix develop --command blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect.wasm
+      - name: Post-process wasm with wasm-opt -Oz
+        run: |
+          set -euo pipefail
+          trap 'rm -f target/blood_effect.wasm.tmp' EXIT
+          nix develop --command wasm-opt \
+            --mvp-features \
+            --enable-simd \
+            --enable-bulk-memory \
+            --enable-sign-ext \
+            --enable-nontrapping-float-to-int \
+            --enable-mutable-globals \
+            -Oz target/blood_effect.wasm \
+            -o target/blood_effect.wasm.tmp
+          mv target/blood_effect.wasm.tmp target/blood_effect.wasm
       - name: Check wasm size
         run: node js/check-size.mjs
       - name: Run Wasm benchmarks
