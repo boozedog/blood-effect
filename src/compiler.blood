@@ -2534,7 +2534,7 @@ priv fn compile_lifted_body(
             mutable: false
         })
     }
-    if cb.param_count >= 2 {
+    if !task.is_ref_update && cb.param_count >= 2 {
         let p2 = c.alloc_reg()?
         let _ = c.emit(Inst { op: .Move, a: p2, b: 1, c: 0, imm: 0 })
         c.locals.push(Binding {
@@ -2543,9 +2543,13 @@ priv fn compile_lifted_body(
             mutable: false
         })
     }
-    let env_slot: u16 = if task.is_ref_update { 1 } else { 2 }
-    let env_reg = c.alloc_reg()?
-    let _ = c.emit(Inst { op: .Move, a: env_reg, b: env_slot, c: 0, imm: 0 })
+    let env_reg: u16 = if task.is_ref_update {
+        1
+    } else {
+        let slot = c.alloc_reg()?
+        let _ = c.emit(Inst { op: .Move, a: slot, b: 2, c: 0, imm: 0 })
+        slot
+    }
     let ci: u64 = 0
     while ci < task.captures.len() {
         let spec = match task.captures.get_cloned(ci) {

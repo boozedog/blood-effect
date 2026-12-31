@@ -494,7 +494,25 @@ Effect.succeed([${Array(65536).fill("1").join(",")}])`,
   );
 });
 
-await probe("#50 capturing-callback repeat keeps wasm linear memory tightly bounded", async () => {
+await probe("#53 capturing-callback repeat reuses capture env and stays flat", async () => {
+  const flatSource = `import { Effect, Ref, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const a = 1
+    const b = 2
+    const c = 3
+    const d = 4
+    yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Ref.update(r, (x) => x + a + b + c + d)
+    }), Schedule.recurs(5000))
+    return yield* Ref.get(r)
+})`;
+  const flatFresh = await freshClient();
+  const flatResult = await flatFresh.client.run(flatSource);
+  assertDone(flatResult, "#53 capturing repeat flat");
+  assertEqual(flatResult.value, 50_010, "#53 capturing repeat flat value");
+  assertMemoryBounded(flatFresh, 256 * 1024, "#53 capturing repeat flat memory");
+
   const source = `import { Effect, Ref, Schedule } from "effect"
 export default Effect.gen(function* () {
     const r = yield* Ref.make(0)
@@ -515,11 +533,11 @@ export default Effect.gen(function* () {
       max_call_depth: 262144,
     },
   });
-  assertLimitExceeded(defaultResult, "memory", "#50 capturing repeat default clamp");
+  assertLimitExceeded(defaultResult, "fuel", "#53 capturing repeat default clamp");
   assertMemoryBounded(
     defaultFresh,
-    16 * 1024 * 1024 + 256 * 1024,
-    "#50 capturing repeat default clamp",
+    256 * 1024,
+    "#53 capturing repeat default clamp",
   );
 
   const tightMax = 2 * 1024 * 1024;
@@ -527,11 +545,35 @@ export default Effect.gen(function* () {
   const tightResult = await tightFresh.client.run(source, {
     limits: { max_memory_bytes: tightMax },
   });
-  assertLimitExceeded(tightResult, "memory", "#50 capturing repeat tight budget");
+  assertLimitExceeded(tightResult, "fuel", "#53 capturing repeat tight budget");
   assertMemoryBounded(
     tightFresh,
+    256 * 1024,
+    "#53 capturing repeat tight budget",
+  );
+
+  const escapingSource = `import { Effect, Ref, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const a = 1
+    const b = 2
+    return yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Ref.update(r, (x) => [x, a, b])
+    }), Schedule.recurs(999999999999999999999999999999999))
+})`;
+  const escapingFresh = await freshClient();
+  const escapingResult = await escapingFresh.client.run(escapingSource, {
+    limits: { max_memory_bytes: tightMax },
+  });
+  assertLimitExceeded(
+    escapingResult,
+    "memory",
+    "#53 escaping user allocations still hit memory",
+  );
+  assertMemoryBounded(
+    escapingFresh,
     tightMax + 256 * 1024,
-    "#50 capturing repeat tight budget",
+    "#53 escaping user allocations still hit memory",
   );
 });
 
@@ -2099,8 +2141,8 @@ export default Effect.gen(function* () {
       max_memory_bytes: 18446744073709551615n,
     },
   });
-  assertLimitExceeded(captureResult, "memory", "#40 repeat capturing callback extreme limits");
-  assertMemoryBounded(captureFresh, 32 * 1024 * 1024, "#40 repeat capturing callback extreme limits");
+  assertLimitExceeded(captureResult, "fuel", "#40 repeat capturing callback extreme limits");
+  assertMemoryBounded(captureFresh, 256 * 1024, "#40 repeat capturing callback extreme limits");
 
   const outputFresh = await freshClient();
   const repeatOutput = `import { Effect, Console, Schedule } from "effect"
