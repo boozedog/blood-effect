@@ -164,6 +164,10 @@ struct Fiber {
     timeout_has_deadline: bool
     joiners: Vec<u32>
     ref_updates: Vec<RefUpdateState>
+    frames_cap: u64
+    handlers_cap: u64
+    array_ops_cap: u64
+    ref_updates_cap: u64
 }
 
 /// Result of one `step` or `resume_tools` call. `logs` is the delta since the
@@ -288,6 +292,10 @@ pub struct Vm {
     groups: Vec<AwaitGroup>
     race_groups: Vec<RaceGroup>
     ref_updates: Vec<RefUpdateState>
+    frames_cap: u64
+    handlers_cap: u64
+    array_ops_cap: u64
+    ref_updates_cap: u64
     pub live_fibers: u32
     active_fiber: u32
 }
@@ -368,6 +376,192 @@ priv fn mem_size_of_inst() -> u64 {
     16
 }
 
+priv fn mem_size_of_fiber() -> u64 {
+    std.mem.size_of<Fiber>()
+}
+
+priv fn mem_size_of_handler_entry() -> u64 {
+    std.mem.size_of<HandlerEntry>()
+}
+
+priv fn mem_size_of_frame() -> u64 {
+    std.mem.size_of<Frame>()
+}
+
+priv fn mem_size_of_obj_entry() -> u64 {
+    std.mem.size_of<ObjEntry>()
+}
+
+priv fn mem_size_of_span_range() -> u64 {
+    std.mem.size_of<SpanRange>()
+}
+
+priv fn mem_size_of_str_span() -> u64 {
+    std.mem.size_of<StrSpan>()
+}
+
+priv fn mem_size_of_str_slot() -> u64 {
+    std.mem.size_of<str>()
+}
+
+priv fn mem_size_of_ref_update() -> u64 {
+    std.mem.size_of<RefUpdateState>()
+}
+
+priv fn mem_size_of_array_op() -> u64 {
+    std.mem.size_of<ArrayOpState>()
+}
+
+priv fn mem_size_of_await_group() -> u64 {
+    std.mem.size_of<AwaitGroup>()
+}
+
+priv fn mem_size_of_race_group() -> u64 {
+    std.mem.size_of<RaceGroup>()
+}
+
+priv fn memory_add_cost(a: u64, b: u64) -> Result<u64, LimitKind> {
+    match try { a.checked_add(b)? } {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err(.Memory)
+    }
+}
+
+priv fn memory_mul_cost(a: u64, b: u64) -> Result<u64, LimitKind> {
+    match try { a.checked_mul(b)? } {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err(.Memory)
+    }
+}
+
+@derive(Copy)
+priv struct VecPlan {
+    cost: u64
+    target: u64
+}
+
+@derive(Copy)
+priv struct SpawnPlan {
+    cost: u64
+    fibers_target: u64
+    children_target: u64
+}
+
+/// Deterministic capacity series: start at `base_cap` (or `min_cap` when it
+/// is zero) and double until the capacity can hold `need` slots. Charging uses
+/// this requested capacity rather than host allocator rounding, so native and
+/// wasm32 report identical memory numbers and every growth is bounded.
+priv fn vec_cap_grow(old_cap: u64, need: u64, min_cap: u64) -> Result<u64, LimitKind> {
+    if need == 0 {
+        return .Ok(0)
+    }
+    let cap = if old_cap == 0 { min_cap } else { old_cap }
+    while cap < need {
+        cap = memory_mul_cost(cap, 2u64)?
+    }
+    .Ok(cap)
+}
+
+/// Capacity-growth plan from an already charged logical capacity to `need`.
+priv fn vec_growth_plan(
+    old_cap: u64,
+    need: u64,
+    elem_size: u64,
+    min_cap: u64,
+) -> Result<VecPlan, LimitKind> {
+    let target = vec_cap_grow(old_cap, need, min_cap)?
+    if target <= old_cap {
+        return .Ok(VecPlan { cost: 0, target: old_cap })
+    }
+    let cost = memory_mul_cost(target - old_cap, elem_size)?
+    .Ok(VecPlan { cost, target })
+}
+
+/// Growth plan for a never-shrinking vector whose charged capacity is derived
+/// from `old_len` over an initial preallocated `base_cap`.
+priv fn vec_len_growth_plan(
+    old_len: u64,
+    need: u64,
+    base_cap: u64,
+    elem_size: u64,
+) -> Result<VecPlan, LimitKind> {
+    let old_cap = vec_cap_grow(base_cap, old_len, 1u64)?
+    vec_growth_plan(old_cap, need, elem_size, 1u64)
+}
+
+priv fn spawn_fiber_memory_cost(
+    vm: Vm,
+    reg_count: u64,
+    parent: u32,
+) -> Result<SpawnPlan, LimitKind> {
+    let fibers_len = vm.fibers.len()
+    let fibers_need = memory_add_cost(fibers_len, 1u64)?
+    let fibers_plan = vec_len_growth_plan(fibers_len, fibers_need, 0u64, mem_size_of_fiber())?
+    let regs_cap = vec_cap_grow(0u64, reg_count, 1u64)?
+    let regs_cost = memory_mul_cost(regs_cap, mem_size_of_value())?
+    let frame_cost = mem_size_of_frame()
+    let children_target: u64 = 0
+    let mut_children_target = children_target
+    let mut_children_cost: u64 = 0
+    let pi = parent.to_u64()
+    if pi < fibers_len {
+        let ch_len = {
+            let fview = std.Vec.view_of(vm.fibers)
+            fview[pi].children.len()
+        }
+        let ch_need = memory_add_cost(ch_len, 1u64)?
+        let ch_plan = vec_len_growth_plan(ch_len, ch_need, 0u64, std.mem.size_of<u32>())?
+        mut_children_target = ch_plan.target
+        mut_children_cost = ch_plan.cost
+    }
+    let a = memory_add_cost(fibers_plan.cost, regs_cost)?
+    let b = memory_add_cost(a, frame_cost)?
+    let cost = memory_add_cost(b, mut_children_cost)?
+    .Ok(SpawnPlan {
+        cost
+        fibers_target: fibers_plan.target
+        children_target: mut_children_target
+    })
+}
+
+priv fn reserve_fiber_store(mut vm: Vm, target: u64) {
+    let len = vm.fibers.len()
+    if target > len {
+        std.Vec.reserve(mut vm.fibers, target - len)
+    }
+}
+
+priv fn reserve_fiber_children(mut vm: Vm, parent: u32, target: u64) {
+    if target == 0 {
+        return
+    }
+    let pi = parent.to_u64()
+    if pi >= vm.fibers.len() {
+        return
+    }
+    let ch_len = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[pi].children.len()
+    }
+    if target > ch_len {
+        let fview = std.Vec.view_of_mut(mut vm.fibers)
+        std.Vec.reserve(mut fview[pi].children, target - ch_len)
+    }
+}
+
+priv fn push_array_op_charged(mut vm: Vm, state: ArrayOpState) -> Result<(), LimitKind> {
+    let old_len = vm.array_ops.len()
+    let new_len = memory_add_cost(old_len, 1u64)?
+    let plan = vec_growth_plan(vm.array_ops_cap, new_len, mem_size_of_array_op(), 1u64)?
+    charge_memory(mut vm, plan.cost)?
+    if plan.target > old_len {
+        std.Vec.reserve(mut vm.array_ops, plan.target - old_len)
+    }
+    vm.array_ops_cap = plan.target
+    vm.array_ops.push(state)
+    .Ok(())
+}
+
 priv fn program_memory(p: Program) -> u64 {
     let total = p.code.len() * mem_size_of_inst()
     total += p.const_pool.len() * mem_size_of_value()
@@ -399,7 +593,16 @@ pub fn Vm.new(program: Program) -> Vm {
         .Some(f) => f.reg_count.to_u64()
         .None => 0
     }
-    let regs: Vec<Value> = Vec.with_capacity(root_regs)
+    let regs_cap: u64 = if root_regs == 0 {
+        0
+    } else {
+        let c: u64 = 1
+        while c < root_regs {
+            c = c * 2
+        }
+        c
+    }
+    let regs: Vec<Value> = Vec.with_capacity(regs_cap)
     let i: u64 = 0
     while i < root_regs {
         regs.push(Value.Unit)
@@ -445,6 +648,10 @@ pub fn Vm.new(program: Program) -> Vm {
         groups: Vec.new()
         race_groups: Vec.new()
         ref_updates: Vec.new()
+        frames_cap: 0
+        handlers_cap: 0
+        array_ops_cap: 0
+        ref_updates_cap: 0
         live_fibers: 0
         active_fiber: std.u32.MAX
     }
@@ -471,8 +678,9 @@ pub fn Vm.get_error(vm: Vm, idx: u32) -> Option<Value> {
     vm.errors.entries.get_cloned(idx.to_u64())
 }
 
-/// Appends a runtime string to the arena, charging UTF-8 bytes plus span
-/// before mutating. Returns `Err(Memory)` when the limit would be exceeded.
+/// Appends a runtime string to the arena, charging byte and span capacity
+/// growth before mutating. Returns `Err(Memory)` when the limit would be
+/// exceeded.
 pub fn Vm.intern_str(mut vm: Vm, s: str) -> Result<u32, LimitKind> {
     let len = s.len()
     if len > std.u32.MAX.to_u64() {
@@ -489,12 +697,29 @@ pub fn Vm.intern_str(mut vm: Vm, s: str) -> Result<u32, LimitKind> {
     if end > std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
-    let cost = match try { len.checked_add(8u64)? } {
-        .Ok(v) => v
-        .Err(_) => return .Err(.Memory)
-    }
+    let old_spans_len = vm.strings.spans.len()
+    let new_spans_len = memory_add_cost(old_spans_len, 1u64)?
+    let bytes_plan = vec_len_growth_plan(
+        off,
+        end,
+        vm.program.strings.len(),
+        std.mem.size_of<u8>(),
+    )?
+    let spans_plan = vec_len_growth_plan(
+        old_spans_len,
+        new_spans_len,
+        vm.program.string_spans.len(),
+        mem_size_of_str_span(),
+    )?
+    let cost = memory_add_cost(bytes_plan.cost, spans_plan.cost)?
     charge_memory(mut vm, cost)?
-    let idx = vm.strings.spans.len().to_u32()
+    if bytes_plan.target > off {
+        std.Vec.reserve(mut vm.strings.bytes, bytes_plan.target - off)
+    }
+    if spans_plan.target > old_spans_len {
+        std.Vec.reserve(mut vm.strings.spans, spans_plan.target - old_spans_len)
+    }
+    let idx = old_spans_len.to_u32()
     std.Vec.push_str(mut vm.strings.bytes, s)
     vm.strings.spans.push(StrSpan { off: off.to_u32(), len: len.to_u32() })
     .Ok(idx)
@@ -512,17 +737,18 @@ priv fn charge_memory(mut vm: Vm, cost: u64) -> Result<(), LimitKind> {
     .Ok(())
 }
 
-/// Validates that charging `extra` bytes to both memory and output budgets
-/// stays within limits, without mutating either counter.
-priv fn check_log_budget(vm: Vm, extra: u64) -> Result<(), LimitKind> {
-    let next_mem = match try { std.u64.checked_add(vm.memory_bytes, extra)? } {
+/// Validates that charging `mem_extra` bytes to the memory budget and
+/// `out_extra` bytes to the output budget stays within limits, without
+/// mutating either counter.
+priv fn check_log_budget(vm: Vm, mem_extra: u64, out_extra: u64) -> Result<(), LimitKind> {
+    let next_mem = match try { std.u64.checked_add(vm.memory_bytes, mem_extra)? } {
         .Ok(v) => v
         .Err(_) => return .Err(.Memory)
     }
     if next_mem > vm.limits.max_memory_bytes {
         return .Err(.Memory)
     }
-    let next_out = match try { std.u64.checked_add(vm.output_bytes, extra)? } {
+    let next_out = match try { std.u64.checked_add(vm.output_bytes, out_extra)? } {
         .Ok(v) => v
         .Err(_) => return .Err(.OutputBytes)
     }
@@ -532,27 +758,32 @@ priv fn check_log_budget(vm: Vm, extra: u64) -> Result<(), LimitKind> {
     .Ok(())
 }
 
-/// Allocates a new dense array of `len` Unit slots, charging
-/// `len * 16 + 8` bytes before mutating either arena.
+/// Allocates a new dense array of `len` Unit slots, charging the element and
+/// span vector capacity growth before mutating either arena.
 pub fn Vm.array_alloc(mut vm: Vm, len: u32) -> Result<u32, LimitKind> {
-    let elem_cost = match try { len.to_u64().checked_mul(16u64)? } {
-        .Ok(v) => v
-        .Err(_) => return .Err(.Memory)
-    }
-    let cost = match try { elem_cost.checked_add(8u64)? } {
-        .Ok(v) => v
-        .Err(_) => return .Err(.Memory)
-    }
     let off = vm.arrays.elems.len()
-    let end = match try { off.checked_add(len.to_u64())? } {
-        .Ok(v) => v
-        .Err(_) => return .Err(.Memory)
-    }
+    let end = memory_add_cost(off, len.to_u64())?
     if end > std.u32.MAX.to_u64() || vm.arrays.spans.len() >= std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
+    let old_spans_len = vm.arrays.spans.len()
+    let new_spans_len = memory_add_cost(old_spans_len, 1u64)?
+    let elems_plan = vec_len_growth_plan(off, end, 0u64, mem_size_of_value())?
+    let spans_plan = vec_len_growth_plan(
+        old_spans_len,
+        new_spans_len,
+        0u64,
+        mem_size_of_span_range(),
+    )?
+    let cost = memory_add_cost(elems_plan.cost, spans_plan.cost)?
     charge_memory(mut vm, cost)?
-    let idx = vm.arrays.spans.len().to_u32()
+    if elems_plan.target > off {
+        std.Vec.reserve(mut vm.arrays.elems, elems_plan.target - off)
+    }
+    if spans_plan.target > old_spans_len {
+        std.Vec.reserve(mut vm.arrays.spans, spans_plan.target - old_spans_len)
+    }
+    let idx = old_spans_len.to_u32()
     let mut_i: u32 = 0
     while mut_i < len {
         vm.arrays.elems.push(Value.Unit)
@@ -600,7 +831,8 @@ pub fn Vm.array_set_inbounds(mut vm: Vm, idx: u32, pos: u32, value: Value) {
     }
 }
 
-/// Appends one element, charging 16 bytes of growth before mutating.
+/// Appends one element, charging element vector capacity growth before
+/// mutating.
 pub fn Vm.array_append_checked(mut vm: Vm, idx: u32, value: Value) -> Result<(), LimitKind> {
     let sp = match vm.arrays.spans.get_cloned(idx.to_u64()) {
         .Some(sp) => sp
@@ -617,11 +849,12 @@ pub fn Vm.array_append_checked(mut vm: Vm, idx: u32, value: Value) -> Result<(),
         .Ok(v) => v
         .Err(_) => return .Err(.Memory)
     }
-    let contig = old_end == vm.arrays.elems.len()
+    let old_elems_len = vm.arrays.elems.len()
+    let contig = old_end == old_elems_len
     let new_off = if contig {
         sp.off.to_u64()
     } else {
-        vm.arrays.elems.len()
+        old_elems_len
     }
     let end = match try { new_off.checked_add(new_len)? } {
         .Ok(v) => v
@@ -630,15 +863,20 @@ pub fn Vm.array_append_checked(mut vm: Vm, idx: u32, value: Value) -> Result<(),
     if end > std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
-    let cost = if contig {
-        16u64
+    let added = if contig {
+        1u64
     } else {
-        match try { new_len.checked_mul(16u64)? } {
-            .Ok(v) => v
-            .Err(_) => return .Err(.Memory)
-        }
+        memory_add_cost(sp.len.to_u64(), 1u64)?
     }
-    charge_memory(mut vm, cost)?
+    let new_elems_len = memory_add_cost(old_elems_len, added)?
+    if new_elems_len > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let plan = vec_len_growth_plan(old_elems_len, new_elems_len, 0u64, mem_size_of_value())?
+    charge_memory(mut vm, plan.cost)?
+    if plan.target > old_elems_len {
+        std.Vec.reserve(mut vm.arrays.elems, plan.target - old_elems_len)
+    }
     if contig {
         vm.arrays.elems.push(value)
     } else {
@@ -690,24 +928,12 @@ pub fn Vm.array_set_checked(mut vm: Vm, idx: u32, pos: u64, value: Value) -> Res
         .Ok(v) => v
         .Err(_) => return .Err(.Memory)
     }
-    let contig = old_end == vm.arrays.elems.len()
-    let reloc_cost = match try { new_len.checked_mul(16u64)? } {
-        .Ok(v) => v
-        .Err(_) => return .Err(.Memory)
-    }
-    let grow_cost = match try { delta.checked_mul(16u64)? } {
-        .Ok(v) => v
-        .Err(_) => return .Err(.Memory)
-    }
-    let cost = if contig {
-        grow_cost
-    } else {
-        reloc_cost
-    }
+    let old_elems_len = vm.arrays.elems.len()
+    let contig = old_end == old_elems_len
     let new_off = if contig {
         sp.off.to_u64()
     } else {
-        vm.arrays.elems.len()
+        old_elems_len
     }
     let end = match try { new_off.checked_add(new_len)? } {
         .Ok(v) => v
@@ -716,7 +942,20 @@ pub fn Vm.array_set_checked(mut vm: Vm, idx: u32, pos: u64, value: Value) -> Res
     if end > std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
-    charge_memory(mut vm, cost)?
+    let added = if contig {
+        delta
+    } else {
+        memory_add_cost(sp.len.to_u64(), delta)?
+    }
+    let new_elems_len = memory_add_cost(old_elems_len, added)?
+    if new_elems_len > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let plan = vec_len_growth_plan(old_elems_len, new_elems_len, 0u64, mem_size_of_value())?
+    charge_memory(mut vm, plan.cost)?
+    if plan.target > old_elems_len {
+        std.Vec.reserve(mut vm.arrays.elems, plan.target - old_elems_len)
+    }
     if !contig {
         let i: u64 = 0
         while i < sp.len.to_u64() {
@@ -750,8 +989,19 @@ pub fn Vm.object_new(mut vm: Vm) -> Result<u32, LimitKind> {
     if off > std.u32.MAX.to_u64() || vm.objects.spans.len() >= std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
-    charge_memory(mut vm, 8u64)?
-    let idx = vm.objects.spans.len().to_u32()
+    let old_spans_len = vm.objects.spans.len()
+    let new_spans_len = memory_add_cost(old_spans_len, 1u64)?
+    let plan = vec_len_growth_plan(
+        old_spans_len,
+        new_spans_len,
+        0u64,
+        mem_size_of_span_range(),
+    )?
+    charge_memory(mut vm, plan.cost)?
+    if plan.target > old_spans_len {
+        std.Vec.reserve(mut vm.objects.spans, plan.target - old_spans_len)
+    }
+    let idx = old_spans_len.to_u32()
     vm.objects.spans.push(SpanRange { off: off.to_u32(), len: 0 })
     .Ok(idx)
 }
@@ -808,7 +1058,7 @@ pub fn Vm.object_has_key(vm: Vm, idx: u32, key: u32) -> bool {
 }
 
 /// Sets an object entry, updating existing keys in place (no charge) and
-/// charging 20 bytes before appending a new key.
+/// charging entry vector capacity growth before appending a new key.
 pub fn Vm.object_set_checked(mut vm: Vm, idx: u32, key: u32, value: Value) -> Result<(), LimitKind> {
     let sp = match vm.objects.spans.get_cloned(idx.to_u64()) {
         .Some(sp) => sp
@@ -835,11 +1085,12 @@ pub fn Vm.object_set_checked(mut vm: Vm, idx: u32, key: u32, value: Value) -> Re
         .Ok(v) => v
         .Err(_) => return .Err(.Memory)
     }
-    let contig = old_end == vm.objects.entries.len()
+    let old_entries_len = vm.objects.entries.len()
+    let contig = old_end == old_entries_len
     let new_off = if contig {
         sp.off.to_u64()
     } else {
-        vm.objects.entries.len()
+        old_entries_len
     }
     let end = match try { new_off.checked_add(new_len)? } {
         .Ok(v) => v
@@ -848,15 +1099,25 @@ pub fn Vm.object_set_checked(mut vm: Vm, idx: u32, key: u32, value: Value) -> Re
     if end > std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
-    let cost = if contig {
-        20u64
+    let added = if contig {
+        1u64
     } else {
-        match try { new_len.checked_mul(20u64)? } {
-            .Ok(v) => v
-            .Err(_) => return .Err(.Memory)
-        }
+        memory_add_cost(sp.len.to_u64(), 1u64)?
     }
-    charge_memory(mut vm, cost)?
+    let new_entries_len = memory_add_cost(old_entries_len, added)?
+    if new_entries_len > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let plan = vec_len_growth_plan(
+        old_entries_len,
+        new_entries_len,
+        0u64,
+        mem_size_of_obj_entry(),
+    )?
+    charge_memory(mut vm, plan.cost)?
+    if plan.target > old_entries_len {
+        std.Vec.reserve(mut vm.objects.entries, plan.target - old_entries_len)
+    }
     if !contig {
         let i: u64 = 0
         while i < sp.len.to_u64() {
@@ -873,18 +1134,6 @@ pub fn Vm.object_set_checked(mut vm: Vm, idx: u32, key: u32, value: Value) -> Re
     view[idx.to_u64()].off = new_off.to_u32()
     view[idx.to_u64()].len = new_len.to_u32()
     .Ok(())
-}
-
-priv fn handler_prealloc_capacity(vm: Vm) -> u64 {
-    let max_handler_depth: u64 = 0
-    for f in vm.program.functions {
-        if f.max_handler_depth.to_u64() > max_handler_depth {
-            max_handler_depth = f.max_handler_depth.to_u64()
-        }
-    }
-    let depth_cap = std.num.min(vm.limits.max_call_depth.to_u64(), 64)
-    let raw = max_handler_depth * depth_cap
-    std.num.min(raw, 1024)
 }
 
 priv fn take_logs(mut vm: Vm) -> Vec<str> {
@@ -1995,17 +2244,37 @@ priv fn make_runtime_error(mut vm: Vm, message: str) -> Result<Value, LimitKind>
     if end > std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
-    let cost = match try { len.checked_add(8u64)? } {
-        .Ok(v) => v
-        .Err(_) => return .Err(.Memory)
-    }
-    let cost = match try { cost.checked_add(20u64)? } {
-        .Ok(v) => v
-        .Err(_) => return .Err(.Memory)
-    }
+    let old_spans_len = vm.strings.spans.len()
+    let new_spans_len = memory_add_cost(old_spans_len, 1u64)?
+    let old_err_len = vm.errors.entries.len()
+    let new_err_len = memory_add_cost(old_err_len, 1u64)?
+    let bytes_plan = vec_len_growth_plan(
+        off,
+        end,
+        vm.program.strings.len(),
+        std.mem.size_of<u8>(),
+    )?
+    let spans_plan = vec_len_growth_plan(
+        old_spans_len,
+        new_spans_len,
+        vm.program.string_spans.len(),
+        mem_size_of_str_span(),
+    )?
+    let err_plan = vec_len_growth_plan(old_err_len, new_err_len, 0u64, mem_size_of_value())?
+    let a = memory_add_cost(bytes_plan.cost, spans_plan.cost)?
+    let cost = memory_add_cost(a, err_plan.cost)?
     charge_memory(mut vm, cost)?
-    let idx = vm.strings.spans.len().to_u32()
-    let err_idx = vm.errors.entries.len().to_u32()
+    if bytes_plan.target > off {
+        std.Vec.reserve(mut vm.strings.bytes, bytes_plan.target - off)
+    }
+    if spans_plan.target > old_spans_len {
+        std.Vec.reserve(mut vm.strings.spans, spans_plan.target - old_spans_len)
+    }
+    if err_plan.target > old_err_len {
+        std.Vec.reserve(mut vm.errors.entries, err_plan.target - old_err_len)
+    }
+    let idx = old_spans_len.to_u32()
+    let err_idx = old_err_len.to_u32()
     std.Vec.push_str(mut vm.strings.bytes, message)
     vm.strings.spans.push(StrSpan { off: off.to_u32(), len: len.to_u32() })
     vm.errors.entries.push(Value.Str { idx })
@@ -2255,7 +2524,6 @@ priv fn deactivate_group(mut vm: Vm, gid: u32) {
 }
 
 priv fn alloc_group(mut vm: Vm, group: AwaitGroup) -> Result<u32, LimitKind> {
-    charge_memory(mut vm, 64u64)?
     let i: u64 = 0
     while i < vm.groups.len() {
         let inactive = match vm.groups.get_cloned(i) {
@@ -2269,7 +2537,17 @@ priv fn alloc_group(mut vm: Vm, group: AwaitGroup) -> Result<u32, LimitKind> {
         }
         i += 1
     }
-    let idx = vm.groups.len().to_u32()
+    let old_len = vm.groups.len()
+    if old_len >= std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let new_len = memory_add_cost(old_len, 1u64)?
+    let plan = vec_len_growth_plan(old_len, new_len, 0u64, mem_size_of_await_group())?
+    charge_memory(mut vm, plan.cost)?
+    if plan.target > old_len {
+        std.Vec.reserve(mut vm.groups, plan.target - old_len)
+    }
+    let idx = old_len.to_u32()
     vm.groups.push(group)
     .Ok(idx)
 }
@@ -2362,27 +2640,25 @@ priv fn spawn_job(
         .Some(f) => f
         .None => return .Err(OpFail.Type { message: "TypeError: FORK_ALL fn_id out of bounds" })
     }
+    if vm.fibers.len() >= std.u32.MAX.to_u64() {
+        return .Err(OpFail.Limit { kind: .Memory })
+    }
     let reg_count = callee.reg_count.to_u64()
-    let handler_cap = handler_prealloc_capacity(vm)
-    let handler_cost = match try { handler_cap.checked_mul(12u64)? } {
+    let plan = match spawn_fiber_memory_cost(vm, reg_count, parent) {
         .Ok(v) => v
-        .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+        .Err(kind) => return .Err(OpFail.Limit { kind })
     }
-    let cost = match try { reg_count.checked_mul(mem_size_of_value())? } {
-        .Ok(v) => match try { v.checked_add(64u64)? } {
-            .Ok(v) => match try { v.checked_add(handler_cost)? } {
-                .Ok(v) => v
-                .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-            }
-            .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-        }
-        .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-    }
-    match charge_memory(mut vm, cost) {
+    match charge_memory(mut vm, plan.cost) {
         .Ok(_) => {}
         .Err(kind) => return .Err(OpFail.Limit { kind })
     }
-    let regs: Vec<Value> = Vec.with_capacity(reg_count)
+    reserve_fiber_store(mut vm, plan.fibers_target)
+    reserve_fiber_children(mut vm, parent, plan.children_target)
+    let regs_cap = match vec_cap_grow(0u64, reg_count, 1u64) {
+        .Ok(v) => v
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    let regs: Vec<Value> = Vec.with_capacity(regs_cap)
     let ri: u64 = 0
     while ri < reg_count {
         regs.push(Value.Unit)
@@ -2400,7 +2676,7 @@ priv fn spawn_job(
         }
         ai += 1
     }
-    let handlers: Vec<HandlerEntry> = Vec.with_capacity(handler_cap)
+    let handlers: Vec<HandlerEntry> = Vec.new()
     let frames: Vec<Frame> = Vec.with_capacity(1)
     frames.push(Frame {
         fn_id: spec.fn_id
@@ -2412,9 +2688,6 @@ priv fn spawn_job(
         sync_cb: false
         ref_update: false
     })
-    if vm.fibers.len() >= std.u32.MAX.to_u64() {
-        return .Err(OpFail.Limit { kind: .Memory })
-    }
     let idx = vm.fibers.len().to_u32()
     vm.fibers.push(Fiber {
         state: .Runnable
@@ -2448,6 +2721,10 @@ priv fn spawn_job(
         timeout_has_deadline: false
         joiners: Vec.new()
         ref_updates: Vec.new()
+        frames_cap: 1
+        handlers_cap: 0
+        array_ops_cap: 0
+        ref_updates_cap: 0
     })
     vm.live_fibers += 1
     {
@@ -2511,15 +2788,6 @@ priv fn spawn_initial_jobs(
 }
 
 priv fn alloc_race_group(mut vm: Vm, move group: RaceGroup) -> Result<u32, LimitKind> {
-    let handle_cost = match try { group.handles.len().checked_mul(4u64)? } {
-        .Ok(v) => v
-        .Err(_) => return .Err(.Memory)
-    }
-    let race_cost = match try { handle_cost.checked_add(64u64)? } {
-        .Ok(v) => v
-        .Err(_) => return .Err(.Memory)
-    }
-    charge_memory(mut vm, race_cost)?
     let i: u64 = 0
     while i < vm.race_groups.len() {
         let inactive = match vm.race_groups.get_view(i) {
@@ -2533,7 +2801,17 @@ priv fn alloc_race_group(mut vm: Vm, move group: RaceGroup) -> Result<u32, Limit
         }
         i += 1
     }
-    let idx = vm.race_groups.len().to_u32()
+    let old_len = vm.race_groups.len()
+    if old_len >= std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let new_len = memory_add_cost(old_len, 1u64)?
+    let plan = vec_len_growth_plan(old_len, new_len, 0u64, mem_size_of_race_group())?
+    charge_memory(mut vm, plan.cost)?
+    if plan.target > old_len {
+        std.Vec.reserve(mut vm.race_groups, plan.target - old_len)
+    }
+    let idx = old_len.to_u32()
     vm.race_groups.push(group)
     .Ok(idx)
 }
@@ -2859,25 +3137,40 @@ priv fn clear_fiber_wait(mut vm: Vm, fi: u64) {
     }
 }
 
-priv fn add_joiner(mut vm: Vm, target_idx: u32, joiner_idx: u32) {
+priv fn add_joiner(mut vm: Vm, target_idx: u32, joiner_idx: u32) -> Result<(), LimitKind> {
     let ti = target_idx.to_u64()
     if ti >= vm.fibers.len() {
-        return
+        return .Ok(())
     }
-    let fview = std.Vec.view_of_mut(mut vm.fibers)
-    let n = fview[ti].joiners.len()
+    let n = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[ti].joiners.len()
+    }
     let seen = false
     let j: u64 = 0
     while j < n {
-        match fview[ti].joiners.get_cloned(j) {
+        let existing = {
+            let fview = std.Vec.view_of(vm.fibers)
+            fview[ti].joiners.get_cloned(j)
+        }
+        match existing {
             .Some(v) => if v == joiner_idx { seen = true }
             .None => {}
         }
         j += 1
     }
-    if !seen {
-        fview[ti].joiners.push(joiner_idx)
+    if seen {
+        return .Ok(())
     }
+    let new_len = memory_add_cost(n, 1u64)?
+    let plan = vec_len_growth_plan(n, new_len, 0u64, std.mem.size_of<u32>())?
+    charge_memory(mut vm, plan.cost)?
+    let fview = std.Vec.view_of_mut(mut vm.fibers)
+    if plan.target > n {
+        std.Vec.reserve(mut fview[ti].joiners, plan.target - n)
+    }
+    fview[ti].joiners.push(joiner_idx)
+    .Ok(())
 }
 
 priv fn wake_joiners(mut vm: Vm, target_idx: u32, done: bool, payload: Value) {
@@ -3073,30 +3366,25 @@ priv fn spawn_fork(
     if callee.param_count != 1 {
         return .Err(OpFail.Type { message: "TypeError: fork target must take one parameter" })
     }
-    let reg_count = callee.reg_count.to_u64()
-    let handler_cap = handler_prealloc_capacity(vm)
-    let handler_cost = match try { handler_cap.checked_mul(12u64)? } {
-        .Ok(v) => v
-        .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-    }
-    let cost = match try { reg_count.checked_mul(mem_size_of_value())? } {
-        .Ok(v) => match try { v.checked_add(64u64)? } {
-            .Ok(v) => match try { v.checked_add(handler_cost)? } {
-                .Ok(v) => v
-                .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-            }
-            .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-        }
-        .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-    }
-    match charge_memory(mut vm, cost) {
-        .Ok(_) => {}
-        .Err(kind) => return .Err(OpFail.Limit { kind })
-    }
     if vm.fibers.len() >= std.u32.MAX.to_u64() {
         return .Err(OpFail.Limit { kind: .Memory })
     }
-    let regs: Vec<Value> = Vec.with_capacity(reg_count)
+    let reg_count = callee.reg_count.to_u64()
+    let plan = match spawn_fiber_memory_cost(vm, reg_count, parent) {
+        .Ok(v) => v
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    match charge_memory(mut vm, plan.cost) {
+        .Ok(_) => {}
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    reserve_fiber_store(mut vm, plan.fibers_target)
+    reserve_fiber_children(mut vm, parent, plan.children_target)
+    let regs_cap = match vec_cap_grow(0u64, reg_count, 1u64) {
+        .Ok(v) => v
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    let regs: Vec<Value> = Vec.with_capacity(regs_cap)
     let ri: u64 = 0
     while ri < reg_count {
         regs.push(Value.Unit)
@@ -3106,7 +3394,7 @@ priv fn spawn_fork(
         let rview = std.Vec.view_of_mut(mut regs)
         rview[0] = env
     }
-    let handlers: Vec<HandlerEntry> = Vec.with_capacity(handler_cap)
+    let handlers: Vec<HandlerEntry> = Vec.new()
     let frames: Vec<Frame> = Vec.with_capacity(1)
     frames.push(Frame {
         fn_id
@@ -3151,6 +3439,10 @@ priv fn spawn_fork(
         timeout_has_deadline: false
         joiners: Vec.new()
         ref_updates: Vec.new()
+        frames_cap: 1
+        handlers_cap: 0
+        array_ops_cap: 0
+        ref_updates_cap: 0
     })
     vm.live_fibers += 1
     {
@@ -3398,6 +3690,10 @@ priv fn fiber_store_active(mut vm: Vm, idx: u32) {
     std.mem.swap(mut vm.array_ops, mut fview[i].array_ops)
     std.mem.swap(mut vm.pending_error, mut fview[i].pending_error)
     std.mem.swap(mut vm.ref_updates, mut fview[i].ref_updates)
+    std.mem.swap(mut vm.frames_cap, mut fview[i].frames_cap)
+    std.mem.swap(mut vm.handlers_cap, mut fview[i].handlers_cap)
+    std.mem.swap(mut vm.array_ops_cap, mut fview[i].array_ops_cap)
+    std.mem.swap(mut vm.ref_updates_cap, mut fview[i].ref_updates_cap)
     fview[i].frame_base = vm.frame_base
     fview[i].pc = vm.pc
 }
@@ -3422,6 +3718,10 @@ priv fn fiber_load_active(mut vm: Vm, idx: u32) {
         std.mem.swap(mut vm.array_ops, mut fview[i].array_ops)
         std.mem.swap(mut vm.pending_error, mut fview[i].pending_error)
         std.mem.swap(mut vm.ref_updates, mut fview[i].ref_updates)
+        std.mem.swap(mut vm.frames_cap, mut fview[i].frames_cap)
+        std.mem.swap(mut vm.handlers_cap, mut fview[i].handlers_cap)
+        std.mem.swap(mut vm.array_ops_cap, mut fview[i].array_ops_cap)
+        std.mem.swap(mut vm.ref_updates_cap, mut fview[i].ref_updates_cap)
     }
     vm.frame_base = fb
     vm.pc = p
@@ -3475,26 +3775,52 @@ priv fn push_sync_callback_frame(
         .Ok(v) => v
         .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
     }
-    let need_end = new_base.to_u64() + callee.reg_count.to_u64()
-    let extra = if need_end > vm.regs.len() {
-        match try { (need_end - vm.regs.len()).checked_mul(16u64)? } {
-            .Ok(v) => v
-            .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-        }
-    } else {
-        0
+    let need_end = match memory_add_cost(new_base.to_u64(), callee.reg_count.to_u64()) {
+        .Ok(v) => v
+        .Err(kind) => return .Err(OpFail.Limit { kind })
     }
-    match charge_memory(mut vm, extra) {
+    let old_regs_len = vm.regs.len()
+    let old_frames_len = vm.frames.len()
+    let new_frames_len = match memory_add_cost(old_frames_len, 1u64) {
+        .Ok(v) => v
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    let regs_need = if need_end > old_regs_len {
+        need_end
+    } else {
+        old_regs_len
+    }
+    let regs_plan = match vec_len_growth_plan(
+        old_regs_len,
+        regs_need,
+        0u64,
+        mem_size_of_value(),
+    ) {
+        .Ok(v) => v
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    let frame_plan = match vec_growth_plan(
+        vm.frames_cap,
+        new_frames_len,
+        mem_size_of_frame(),
+        1u64,
+    ) {
+        .Ok(v) => v
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    let cost = match memory_add_cost(regs_plan.cost, frame_plan.cost) {
+        .Ok(v) => v
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    match charge_memory(mut vm, cost) {
         .Ok(_) => {}
         .Err(kind) => return .Err(OpFail.Limit { kind })
     }
-    let spare = if need_end > vm.regs.len() {
-        need_end - vm.regs.len()
-    } else {
-        0
+    if regs_plan.target > old_regs_len {
+        std.Vec.reserve(mut vm.regs, regs_plan.target - old_regs_len)
     }
-    if spare > 0 {
-        std.Vec.reserve(mut vm.regs, spare)
+    if need_end > old_regs_len {
+        let spare = need_end - old_regs_len
         let s: u64 = 0
         while s < spare {
             vm.regs.push(Value.Unit)
@@ -3505,6 +3831,10 @@ priv fn push_sync_callback_frame(
     write_reg(mut vm, new_base, 0, item)
     write_reg(mut vm, new_base, 1, Value.Int { value: index.to_i64() })
     write_reg(mut vm, new_base, 2, env)
+    if frame_plan.target > old_frames_len {
+        std.Vec.reserve(mut vm.frames, frame_plan.target - old_frames_len)
+    }
+    vm.frames_cap = frame_plan.target
     vm.frames.push(Frame {
         fn_id
         ret_pc
@@ -4148,27 +4478,77 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         return limit_status(mut vm, .Memory)
                     }
                 }
-                let need_end = new_base.to_u64() + callee.reg_count.to_u64()
-                let extra = if need_end > vm.regs.len() {
-                    (need_end - vm.regs.len()) * mem_size_of_value()
-                } else {
-                    0
+                let need_end = match try { new_base.to_u64().checked_add(callee.reg_count.to_u64())? } {
+                    .Ok(v) => v
+                    .Err(_) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, .Memory)
+                    }
                 }
-                match charge_memory(mut vm, extra) {
+                let old_regs_len = vm.regs.len()
+                let old_frames_len = vm.frames.len()
+                let new_frames_len = match try { old_frames_len.checked_add(1u64)? } {
+                    .Ok(v) => v
+                    .Err(_) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, .Memory)
+                    }
+                }
+                let regs_need = if need_end > old_regs_len {
+                    need_end
+                } else {
+                    old_regs_len
+                }
+                let regs_plan = match vec_len_growth_plan(
+                    old_regs_len,
+                    regs_need,
+                    0u64,
+                    mem_size_of_value(),
+                ) {
+                    .Ok(v) => v
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                let frame_plan = match vec_growth_plan(
+                    vm.frames_cap,
+                    new_frames_len,
+                    mem_size_of_frame(),
+                    1u64,
+                ) {
+                    .Ok(v) => v
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                let cost = match memory_add_cost(regs_plan.cost, frame_plan.cost) {
+                    .Ok(v) => v
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                match charge_memory(mut vm, cost) {
                     .Ok(_) => {}
                     .Err(kind) => {
                         vm.pc = pc
                         return limit_status(mut vm, kind)
                     }
                 }
-                let spare = if need_end > vm.regs.len() {
-                    need_end - vm.regs.len()
+                if regs_plan.target > old_regs_len {
+                    std.Vec.reserve(mut vm.regs, regs_plan.target - old_regs_len)
+                }
+                let spare = if need_end > old_regs_len {
+                    need_end - old_regs_len
                 } else {
                     0
                 }
-                std.Vec.reserve(mut vm.regs, spare)
-                for _ in 0..spare {
+                let sp: u64 = 0
+                while sp < spare {
                     vm.regs.push(Value.Unit)
+                    sp += 1
                 }
                 let zero_i: u16 = 0
                 while zero_i < callee.reg_count {
@@ -4181,6 +4561,10 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     write_reg(mut vm, new_base, i, arg)
                     i += 1
                 }
+                if frame_plan.target > old_frames_len {
+                    std.Vec.reserve(mut vm.frames, frame_plan.target - old_frames_len)
+                }
+                vm.frames_cap = frame_plan.target
                 vm.frames.push(Frame {
                     fn_id: inst.imm
                     ret_pc: pc + 1
@@ -4419,13 +4803,34 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     .None => 0
                 }
                 if kind == 1 {
+                    let old_logs_len = vm.logs.len()
+                    let new_logs_len = match try { old_logs_len.checked_add(1u64)? } {
+                        .Ok(v) => v
+                        .Err(_) => {
+                            vm.pc = pc
+                            return limit_status(mut vm, .Memory)
+                        }
+                    }
+                    let slot_plan = match vec_len_growth_plan(
+                        old_logs_len,
+                        new_logs_len,
+                        0u64,
+                        mem_size_of_str_slot(),
+                    ) {
+                        .Ok(v) => v
+                        .Err(kind) => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
                     let out = std.text.with_capacity(32)
                     let argc = inst.c.to_u64()
                     let i: u64 = 0
-                    // Charge 16 bytes of per-entry framing for the logs vector
-                    // slot (matching the 16-byte value/slot convention) to both
-                    // memory and output budgets so empty logs cannot bypass them.
-                    let pending_len: u64 = 16
+                    // Output budget keeps the 16-byte per-entry framing so
+                    // empty logs cannot bypass output limits. Memory charges
+                    // the logs vector capacity growth plus UTF-8 payload.
+                    let out_framing: u64 = 16
+                    let pending_payload: u64 = 0
                     while i < argc {
                         let arg = read_reg(vm, base, (inst.b.to_u64() + i).to_u16())
                         let text = match value_to_string(vm, arg) {
@@ -4436,8 +4841,35 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             }
                         }
                         let sep: u64 = if i > 0 { 1 } else { 0 }
-                        let next_len = pending_len + sep + text.len()
-                        match check_log_budget(vm, next_len) {
+                        let add = match try { sep.checked_add(text.len())? } {
+                            .Ok(v) => v
+                            .Err(_) => {
+                                vm.pc = pc
+                                return limit_status(mut vm, .Memory)
+                            }
+                        }
+                        let next_payload = match try { pending_payload.checked_add(add)? } {
+                            .Ok(v) => v
+                            .Err(_) => {
+                                vm.pc = pc
+                                return limit_status(mut vm, .Memory)
+                            }
+                        }
+                        let mem_extra = match memory_add_cost(slot_plan.cost, next_payload) {
+                            .Ok(v) => v
+                            .Err(kind) => {
+                                vm.pc = pc
+                                return limit_status(mut vm, kind)
+                            }
+                        }
+                        let out_extra = match memory_add_cost(out_framing, next_payload) {
+                            .Ok(v) => v
+                            .Err(kind) => {
+                                vm.pc = pc
+                                return limit_status(mut vm, kind)
+                            }
+                        }
+                        match check_log_budget(vm, mem_extra, out_extra) {
                             .Ok(_) => {}
                             .Err(kind) => {
                                 vm.pc = pc
@@ -4448,19 +4880,48 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             out.push(" ")
                         }
                         out.push(text)
-                        pending_len = next_len
+                        pending_payload = next_payload
                         i += 1
                     }
-                    let len = pending_len
-                    match check_log_budget(vm, len) {
+                    let payload = pending_payload
+                    let mem_extra = match memory_add_cost(slot_plan.cost, payload) {
+                        .Ok(v) => v
+                        .Err(kind) => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
+                    let out_extra = match memory_add_cost(out_framing, payload) {
+                        .Ok(v) => v
+                        .Err(kind) => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
+                    match check_log_budget(vm, mem_extra, out_extra) {
                         .Ok(_) => {}
                         .Err(kind) => {
                             vm.pc = pc
                             return limit_status(mut vm, kind)
                         }
                     }
-                    vm.memory_bytes += len
-                    vm.output_bytes += len
+                    match charge_memory(mut vm, mem_extra) {
+                        .Ok(_) => {}
+                        .Err(kind) => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
+                    if slot_plan.target > old_logs_len {
+                        std.Vec.reserve(mut vm.logs, slot_plan.target - old_logs_len)
+                    }
+                    vm.output_bytes = match try { vm.output_bytes.checked_add(out_extra)? } {
+                        .Ok(v) => v
+                        .Err(_) => {
+                            vm.pc = pc
+                            return limit_status(mut vm, .OutputBytes)
+                        }
+                    }
                     vm.logs.push(out)
                     write_reg(mut vm, base, inst.a, Value.Unit)
                     continue(pc + 1)
@@ -4749,23 +5210,37 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
             }
             .PushHandler => {
-                let cap = handler_prealloc_capacity(vm)
-                if vm.handlers.len() >= cap {
-                    let next_mem = match try {
-                        std.u64.checked_add(vm.memory_bytes, 12u64)?
-                    } {
-                        .Ok(v) => v
-                        .Err(_) => {
-                            vm.pc = pc
-                            return limit_status(mut vm, .Memory)
-                        }
-                    }
-                    if next_mem > vm.limits.max_memory_bytes {
+                let len = vm.handlers.len()
+                let new_len = match try { len.checked_add(1u64)? } {
+                    .Ok(v) => v
+                    .Err(_) => {
                         vm.pc = pc
                         return limit_status(mut vm, .Memory)
                     }
-                    vm.memory_bytes = next_mem
                 }
+                let plan = match vec_growth_plan(
+                    vm.handlers_cap,
+                    new_len,
+                    mem_size_of_handler_entry(),
+                    2u64,
+                ) {
+                    .Ok(v) => v
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                match charge_memory(mut vm, plan.cost) {
+                    .Ok(_) => {}
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                if plan.target > len {
+                    std.Vec.reserve(mut vm.handlers, plan.target - len)
+                }
+                vm.handlers_cap = plan.target
                 let saved = vm.handlers.len().to_u32()
                 vm.handlers.push(HandlerEntry {
                     handler_pc: inst.imm
@@ -5006,7 +5481,13 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     ret_pc: pc + 1
                     ret_dst: inst.a
                 }
-                vm.array_ops.push(state)
+                match push_array_op_charged(mut vm, state) {
+                    .Ok(_) => {}
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
                 let first_item = match vm.array_get(arr_idx, 0) {
                     .Some(v) => v
                     .None => Value.Unit
@@ -5101,7 +5582,13 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     ret_pc: pc + 1
                     ret_dst: inst.a
                 }
-                vm.array_ops.push(state)
+                match push_array_op_charged(mut vm, state) {
+                    .Ok(_) => {}
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
                 let first_item = match vm.array_get(arr_idx, 0) {
                     .Some(v) => v
                     .None => Value.Unit
@@ -5228,18 +5715,36 @@ priv fn run(mut vm: Vm) -> VmStatus {
             }
             .RefNew => {
                 let initial = read_reg(vm, base, inst.b)
-                if vm.refs.cells.len() >= std.u32.MAX.to_u64() {
+                let old_len = vm.refs.cells.len()
+                if old_len >= std.u32.MAX.to_u64() {
                     vm.pc = pc
                     return limit_status(mut vm, .Memory)
                 }
-                match charge_memory(mut vm, 16u64) {
+                let new_len = match try { old_len.checked_add(1u64)? } {
+                    .Ok(v) => v
+                    .Err(_) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, .Memory)
+                    }
+                }
+                let plan = match vec_len_growth_plan(old_len, new_len, 0u64, mem_size_of_value()) {
+                    .Ok(v) => v
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                match charge_memory(mut vm, plan.cost) {
                     .Ok(_) => {}
                     .Err(kind) => {
                         vm.pc = pc
                         return limit_status(mut vm, kind)
                     }
                 }
-                let ridx = vm.refs.cells.len().to_u32()
+                if plan.target > old_len {
+                    std.Vec.reserve(mut vm.refs.cells, plan.target - old_len)
+                }
+                let ridx = old_len.to_u32()
                 vm.refs.cells.push(initial)
                 write_reg(mut vm, base, inst.a, Value.Ref { idx: ridx })
                 continue(pc + 1)
@@ -5348,25 +5853,100 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         return limit_status(mut vm, .Memory)
                     }
                 }
-                let need_end = new_base.to_u64() + callee.reg_count.to_u64()
-                let extra = if need_end > vm.regs.len() {
-                    (need_end - vm.regs.len()) * mem_size_of_value()
-                } else {
-                    0
+                let need_end = match try { new_base.to_u64().checked_add(callee.reg_count.to_u64())? } {
+                    .Ok(v) => v
+                    .Err(_) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, .Memory)
+                    }
                 }
-                match charge_memory(mut vm, extra) {
+                let old_regs_len = vm.regs.len()
+                let old_frames_len = vm.frames.len()
+                let new_frames_len = match try { old_frames_len.checked_add(1u64)? } {
+                    .Ok(v) => v
+                    .Err(_) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, .Memory)
+                    }
+                }
+                let old_ref_updates_len = vm.ref_updates.len()
+                let new_ref_updates_len = match try { old_ref_updates_len.checked_add(1u64)? } {
+                    .Ok(v) => v
+                    .Err(_) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, .Memory)
+                    }
+                }
+                let regs_need = if need_end > old_regs_len {
+                    need_end
+                } else {
+                    old_regs_len
+                }
+                let regs_plan = match vec_len_growth_plan(
+                    old_regs_len,
+                    regs_need,
+                    0u64,
+                    mem_size_of_value(),
+                ) {
+                    .Ok(v) => v
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                let frame_plan = match vec_growth_plan(
+                    vm.frames_cap,
+                    new_frames_len,
+                    mem_size_of_frame(),
+                    1u64,
+                ) {
+                    .Ok(v) => v
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                let update_plan = match vec_growth_plan(
+                    vm.ref_updates_cap,
+                    new_ref_updates_len,
+                    mem_size_of_ref_update(),
+                    1u64,
+                ) {
+                    .Ok(v) => v
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                let a = match memory_add_cost(regs_plan.cost, frame_plan.cost) {
+                    .Ok(v) => v
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                let cost = match memory_add_cost(a, update_plan.cost) {
+                    .Ok(v) => v
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                match charge_memory(mut vm, cost) {
                     .Ok(_) => {}
                     .Err(kind) => {
                         vm.pc = pc
                         return limit_status(mut vm, kind)
                     }
                 }
-                let spare = if need_end > vm.regs.len() {
-                    need_end - vm.regs.len()
+                if regs_plan.target > old_regs_len {
+                    std.Vec.reserve(mut vm.regs, regs_plan.target - old_regs_len)
+                }
+                let spare = if need_end > old_regs_len {
+                    need_end - old_regs_len
                 } else {
                     0
                 }
-                std.Vec.reserve(mut vm.regs, spare)
                 let sp: u64 = 0
                 while sp < spare {
                     vm.regs.push(Value.Unit)
@@ -5379,6 +5959,10 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 }
                 write_reg(mut vm, new_base, 0, old)
                 write_reg(mut vm, new_base, 1, env_v)
+                if frame_plan.target > old_frames_len {
+                    std.Vec.reserve(mut vm.frames, frame_plan.target - old_frames_len)
+                }
+                vm.frames_cap = frame_plan.target
                 vm.frames.push(Frame {
                     fn_id: inst.imm
                     ret_pc: pc + 1
@@ -5389,6 +5973,10 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     sync_cb: false
                     ref_update: true
                 })
+                if update_plan.target > old_ref_updates_len {
+                    std.Vec.reserve(mut vm.ref_updates, update_plan.target - old_ref_updates_len)
+                }
+                vm.ref_updates_cap = update_plan.target
                 vm.ref_updates.push(RefUpdateState {
                     ref_idx: ridx
                     frame_depth: vm.frames.len().to_u32()
@@ -5486,7 +6074,13 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                 }
                 let af = vm.active_fiber
-                add_joiner(mut vm, tidx, af)
+                match add_joiner(mut vm, tidx, af) {
+                    .Ok(_) => {}
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
                 let ai = af.to_u64()
                 if ai < vm.fibers.len() {
                     let fview = std.Vec.view_of_mut(mut vm.fibers)
@@ -5555,7 +6149,28 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     .Array { idx } => idx
                     _ => 0
                 }
-                let handles: Vec<u32> = Vec.with_capacity(count.to_u64())
+                let handles_cap = match vec_cap_grow(0u64, count.to_u64(), 1u64) {
+                    .Ok(v) => v
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                let handles_cost = match memory_mul_cost(handles_cap, std.mem.size_of<u32>()) {
+                    .Ok(v) => v
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                match charge_memory(mut vm, handles_cost) {
+                    .Ok(_) => {}
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                let handles: Vec<u32> = Vec.with_capacity(handles_cap)
                 let hi: u32 = 0
                 while hi < count {
                     match vm.array_get(arr_idx, hi.to_u64()) {
@@ -5793,7 +6408,13 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                 }
                 let af = vm.active_fiber.to_u64()
-                add_joiner(mut vm, tidx, vm.active_fiber)
+                match add_joiner(mut vm, tidx, vm.active_fiber) {
+                    .Ok(_) => {}
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
                 let deadline = time_add_saturating(vm.virtual_time_ms, ms)
                 if af < vm.fibers.len() {
                     let fview = std.Vec.view_of_mut(mut vm.fibers)
@@ -6617,6 +7238,9 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
     if bounded.max_fibers > ceilings.max_fibers {
         bounded.max_fibers = ceilings.max_fibers
     }
+    if bounded.max_call_depth > ceilings.max_call_depth {
+        bounded.max_call_depth = ceilings.max_call_depth
+    }
     vm.limits = bounded
     vm.fuel_remaining = bounded.fuel
     match verify_program(vm.program) {
@@ -6636,22 +7260,58 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
         .Some(f) => f.reg_count
         .None => 0
     }
-    let handler_capacity = handler_prealloc_capacity(vm)
-    let handler_cost = handler_capacity * 12
-    let init_cost = program_memory(vm.program) + 64 + vm.regs.len() * mem_size_of_value() + handler_cost
+    let fibers_len = vm.fibers.len()
+    let fibers_need = match try { fibers_len.checked_add(1u64)? } {
+        .Ok(v) => v
+        .Err(_) => return limit_status(mut vm, .Memory),
+    }
+    let fiber_plan = match vec_len_growth_plan(fibers_len, fibers_need, 0u64, mem_size_of_fiber()) {
+        .Ok(v) => v
+        .Err(kind) => return limit_status(mut vm, kind),
+    }
+    let regs_cap = match vec_cap_grow(0u64, vm.regs.len(), 1u64) {
+        .Ok(v) => v
+        .Err(kind) => return limit_status(mut vm, kind),
+    }
+    let regs_cost = match memory_mul_cost(regs_cap, mem_size_of_value()) {
+        .Ok(v) => v
+        .Err(kind) => return limit_status(mut vm, kind),
+    }
+    let old_frames_len = vm.frames.len()
+    let frame_plan = if vm.frames.is_empty() {
+        let next_frames_len = match try { old_frames_len.checked_add(1u64)? } {
+            .Ok(v) => v
+            .Err(_) => return limit_status(mut vm, .Memory),
+        }
+        match vec_growth_plan(vm.frames_cap, next_frames_len, mem_size_of_frame(), 1u64) {
+            .Ok(v) => v
+            .Err(kind) => return limit_status(mut vm, kind),
+        }
+    } else {
+        VecPlan { cost: 0, target: vm.frames_cap }
+    }
+    let a = match memory_add_cost(program_memory(vm.program), fiber_plan.cost) {
+        .Ok(v) => v
+        .Err(kind) => return limit_status(mut vm, kind),
+    }
+    let b = match memory_add_cost(a, regs_cost) {
+        .Ok(v) => v
+        .Err(kind) => return limit_status(mut vm, kind),
+    }
+    let init_cost = match memory_add_cost(b, frame_plan.cost) {
+        .Ok(v) => v
+        .Err(kind) => return limit_status(mut vm, kind),
+    }
     match charge_memory(mut vm, init_cost) {
         .Ok(_) => {}
         .Err(kind) => return limit_status(mut vm, kind),
     }
-    let handler_spare = if handler_capacity > vm.handlers.len() {
-        handler_capacity - vm.handlers.len()
-    } else {
-        0
-    }
-    if handler_spare > 0 {
-        std.Vec.reserve(mut vm.handlers, handler_spare)
-    }
+    reserve_fiber_store(mut vm, fiber_plan.target)
     if vm.frames.is_empty() {
+        if frame_plan.target > old_frames_len {
+            std.Vec.reserve(mut vm.frames, frame_plan.target - old_frames_len)
+        }
+        vm.frames_cap = frame_plan.target
         vm.frames.push(Frame {
             fn_id: 0
             ret_pc: 0
@@ -6703,6 +7363,10 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
         timeout_has_deadline: false
         joiners: Vec.new()
         ref_updates: Vec.new()
+        frames_cap: 0
+        handlers_cap: 0
+        array_ops_cap: 0
+        ref_updates_cap: 0
     })
     vm.live_fibers = 1
     vm.active_fiber = 0
