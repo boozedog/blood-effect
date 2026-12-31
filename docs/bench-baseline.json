@@ -9,10 +9,9 @@
       "note": "Measured locally from target/blood_effect.wasm (release --opt z, arm64); see docs/benchmarks.md."
     },
     "linux-x64": {
-      "raw_bytes": 519208,
-      "gzip_bytes": null,
-      "gzip_note": "to be populated on first x64 CI run",
-      "note": "raw_bytes from prior x86_64-linux CI run."
+      "raw_bytes": 520479,
+      "gzip_bytes": 206860,
+      "note": "Measured from v0.1.0 release artifact SIZES.md (workflow run 53046231639, release --opt z, x86_64-linux)."
     }
   },
   "benchmarks": {
