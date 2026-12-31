@@ -8,11 +8,11 @@
         "systems": "systems"
       },
       "locked": {
-        "lastModified": 1798730758,
-        "narHash": "sha256-epDJURILDexpALWg8xfiJKbBePIn2KApI4Yn1DLpGUM=",
+        "lastModified": 1798735845,
+        "narHash": "sha256-KYAwmQ3X9yYxUHGzaZea5gobf46Z/4NQqpee/ra/xcU=",
         "owner": "boozedog",
         "repo": "nix-blood",
-        "rev": "5eebeaea40fb5c2f37ff55a5bee1208651ca5a9f",
+        "rev": "abcceadcba0761187b0a3cdbe149a63dd193d970",
         "type": "github"
       },
       "original": {
