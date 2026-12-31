@@ -61,6 +61,31 @@ jobs:
           mkdir -p target
           nix develop --command blood build --release --opt 3 --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect_opt3.wasm
 
+      - name: Post-process wasm with wasm-opt
+        run: |
+          set -euo pipefail
+          trap 'rm -f target/blood_effect.wasm.tmp target/blood_effect_opt3.wasm.tmp' EXIT
+          nix develop --command wasm-opt \
+            --mvp-features \
+            --enable-simd \
+            --enable-bulk-memory \
+            --enable-sign-ext \
+            --enable-nontrapping-float-to-int \
+            --enable-mutable-globals \
+            -Oz target/blood_effect.wasm \
+            -o target/blood_effect.wasm.tmp
+          mv target/blood_effect.wasm.tmp target/blood_effect.wasm
+          nix develop --command wasm-opt \
+            --mvp-features \
+            --enable-simd \
+            --enable-bulk-memory \
+            --enable-sign-ext \
+            --enable-nontrapping-float-to-int \
+            --enable-mutable-globals \
+            -O3 target/blood_effect_opt3.wasm \
+            -o target/blood_effect_opt3.wasm.tmp
+          mv target/blood_effect_opt3.wasm.tmp target/blood_effect_opt3.wasm
+
       - name: Check wasm size
         run: node js/check-size.mjs
 

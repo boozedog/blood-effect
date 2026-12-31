@@ -71,6 +71,7 @@
               pkgSet.blood
               pkgSet.blood-gate
               pkgSet.blood-lint-config
+              pkgs.binaryen
               pkgs.nixfmt
               pkgs.deadnix
               pkgs.statix

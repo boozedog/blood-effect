@@ -207,3 +207,51 @@ EFFECT_NODE_MODULES=/tmp/blood-effect-m4/node_modules node js/diff-effect4.mjs
 The opt 3 build is optional for `js/bench.mjs`; if the file is absent, opt 3
 rows are omitted. If `effect-bundle.js` is absent, the QuickJS + Effect 4 rows
 are skipped with a note.
+
+## Binaryen `wasm-opt` post-pass (local `linux-arm64` evaluation)
+
+Evaluated with Binaryen 133 (`wasm-opt`), Blood 0.0.28, and Node v24.22.3 on
+`linux-arm64` using fresh v0.1.0 builds. The local raw sizes below differ
+slightly from the older table above. The emitted module has no target features
+section, so the post-pass starts from `--mvp-features` and enables only the
+features it needs:
+
+```sh
+--mvp-features --enable-simd --enable-bulk-memory --enable-sign-ext \
+  --enable-nontrapping-float-to-int --enable-mutable-globals
+```
+
+### Size (bytes, gzip level 9)
+
+| Artifact | Raw bytes | Gzip bytes | Delta vs Blood build |
+|---|---:|---:|---|
+| `blood_effect.wasm` (`--opt z`) | 549,043 | 207,590 | — |
+| `blood_effect_oz_wasmopt.wasm` (`wasm-opt -Oz`) | 503,954 | 199,181 | −45,089 raw (−8.21%), −8,409 gzip (−4.05%) |
+| `blood_effect_opt3.wasm` (`--opt 3`) | 829,396 | 279,088 | — |
+| `blood_effect_o3_wasmopt.wasm` (`wasm-opt -O3`) | 809,139 | 271,783 | −20,257 raw (−2.44%), −7,305 gzip (−2.62%) |
+
+### Steady-state `bench-ci` deltas (`--runs 1000`)
+
+| Benchmark | `--opt z` median Δ | `--opt z` p95 Δ | `--opt 3` median Δ | `--opt 3` p95 Δ |
+|---|---:|---:|---:|---:|
+| Cold-start compile + run `Effect.succeed(42)` | −35.39% | −25.53% | −14.49% | −20.74% |
+| Pure codemode snippet (200 items) | −1.45% | −5.44% | −5.88% | −3.62% |
+| Concurrent host tool fanout (16 items) | −0.23% | −2.47% | −3.63% | −8.25% |
+| Fiber spawn/join + `Ref.update` (20) | −0.40% | −3.67% | −2.77% | −58.50% |
+| Fiber spawn/join + `Ref.update` (50) | −1.62% | −0.05% | −0.80% | −2.20% |
+| `Schedule.recurs(3)` + `Effect.retry` | −4.45% | −10.93% | −0.31% | +4.98% |
+| `Schema.Struct` JSON decode | −8.50% | +5.82% | −0.29% | −0.39% |
+
+Memory growth was unchanged (20 fibers: 131,072 bytes; 50 fibers: 262,144
+bytes). Medians were measured with `node js/bench-ci.mjs --runs 1000 --json`
+on a shared host; p95 values include scheduler outliers.
+
+`--all-features` was skipped because Binaryen 133 emitted tail calls and GC
+rec-group types, making the output require those additional features.
+`-Oz --converge` saved only 473 raw / 244 gzip bytes (503,481 / 198,937) for
+about 1.6 s of extra optimizer time, so plain `-Oz` is used. Running `-O3` on
+the `--opt z` build was worse (519,931 raw / 200,859 gzip). Build-time overhead
+was about 1.18 s for `-Oz` and 2.27 s for `-O3`, plus about 0.04–0.05 s of warm
+`nix develop --command` startup. CI and release invoke `wasm-opt` with
+`--mvp-features` plus the explicit feature flags above. CI applies `-Oz` to the
+shipped opt z artifact; release applies `-Oz`/`-O3` to both artifacts.
