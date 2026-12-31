@@ -125,6 +125,7 @@ export interface RunOptions {
   tools?: Array<string | ToolRegistration>;
   limits?: Limits;
   handlers?: Record<string, ToolHandler>;
+  signal?: AbortSignal;
 }
 
 export interface BloodEffectClient {
@@ -144,6 +145,23 @@ export type WasmSource =
   | WebAssembly.Instance
   | Response
   | Promise<ArrayBuffer | ArrayBufferView | WebAssembly.Module | WebAssembly.Instance | Response>;
+
+type CompiledWasmSource =
+  | ArrayBuffer
+  | ArrayBufferView
+  // lib.dom types WebAssembly.Module as an empty interface, so excluding
+  // Instance's `exports` keeps instances out of the compile-only source type.
+  | (WebAssembly.Module & { readonly exports?: never })
+  | Response;
+
+export type CompileSource =
+  | CompiledWasmSource
+  | Promise<CompiledWasmSource>;
+
+export interface CompiledBloodEffect {
+  module: WebAssembly.Module;
+  instantiate(): Promise<BloodEffectClient>;
+}
 
 interface BloodExports {
   memory: WebAssembly.Memory;
@@ -604,6 +622,24 @@ function decodeStatus(response: Record<string, unknown>): Status {
   return status as unknown as Status;
 }
 
+function abortReason(signal: AbortSignal): unknown {
+  if (signal.reason !== undefined) {
+    return signal.reason;
+  }
+  if (typeof DOMException === "function") {
+    return new DOMException("This operation was aborted", "AbortError");
+  }
+  const error = new Error("This operation was aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw abortReason(signal);
+  }
+}
+
 function errorPayload(error: unknown): unknown {
   if (error instanceof Error) {
     return error.message;
@@ -614,29 +650,41 @@ function errorPayload(error: unknown): unknown {
   return String(error);
 }
 
+async function compileModule(source: CompileSource): Promise<WebAssembly.Module> {
+  const resolved = await source;
+  if (resolved instanceof WebAssembly.Module) {
+    return resolved;
+  }
+  let bytes: ArrayBuffer | ArrayBufferView;
+  if (resolved instanceof Response) {
+    bytes = await resolved.arrayBuffer();
+  } else if (resolved instanceof ArrayBuffer || ArrayBuffer.isView(resolved)) {
+    bytes = resolved;
+  } else {
+    throw new TypeError("blood-effect: unsupported Wasm source");
+  }
+  return WebAssembly.compile(bytes);
+}
+
+export async function compileBloodEffect(source: CompileSource): Promise<CompiledBloodEffect> {
+  const module = await compileModule(source);
+  return {
+    module,
+    instantiate: async () =>
+      bindInstance(await WebAssembly.instantiate(module, {})),
+  };
+}
+
 export async function loadBloodEffect(source: WasmSource): Promise<BloodEffectClient> {
   const resolved = await source;
-  let instance: WebAssembly.Instance;
   if (resolved instanceof WebAssembly.Instance) {
-    instance = resolved;
-  } else {
-    let module: WebAssembly.Module;
-    if (resolved instanceof WebAssembly.Module) {
-      module = resolved;
-    } else {
-      let bytes: ArrayBuffer | ArrayBufferView;
-      if (resolved instanceof Response) {
-        bytes = await resolved.arrayBuffer();
-      } else if (resolved instanceof ArrayBuffer || ArrayBuffer.isView(resolved)) {
-        bytes = resolved;
-      } else {
-        throw new TypeError("blood-effect: unsupported Wasm source");
-      }
-      module = await WebAssembly.compile(bytes);
-    }
-    instance = await WebAssembly.instantiate(module, {});
+    return bindInstance(resolved);
   }
+  const compiled = await compileBloodEffect(resolved);
+  return compiled.instantiate();
+}
 
+function bindInstance(instance: WebAssembly.Instance): BloodEffectClient {
   const exports = instance.exports as unknown as BloodExports;
   const required: Array<keyof BloodExports> = [
     "memory",
@@ -782,6 +830,8 @@ export async function loadBloodEffect(source: WasmSource): Promise<BloodEffectCl
   }
 
   async function run(source: string, options: RunOptions = {}): Promise<CompileResult | Status> {
+    const signal = options.signal ?? undefined;
+    throwIfAborted(signal);
     const compiled = compile(source, { services: options.services, tools: options.tools });
     if (!compiled.ok) {
       return compiled;
@@ -789,6 +839,7 @@ export async function loadBloodEffect(source: WasmSource): Promise<BloodEffectCl
     const handle = compiled.handle;
     try {
       const logs: string[] = [];
+      throwIfAborted(signal);
       let status: Status = step(handle, options.limits);
       if (Array.isArray(status.logs)) {
         for (const line of status.logs) {
@@ -797,8 +848,19 @@ export async function loadBloodEffect(source: WasmSource): Promise<BloodEffectCl
       }
       while (status.status === "need_tools") {
         const batch = status.batch;
-        const results: ResumeResultInput[] = await Promise.all(
+        const activeSignal = signal;
+        throwIfAborted(activeSignal);
+        let onAbort: (() => void) | null = null;
+        const aborted =
+          activeSignal === undefined
+            ? null
+            : new Promise<never>((_, reject) => {
+                onAbort = () => reject(abortReason(activeSignal));
+                activeSignal.addEventListener("abort", onAbort);
+              });
+        const handlerResults = Promise.all(
           batch.map(async (request) => {
+            throwIfAborted(activeSignal);
             const handler =
               options.handlers != null &&
               Object.prototype.hasOwnProperty.call(options.handlers, request.tool)
@@ -819,6 +881,20 @@ export async function loadBloodEffect(source: WasmSource): Promise<BloodEffectCl
             }
           }),
         );
+        let results: ResumeResultInput[];
+        try {
+          results =
+            aborted === null
+              ? await handlerResults
+              : await Promise.race([handlerResults, aborted]);
+        } finally {
+          if (activeSignal !== undefined && onAbort !== null) {
+            activeSignal.removeEventListener("abort", onAbort);
+          }
+          // Observe late rejections from handlers that lost the abort race.
+          handlerResults.catch(() => {});
+        }
+        throwIfAborted(activeSignal);
         status = resume(handle, results);
         if (Array.isArray(status.logs)) {
           for (const line of status.logs) {

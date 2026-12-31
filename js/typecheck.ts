@@ -3,7 +3,9 @@
 
 import type {
   BloodEffectClient,
+  CompiledBloodEffect,
   CompileResult,
+  CompileSource,
   Diagnostic,
   DropResult,
   Handle,
@@ -16,6 +18,7 @@ import type {
   ToolHandler,
   ToolRequest,
   WasmSource,
+  compileBloodEffect,
   loadBloodEffect,
 } from "./blood-effect.ts";
 
@@ -76,6 +79,19 @@ type _RunOptions = Expect<
     }
   >
 >;
+type _RunOptionsSignal = Expect<Accepts<RunOptions, { signal: AbortSignal }>>;
+type _RunOptionsControllerSignal = Expect<
+  Accepts<RunOptions, { signal: AbortController["signal"] }>
+>;
+type _RunOptionsTimeoutSignal = Expect<
+  Accepts<RunOptions, { signal: ReturnType<typeof AbortSignal.timeout> }>
+>;
+type _RunOptionsRejectsStringSignal = Expect<
+  Equal<Accepts<RunOptions, { signal: string }>, false>
+>;
+type _RunOptionsRejectsNumberSignal = Expect<
+  Equal<Accepts<RunOptions, { signal: number }>, false>
+>;
 
 // Client methods retain their public signatures.
 type _StepMethod = Expect<
@@ -108,4 +124,23 @@ type _WasmRejectsNull = Expect<Equal<Accepts<WasmSource, null>, false>>;
 type _WasmRejectsUndefined = Expect<Equal<Accepts<WasmSource, undefined>, false>>;
 type _LoadBloodEffect = Expect<
   Equal<typeof loadBloodEffect, (source: WasmSource) => Promise<BloodEffectClient>>
+>;
+
+// Compiled module handles expose the reusable Module and a fresh-instance factory.
+type _CompiledModule = Expect<Equal<CompiledBloodEffect["module"], WebAssembly.Module>>;
+type _CompiledInstantiate = Expect<
+  Equal<CompiledBloodEffect["instantiate"], () => Promise<BloodEffectClient>>
+>;
+type _CompileSourceArrayBuffer = Expect<Accepts<CompileSource, ArrayBuffer>>;
+type _CompileSourceArrayBufferView = Expect<Accepts<CompileSource, ArrayBufferView>>;
+type _CompileSourceModule = Expect<Accepts<CompileSource, WebAssembly.Module>>;
+type _CompileSourceResponse = Expect<Accepts<CompileSource, Response>>;
+type _CompileSourcePromise = Expect<Accepts<CompileSource, Promise<Response>>>;
+type _CompileSourceRejectsInstance = Expect<
+  Equal<Accepts<CompileSource, WebAssembly.Instance>, false>
+>;
+type _CompileSourceRejectsNull = Expect<Equal<Accepts<CompileSource, null>, false>>;
+type _CompileSourceRejectsUndefined = Expect<Equal<Accepts<CompileSource, undefined>, false>>;
+type _CompileBloodEffect = Expect<
+  Equal<typeof compileBloodEffect, (source: CompileSource) => Promise<CompiledBloodEffect>>
 >;

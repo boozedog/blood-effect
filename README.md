@@ -47,6 +47,65 @@ const result = await client.run(source, {
 });
 ```
 
+To reuse one compiled `WebAssembly.Module` across fresh, isolated instances:
+
+```ts
+import { compileBloodEffect } from "./js/blood-effect.ts";
+
+const compiled = await compileBloodEffect(bytes); // Uint8Array / ArrayBuffer / Module / Response
+const first = await compiled.instantiate(); // fresh WebAssembly.Instance + linear memory
+const second = await compiled.instantiate();
+```
+
+Pass `signal` in `run(source, { signal })` to cancel a run cooperatively and drop its Wasm handle promptly. `limits.fuel` bounds logical VM operations, not host tool stalls or wall-clock time; use a Web Worker with `worker.terminate()` when you need a hard wall-clock deadline:
+
+```ts
+// js/worker.ts — start compiling eagerly, register the handler synchronously,
+// then serve every run in a fresh isolated instance.
+import { compileBloodEffect } from "./blood-effect.ts";
+
+const compiledPromise = compileBloodEffect(
+  fetch(new URL("../target/blood_effect.wasm", import.meta.url)),
+);
+
+self.onmessage = async (event: MessageEvent<{ source: string }>) => {
+  try {
+    const compiled = await compiledPromise;
+    const client = await compiled.instantiate();
+    const result = await client.run(event.data.source, { services: ["Console.log"] });
+    self.postMessage({ ok: true, result });
+  } catch (error) {
+    self.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) });
+  }
+};
+
+// main.ts — enforce a hard wall-clock timeout with worker.terminate().
+// The worker stays alive between runs; terminate it only on timeout or error.
+const worker = new Worker(new URL("./js/worker.ts", import.meta.url), { type: "module" });
+const timeoutMs = 5000;
+const result = await new Promise((resolve, reject) => {
+  const timer = setTimeout(() => {
+    worker.terminate();
+    reject(new Error(`blood-effect timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  worker.onmessage = (event) => {
+    clearTimeout(timer);
+    const message = event.data;
+    if (message.ok) {
+      resolve(message.result);
+    } else {
+      reject(new Error(message.error));
+    }
+  };
+  worker.onerror = (event) => {
+    clearTimeout(timer);
+    worker.terminate();
+    reject(event.error ?? new Error(event.message));
+  };
+  worker.postMessage({ source: `import { Effect } from "effect"\nEffect.succeed(42)` });
+});
+```
+
 ## Differential fixtures and benchmarks
 
 - `fixtures/effect4/` holds positive Effect 4 subset programs; `fixtures/reject/` holds negative compile-diagnostic programs; `fixtures/manifest.json` describes registries, handlers, and expected outcomes.

@@ -2,7 +2,7 @@
 // Zero dependencies; run with: node js/smoke.mjs
 
 import { readFileSync } from "node:fs";
-import { loadBloodEffect } from "./blood-effect.ts";
+import { compileBloodEffect, loadBloodEffect } from "./blood-effect.ts";
 
 const wasmBytes = readFileSync(new URL("../target/blood_effect.wasm", import.meta.url));
 const encoder = new TextEncoder();
@@ -95,6 +95,73 @@ assertEqual(
 const client = await loadBloodEffect(wasmBytes);
 assertEqual(client.abiVersion(), 1, "client ABI version is 1");
 
+// ---------------------------------------------------------------------------
+// Compiled module reuse: one WebAssembly.Module, isolated instances.
+// ---------------------------------------------------------------------------
+const cached = await compileBloodEffect(wasmBytes);
+assert(cached.module instanceof WebAssembly.Module, "compileBloodEffect yields a WebAssembly.Module");
+assertEqual(WebAssembly.Module.imports(cached.module).length, 0, "compiled module has zero imports");
+const cachedFromResponse = await compileBloodEffect(Promise.resolve(new Response(wasmBytes)));
+assert(
+  cachedFromResponse.module instanceof WebAssembly.Module,
+  "compileBloodEffect accepts a promised Response",
+);
+
+// Reusing one Module must give each raw instance its own linear memory.
+const rawA = await WebAssembly.instantiate(cached.module, {});
+const rawB = await WebAssembly.instantiate(cached.module, {});
+assert(
+  rawA.exports.memory !== rawB.exports.memory,
+  "reused module yields distinct WebAssembly.Memory objects",
+);
+assert(
+  rawA.exports.memory.buffer !== rawB.exports.memory.buffer,
+  "reused module yields distinct linear memory buffers",
+);
+
+const cachedClientA = await cached.instantiate();
+const cachedClientB = await cached.instantiate();
+assert(cachedClientA !== cachedClientB, "cached instantiate returns a fresh client");
+assertEqual(cachedClientA.abiVersion(), 1, "cached client A ABI version is 1");
+assertEqual(cachedClientB.abiVersion(), 1, "cached client B ABI version is 1");
+
+const cachedSimpleSource = `import { Effect } from "effect"
+Effect.succeed(1)`;
+const stateSource = `import { Effect, Ref } from "effect"
+Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    yield* Ref.update(r, (x) => x + 1)
+    return yield* Ref.get(r)
+})`;
+const stateA = cachedClientA.compile(stateSource);
+const stateB = cachedClientB.compile(stateSource);
+assertEqual(stateA.ok, true, "cached client A state compile succeeds");
+assertEqual(stateB.ok, true, "cached client B state compile succeeds");
+const stateStepA = cachedClientA.step(stateA.handle);
+const stateStepB = cachedClientB.step(stateB.handle);
+assertEqual(stateStepA.status, "done", "cached client A state program completes");
+assertEqual(stateStepA.value, 1, "cached client A state value");
+assertEqual(stateStepB.status, "done", "cached client B state program completes");
+assertEqual(stateStepB.value, 1, "cached client B state value");
+assertEqual(cachedClientA.drop(stateA.handle).ok, true, "cached client A drop succeeds");
+
+// A heavy run on A must not affect B or a newly instantiated client.
+const heavySource = `import { Effect } from "effect"
+Effect.succeed("${"x".repeat(4096)}".split("").map((x) => x + x))`;
+const heavyRun = await cachedClientA.run(heavySource);
+assertEqual(heavyRun.status, "done", "cached client A heavy run completes");
+assertEqual(heavyRun.value.length, 4096, "cached client A heavy run result length");
+const afterDropB = cachedClientB.compile(cachedSimpleSource);
+assertEqual(afterDropB.ok, true, "cached client B compiles after A drops its handle");
+const afterDropBStep = cachedClientB.step(afterDropB.handle);
+assertEqual(afterDropBStep.status, "done", "cached client B runs after A drops its handle");
+assertEqual(afterDropBStep.value, 1, "cached client B state is unaffected by A");
+assertEqual(cachedClientB.drop(afterDropB.handle).ok, true, "cached client B drop succeeds");
+const freshCachedClient = await cached.instantiate();
+const freshCachedRun = await freshCachedClient.run(cachedSimpleSource);
+assertEqual(freshCachedRun.status, "done", "fresh cached instance runs after A heavy allocation");
+assertEqual(freshCachedRun.value, 1, "fresh cached instance starts clean");
+
 const mainSource = `import { Effect, Console, Clock } from "effect"
 import { search } from "tools"
 Effect.gen(function* () {
@@ -178,6 +245,217 @@ const thrownRun = await client.run(toolSource, {
 });
 assertEqual(thrownRun.status, "failed", "throwing handler fails the run");
 assertEqual(thrownRun.error, "handler boom", "thrown handler error payload");
+
+// ---------------------------------------------------------------------------
+// AbortSignal: pre-aborted, stalled handler abort, late handler rejection,
+// default reason fallback, and listener cleanup on a normal run.
+// ---------------------------------------------------------------------------
+const abortSucceedSource = `import { Effect } from "effect"
+Effect.succeed(1)`;
+const unhandledRejections = [];
+const onUnhandledRejection = (reason) => {
+  unhandledRejections.push(reason);
+};
+process.on("unhandledRejection", onUnhandledRejection);
+try {
+  const preAbortedController = new AbortController();
+  preAbortedController.abort("pre-aborted-reason");
+  let preAbortedCalls = 0;
+  let preAbortedReason;
+  try {
+    await client.run(mainSource, {
+      services: ["Console.log", "Clock.now"],
+      tools: ["search"],
+      handlers: {
+        search: () => {
+          preAbortedCalls += 1;
+          return "should-not-run";
+        },
+      },
+      signal: preAbortedController.signal,
+    });
+  } catch (error) {
+    preAbortedReason = error;
+  }
+  assertEqual(preAbortedReason, "pre-aborted-reason", "pre-aborted run rejects with signal.reason");
+  assertEqual(preAbortedCalls, 0, "pre-aborted run does not invoke tool handlers");
+  const afterPreAbort = await client.run(abortSucceedSource);
+  assertEqual(afterPreAbort.status, "done", "client remains usable after pre-aborted run");
+  assertEqual(afterPreAbort.value, 1, "post-pre-abort run value");
+
+  const stalledController = new AbortController();
+  let stalledCalls = 0;
+  const stalledStart = Date.now();
+  const stalledRun = client.run(mainSource, {
+    services: ["Console.log", "Clock.now"],
+    tools: ["search"],
+    handlers: {
+      search: () => {
+        stalledCalls += 1;
+        return new Promise(() => {});
+      },
+    },
+    signal: stalledController.signal,
+  });
+  setTimeout(() => stalledController.abort("stalled-tool"), 5);
+  let stalledReason;
+  try {
+    await stalledRun;
+  } catch (error) {
+    stalledReason = error;
+  }
+  assertEqual(stalledReason, "stalled-tool", "stalled handler run rejects with abort reason");
+  assertEqual(stalledCalls, 1, "stalled handler was invoked once before abort");
+  assert(Date.now() - stalledStart < 1000, "stalled handler abort returns promptly");
+  const afterStalled = await client.run(abortSucceedSource);
+  assertEqual(afterStalled.status, "done", "client remains usable after aborted tool batch");
+  assertEqual(afterStalled.value, 1, "post-stalled-abort run value");
+
+  const lateRejectController = new AbortController();
+  const lateRejectRun = client.run(mainSource, {
+    services: ["Console.log", "Clock.now"],
+    tools: ["search"],
+    handlers: {
+      search: () =>
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("late handler failure")), 20),
+        ),
+    },
+    signal: lateRejectController.signal,
+  });
+  setTimeout(() => lateRejectController.abort("late-reject-abort"), 2);
+  let lateRejectReason;
+  try {
+    await lateRejectRun;
+  } catch (error) {
+    lateRejectReason = error;
+  }
+  assertEqual(lateRejectReason, "late-reject-abort", "late-reject handler aborts promptly");
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assertEqual(
+    unhandledRejections.length,
+    0,
+    "aborted tool batch produced no unhandled rejections",
+  );
+
+  const defaultAbortController = new AbortController();
+  defaultAbortController.abort();
+  let defaultAbortReason;
+  try {
+    await client.run(abortSucceedSource, { signal: defaultAbortController.signal });
+  } catch (error) {
+    defaultAbortReason = error;
+  }
+  assert(
+    typeof defaultAbortReason === "object" && defaultAbortReason !== null,
+    "default abort rejects with an error object",
+  );
+  assertEqual(defaultAbortReason.name, "AbortError", "default abort reason name is AbortError");
+
+  const reasonlessSignal = {
+    aborted: true,
+    reason: undefined,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  let reasonlessError;
+  try {
+    await client.run(abortSucceedSource, { signal: reasonlessSignal });
+  } catch (error) {
+    reasonlessError = error;
+  }
+  assert(reasonlessError instanceof Error, "undefined abort reason falls back to Error");
+  assertEqual(reasonlessError.name, "AbortError", "undefined abort reason fallback name is AbortError");
+
+  const cleanController = new AbortController();
+  let addedListeners = 0;
+  let removedListeners = 0;
+  const rawAdd = cleanController.signal.addEventListener.bind(cleanController.signal);
+  const rawRemove = cleanController.signal.removeEventListener.bind(cleanController.signal);
+  cleanController.signal.addEventListener = (type, listener, options) => {
+    if (type === "abort") addedListeners += 1;
+    return rawAdd(type, listener, options);
+  };
+  cleanController.signal.removeEventListener = (type, listener, options) => {
+    if (type === "abort") removedListeners += 1;
+    return rawRemove(type, listener, options);
+  };
+  const cleanRun = await client.run(mainSource, {
+    services: ["Console.log", "Clock.now"],
+    tools: ["search"],
+    handlers: { search: () => "ok" },
+    signal: cleanController.signal,
+  });
+  assertEqual(cleanRun.status, "done", "non-aborted signal run completes");
+  assertEqual(cleanRun.value, 7, "non-aborted signal run value");
+  assertEqual(addedListeners, 1, "non-aborted signal attaches one abort listener");
+  assertEqual(removedListeners, 1, "non-aborted signal removes abort listener");
+
+  // Abort synchronously from the first handler in a multi-tool batch; the
+  // remaining handlers in the batch must not run.
+  const syncBatchSource = `import { Effect } from "effect"
+import { fetchItem } from "tools"
+Effect.all([
+    fetchItem({ key: "a" }),
+    fetchItem({ key: "b" }),
+    fetchItem({ key: "c" })
+])`;
+  const syncBatchController = new AbortController();
+  const syncBatchCalls = [];
+  let syncBatchReason;
+  try {
+    await client.run(syncBatchSource, {
+      tools: ["fetchItem"],
+      handlers: {
+        fetchItem: (args) => {
+          syncBatchCalls.push(args.key);
+          if (args.key === "a") {
+            syncBatchController.abort("sync-batch-abort");
+          }
+          return `ok-${args.key}`;
+        },
+      },
+      signal: syncBatchController.signal,
+    });
+  } catch (error) {
+    syncBatchReason = error;
+  }
+  assertEqual(syncBatchReason, "sync-batch-abort", "sync handler abort rejects with abort reason");
+  assertDeepEqual(
+    syncBatchCalls,
+    ["a"],
+    "subsequent handlers in the batch do not run after synchronous abort",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assertEqual(
+    unhandledRejections.length,
+    0,
+    "sync abort in multi-tool batch produced no unhandled rejections",
+  );
+
+  // Multi-batch need_tools loop keeps listener add/remove counts balanced.
+  const multiBatchSource = `import { Effect } from "effect"
+import { fetchItem } from "tools"
+Effect.gen(function* () {
+    const results = yield* Effect.forEach(["a", "b", "c", "d"], (k) => fetchItem({ key: k }), { concurrency: 2 })
+    return results.length
+})`;
+  addedListeners = 0;
+  removedListeners = 0;
+  const multiBatchRun = await client.run(multiBatchSource, {
+    tools: ["fetchItem"],
+    handlers: {
+      fetchItem: (args) => ({ key: args.key, n: 1 }),
+    },
+    signal: cleanController.signal,
+  });
+  assertEqual(multiBatchRun.status, "done", "multi-batch signal run completes");
+  assertEqual(multiBatchRun.value, 4, "multi-batch signal run value");
+  assertEqual(addedListeners, 2, "multi-batch run attaches one listener per batch");
+  assertEqual(removedListeners, 2, "multi-batch run removes each batch listener");
+} finally {
+  process.off("unhandledRejection", onUnhandledRejection);
+}
 
 // ---------------------------------------------------------------------------
 // Unsupported syntax -> compile rejection with exact span.
