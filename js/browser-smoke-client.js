@@ -1,0 +1,187 @@
+// Browser-side smoke checks for js/blood-effect.ts and the Wasm cdylib.
+// Served under a strict CSP by js/browser-smoke.mjs.
+
+import { loadBloodEffect } from "/blood-effect.js";
+
+let assertions = 0;
+const checks = [];
+
+function chapter(name) {
+  checks.push(name);
+}
+
+function assert(condition, message) {
+  assertions += 1;
+  if (!condition) {
+    throw new Error(`assertion failed: ${message}`);
+  }
+}
+
+function assertEqual(actual, expected, message) {
+  assertions += 1;
+  if (!Object.is(actual, expected)) {
+    throw new Error(
+      `assertion failed: ${message} (expected ${String(expected)}, got ${String(actual)})`,
+    );
+  }
+}
+
+function assertDeepEqual(actual, expected, message) {
+  assertions += 1;
+  const a = JSON.stringify(actual);
+  const b = JSON.stringify(expected);
+  if (a !== b) {
+    throw new Error(`assertion failed: ${message} (expected ${b}, got ${a})`);
+  }
+}
+
+async function report(payload) {
+  try {
+    await fetch("/__result", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // Node-side timeout/CDP capture handles a failed report.
+  }
+}
+
+const mainSource = `import { Effect, Console, Clock } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    yield* Console.log("before")
+    yield* Clock.now
+    yield* search("alpha")
+    yield* Console.log("after")
+    return 7
+})`;
+
+const succeedSource = `import { Effect } from "effect"
+Effect.succeed(1)`;
+
+async function run() {
+  chapter("instantiateStreaming with zero imports");
+  const streamed = await WebAssembly.instantiateStreaming(
+    fetch("/blood_effect.wasm"),
+    {},
+  );
+  assert(streamed.module instanceof WebAssembly.Module, "streaming yields a module");
+  assert(
+    WebAssembly.Module.imports(streamed.module).length === 0,
+    "module has zero imports",
+  );
+  const rawExports = streamed.instance.exports;
+  if (typeof rawExports.__wasm_call_ctors === "function") {
+    rawExports.__wasm_call_ctors();
+  }
+  assertEqual(
+    rawExports.blood_effect_abi_version() >>> 0,
+    1,
+    "raw ABI version is 1",
+  );
+
+  chapter("loadBloodEffect from Response and ArrayBuffer");
+  const fromResponse = await loadBloodEffect(fetch("/blood_effect.wasm"));
+  assertEqual(fromResponse.abiVersion(), 1, "Response source ABI version is 1");
+  const wasmBytes = await (await fetch("/blood_effect.wasm")).arrayBuffer();
+  const fromBytes = await loadBloodEffect(wasmBytes);
+  assertEqual(fromBytes.abiVersion(), 1, "ArrayBuffer source ABI version is 1");
+
+  chapter("compile -> step -> need_tools -> async tool -> resume -> drop");
+  const client = fromBytes;
+  const compiled = client.compile(mainSource, {
+    services: ["Console.log", "Clock.now"],
+    tools: [{ name: "search", description: "lookup" }],
+  });
+  assertEqual(compiled.ok, true, "compile succeeds");
+  assert(typeof compiled.handle === "bigint", "compile handle is BigInt");
+  assert(
+    compiled.handle > BigInt(Number.MAX_SAFE_INTEGER),
+    "compile handle exceeds Number.MAX_SAFE_INTEGER (no precision loss)",
+  );
+  assert(compiled.handle > 0n, "compile handle is positive");
+  const handle = compiled.handle;
+  const stepStatus = client.step(handle);
+  assertEqual(stepStatus.status, "need_tools", "step suspends with need_tools");
+  assertEqual(stepStatus.batch.length, 1, "one pending tool call");
+  assertEqual(stepStatus.batch[0].tool, "search", "tool name");
+  assertEqual(stepStatus.batch[0].args, "alpha", "tool args");
+  assertDeepEqual(stepStatus.logs, ["before"], "step logs delta");
+  const toolResults = await Promise.all(
+    stepStatus.batch.map(async (request) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return {
+        call_id: request.call_id,
+        ok: true,
+        value: `async-${request.args}`,
+      };
+    }),
+  );
+  const resumeStatus = client.resume(handle, toolResults);
+  assertEqual(resumeStatus.status, "done", "resume completes the program");
+  assertEqual(resumeStatus.value, 7, "done value");
+  assertDeepEqual(
+    resumeStatus.logs,
+    ["after"],
+    "resume logs delta excludes earlier logs",
+  );
+  const dropStatus = client.drop(handle);
+  assertEqual(dropStatus.ok, true, "drop succeeds");
+  const doubleDrop = client.drop(handle);
+  assertEqual(doubleDrop.status, "rejected", "double drop is rejected");
+  assertEqual(doubleDrop.error.code, "E_BAD_HANDLE", "double drop is E_BAD_HANDLE");
+
+  chapter("run with async handler and Console.log");
+  const runStatus = await client.run(mainSource, {
+    services: ["Console.log", "Clock.now"],
+    tools: ["search"],
+    handlers: {
+      search: async (args) => {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        return `ran-${args}`;
+      },
+    },
+  });
+  assertEqual(runStatus.status, "done", "run completes");
+  assertEqual(runStatus.value, 7, "run value");
+  assertDeepEqual(
+    runStatus.logs,
+    ["before", "after"],
+    "run preserves logs across need_tools",
+  );
+
+  chapter("repeated fresh instantiation stays stable");
+  for (let i = 0; i < 5; i += 1) {
+    const freshBytes = await (await fetch("/blood_effect.wasm")).arrayBuffer();
+    const fresh = await loadBloodEffect(freshBytes);
+    assertEqual(fresh.abiVersion(), 1, `fresh client ${i} ABI version is 1`);
+    const result = await fresh.run(
+      `import { Effect } from "effect"\nEffect.succeed(${i})`,
+    );
+    assertEqual(result.status, "done", `fresh client ${i} run completes`);
+    assertEqual(result.value, i, `fresh client ${i} run value`);
+  }
+  const finalCheck = await client.run(succeedSource);
+  assertEqual(finalCheck.status, "done", "first client still works after fresh clients");
+  assertEqual(finalCheck.value, 1, "first client final value");
+
+  return checks;
+}
+
+(async () => {
+  try {
+    const ran = await run();
+    await report({ ok: true, assertions, checks: ran });
+    document.getElementById("status").textContent = "passed";
+  } catch (error) {
+    await report({
+      ok: false,
+      assertions,
+      checks,
+      error: error instanceof Error ? error.message : String(error),
+      stack: error instanceof Error ? error.stack : undefined,
+    });
+    document.getElementById("status").textContent = "failed";
+  }
+})();
