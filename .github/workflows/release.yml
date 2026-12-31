@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      has_notes: ${{ steps.release-notes.outputs.has_notes }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Validate tag matches package.blood version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p; T; q' package.blood)"
+          if [ -z "$version" ]; then
+            echo "::error::Could not find a version string in package.blood"
+            exit 1
+          fi
+          expected="v${version}"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match package.blood version ${expected}"
+            exit 1
+          fi
+          echo "Tag ${GITHUB_REF_NAME} matches package.blood version ${version}"
+
+      - name: Typecheck JS wrapper
+        run: npx --yes --package=typescript@5.8.3 tsc -p js/tsconfig.json --noEmit
+
+      - uses: DeterminateSystems/nix-installer-action@v23
+
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Flake check
+        run: nix flake check --print-build-logs
+
+      - name: Build blood_effect.wasm (opt z)
+        run: |
+          mkdir -p target
+          nix develop --command blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect.wasm
+
+      - name: Build blood_effect_opt3.wasm (opt 3)
+        run: |
+          mkdir -p target
+          nix develop --command blood build --release --opt 3 --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect_opt3.wasm
+
+      - name: Check wasm size
+        run: node js/check-size.mjs
+
+      - name: Run Wasm benchmarks
+        run: node js/bench-ci.mjs --quick
+
+      - name: Run Wasm smoke test
+        run: node --version && node js/smoke.mjs
+
+      - name: Run browser Wasm smoke test
+        run: node js/browser-smoke.mjs
+
+      - name: Run adversarial Wasm regression suite
+        run: node js/adversarial.mjs
+
+      - name: Run bounded ABI fuzz suite
+        run: node js/fuzz.mjs --seed 1 --iters 500
+
+      - name: Run differential fixture suite
+        run: node js/diff-effect4.mjs --blood-only
+
+      - name: Install pinned upstream Effect 4.2.2
+        run: |
+          mkdir -p "$RUNNER_TEMP/effect4-diff"
+          printf '{"private":true,"type":"module"}\n' > "$RUNNER_TEMP/effect4-diff/package.json"
+          npm --prefix "$RUNNER_TEMP/effect4-diff" install --no-audit --no-fund --save-exact effect@4.2.2
+
+      - name: Run full differential fixture suite against upstream Effect 4.2.2
+        run: EFFECT_NODE_MODULES="$RUNNER_TEMP/effect4-diff/node_modules" node js/diff-effect4.mjs --require-real
+
+      - name: Run adversarial suite against opt 3 artifact
+        run: BLOOD_EFFECT_WASM=target/blood_effect_opt3.wasm node js/adversarial.mjs
+
+      - name: Run differential fixture suite against opt 3 artifact
+        run: BLOOD_EFFECT_WASM=target/blood_effect_opt3.wasm node js/diff-effect4.mjs --blood-only
+
+      - name: Stage release artifacts
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          cp target/blood_effect.wasm dist/blood_effect.wasm
+          cp target/blood_effect_opt3.wasm dist/blood_effect_opt3.wasm
+          cp js/blood-effect.ts dist/blood-effect.ts
+
+      - name: Locate release notes
+        id: release-notes
+        run: |
+          set -euo pipefail
+          notes="docs/release-notes-${GITHUB_REF_NAME}.md"
+          if [ -f "$notes" ]; then
+            mkdir -p release-notes
+            cp "$notes" release-notes/release-notes.md
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate size summary
+        run: |
+          node --input-type=module <<'EOF'
+          import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+          import { gzipSync } from "node:zlib";
+
+          const artifacts = ["blood_effect.wasm", "blood_effect_opt3.wasm"];
+          const rows = artifacts.map((name) => {
+            const bytes = readFileSync(`dist/${name}`);
+            const gzipped = gzipSync(bytes, { level: 9 });
+            return `| \`${name}\` | ${bytes.length} | ${gzipped.length} |`;
+          });
+          const table = [
+            "| Artifact | Raw bytes | Gzip bytes (level 9) |",
+            "|---|---:|---:|",
+            ...rows,
+            "",
+          ].join("\n");
+          writeFileSync("dist/SIZES.md", table);
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n## Release artifact sizes\n\n${table}`);
+          }
+          console.log(table);
+          EOF
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: sha256sum blood_effect.wasm blood_effect_opt3.wasm blood-effect.ts SIZES.md > SHA256SUMS.txt
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: blood-effect-artifacts
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Upload release notes
+        if: steps.release-notes.outputs.has_notes == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: release-notes/release-notes.md
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: blood-effect-artifacts
+          path: dist
+
+      - name: Download release notes
+        if: needs.build.outputs.has_notes == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+          path: notes
+
+      - name: Publish GitHub Release (curated notes)
+        if: needs.build.outputs.has_notes == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body_path: notes/release-notes.md
+
+      - name: Publish GitHub Release (generated notes)
+        if: needs.build.outputs.has_notes != 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
