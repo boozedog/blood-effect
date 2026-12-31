@@ -1329,6 +1329,9 @@ priv fn build_capture_env(
     ast: ProgramAst,
     caps: Vec<CaptureSpec>,
 ) -> Result<u16, Diagnostic> {
+    if caps.len() == 0 {
+        return c.load_const(Value.Unit)
+    }
     let env_reg = c.alloc_reg()?
     let _ = c.emit(Inst { op: .ArrNew, a: env_reg, b: 0, c: 0, imm: 0 })
     let ci: u64 = 0

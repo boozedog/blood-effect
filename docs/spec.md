@@ -464,6 +464,10 @@ pub enum LimitKind {
   `resume` calls. Omitted JSON fields take defaults; explicit `0` is valid and
   immediately unsatisfiable for cumulative limits. Negative/overflowing JSON
   values are protocol rejection (`E_PROTOCOL`).
+- The cumulative `fuel`, `max_memory_bytes`, `max_output_bytes`, and
+  `max_fibers` budgets are clamped to the default ceilings (`10_000_000`,
+  `16_777_216`, `65_536`, and `64`) so extreme host values stay within wasm32
+  linear memory and bounded run time; lower values are honored exactly.
 - Any exhaustion ends the run terminally (handle remains valid only for
   `drop`). It is always `limit_exceeded`, never a trap or partial status.
 

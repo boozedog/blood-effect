@@ -1947,6 +1947,85 @@ Effect.gen(function* () {
   assertLimitExceeded(outputZero, "output_bytes", "max_output_bytes 0");
 });
 
+await probe("#40 repeat with extreme Limits returns limit_exceeded without trapping", async () => {
+  const fresh = await freshClient();
+  const repeatExtreme = `import { Effect, Ref, Schedule } from "effect"
+
+export default Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const v = yield* Effect.repeat(Effect.gen(function* () {
+        const n = yield* Ref.update(r, (x) => x + 1)
+        return n
+    }), Schedule.recurs(999999999999999999999999999999999))
+    const count = yield* Ref.get(r)
+    return [v, count]
+})`;
+  const extremeLimits = {
+    fuel: 9007199254740992n,
+    max_memory_bytes: 9007199254740992n,
+    max_fibers: 4294967295,
+    max_tool_calls: 500,
+    max_call_depth: 262144,
+  };
+  const started = Date.now();
+  const result = await fresh.client.run(repeatExtreme, { limits: extremeLimits });
+  const elapsed = Date.now() - started;
+  assertLimitExceeded(result, "fuel", "#40 repeat extreme limits");
+  assert(elapsed < 5000, `#40 repeat extreme limits elapsed ${elapsed}ms exceeds 5000ms`);
+  assertMemoryBounded(fresh, 4 * 1024 * 1024, "#40 repeat extreme limits");
+
+  const allocFresh = await freshClient();
+  const repeatAlloc = `import { Effect, Schedule } from "effect"
+export default Effect.repeat(Effect.gen(function* () {
+    const a = [1, 2, 3]
+    return a
+}), Schedule.recurs(999999999999999999999999999999999))`;
+  const allocResult = await allocFresh.client.run(repeatAlloc, { limits: extremeLimits });
+  assertLimitExceeded(allocResult, "memory", "#40 repeat allocations extreme limits");
+  assertMemoryBounded(allocFresh, 32 * 1024 * 1024, "#40 repeat allocations extreme limits");
+
+  const captureFresh = await freshClient();
+  const repeatCapture = `import { Effect, Ref, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const a = 1
+    const b = 2
+    const c = 3
+    const d = 4
+    return yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Ref.update(r, (x) => x + a + b + c + d)
+    }), Schedule.recurs(999999999999999999999999999999999))
+})`;
+  const captureResult = await captureFresh.client.run(repeatCapture, {
+    limits: {
+      ...extremeLimits,
+      max_memory_bytes: 18446744073709551615n,
+    },
+  });
+  assertLimitExceeded(captureResult, "memory", "#40 repeat capturing callback extreme limits");
+  assertMemoryBounded(captureFresh, 32 * 1024 * 1024, "#40 repeat capturing callback extreme limits");
+
+  const outputFresh = await freshClient();
+  const repeatOutput = `import { Effect, Console, Schedule } from "effect"
+export default Effect.repeat(Console.log("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), Schedule.recurs(999999999999999999999999999999999))`;
+  const outputResult = await outputFresh.client.run(repeatOutput, {
+    services: ["Console.log"],
+    limits: {
+      ...extremeLimits,
+      max_output_bytes: 18446744073709551615n,
+    },
+  });
+  assertLimitExceeded(outputResult, "output_bytes", "#40 repeat Console.log extreme limits");
+  assertMemoryBounded(outputFresh, 4 * 1024 * 1024, "#40 repeat Console.log extreme limits");
+
+  const fibersFresh = await freshClient();
+  const repeatFibers = `import { Effect, Fiber, Schedule } from "effect"
+export default Effect.repeat(Fiber.fork(Effect.sleep(1000000)), Schedule.recurs(999999999999999999999999999999999))`;
+  const fibersResult = await fibersFresh.client.run(repeatFibers, { limits: extremeLimits });
+  assertLimitExceeded(fibersResult, "fibers", "#40 repeat Fiber.fork extreme limits");
+  assertMemoryBounded(fibersFresh, 4 * 1024 * 1024, "#40 repeat Fiber.fork extreme limits");
+});
+
 await probe("invalid or overflowing Limits are rejected by the protocol", async () => {
   const fresh = await freshClient();
   const client = fresh.client;
