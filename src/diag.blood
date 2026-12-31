@@ -1,0 +1,176 @@
+namespace blood_effect
+
+/// Source location plus UTF-8 byte offsets. Lines and columns are 1-based
+/// Unicode scalar positions; columns are end-exclusive, bytes are 0-based.
+@derive(Copy, Eq)
+pub struct Span {
+    pub start_line: u64
+    pub start_col: u64
+    pub end_line: u64
+    pub end_col: u64
+    pub byte_start: u64
+    pub byte_end: u64
+}
+
+/// Stable diagnostic identifiers from the protocol contract.
+@repr(u8)
+@derive(Copy, Eq)
+pub enum DiagCode {
+    Syntax
+    UnsupportedSyntax
+    UnsupportedApi
+    UnknownTool
+    ServiceNotAllowed
+    Registry
+    InvalidUtf8
+    InvalidProgram
+    Protocol
+    BadHandle
+    HandleState
+}
+
+pub fn DiagCode.as_str(code: DiagCode) -> str {
+    match code {
+        .Syntax => "E_SYNTAX"
+        .UnsupportedSyntax => "E_UNSUPPORTED_SYNTAX"
+        .UnsupportedApi => "E_UNSUPPORTED_API"
+        .UnknownTool => "E_UNKNOWN_TOOL"
+        .ServiceNotAllowed => "E_SERVICE_NOT_ALLOWED"
+        .Registry => "E_REGISTRY"
+        .InvalidUtf8 => "E_INVALID_UTF8"
+        .InvalidProgram => "E_INVALID_PROGRAM"
+        .Protocol => "E_PROTOCOL"
+        .BadHandle => "E_BAD_HANDLE"
+        .HandleState => "E_HANDLE_STATE"
+    }
+}
+
+/// A compile or protocol rejection. `hint` is empty when there is no
+/// actionable alternative.
+pub struct Diagnostic {
+    pub code: DiagCode
+    pub message: str
+    pub hint: str
+    pub span: Span
+}
+
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    Span {
+        start_line: a.start_line
+        start_col: a.start_col
+        end_line: b.end_line
+        end_col: b.end_col
+        byte_start: a.byte_start
+        byte_end: b.byte_end
+    }
+}
+
+pub fn diag(code: DiagCode, message: str, hint: str, span: Span) -> Diagnostic {
+    Diagnostic { code, message: message.clone(), hint: hint.clone(), span }
+}
+
+pub fn zero_span() -> Span {
+    Span {
+        start_line: 0
+        start_col: 0
+        end_line: 0
+        end_col: 0
+        byte_start: 0
+        byte_end: 0
+    }
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 {
+        48 + n
+    } else {
+        55 + n
+    }
+}
+
+priv fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(b / 16))
+            out.push_byte(hex_digit(b % 16))
+        } else {
+            // Non-ASCII bytes are valid UTF-8 because `s` is a `str`.
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Encodes one diagnostic as the protocol JSON object from spec section 7.3.
+pub fn format_diagnostic_json(d: Diagnostic) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"code\":")
+    push_json_string(mut out, d.code.as_str())
+    out.push_str(",\"message\":")
+    push_json_string(mut out, d.message)
+    out.push_str(",\"hint\":")
+    push_json_string(mut out, d.hint)
+    out.push_str(",\"span\":{\"start_line\":")
+    out.push_u64(d.span.start_line)
+    out.push_str(",\"start_col\":")
+    out.push_u64(d.span.start_col)
+    out.push_str(",\"end_line\":")
+    out.push_u64(d.span.end_line)
+    out.push_str(",\"end_col\":")
+    out.push_u64(d.span.end_col)
+    out.push_str(",\"byte_start\":")
+    out.push_u64(d.span.byte_start)
+    out.push_str(",\"byte_end\":")
+    out.push_u64(d.span.byte_end)
+    out.push_str("}}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "diagnostic json escapes strings and emits span fields" {
+    let d = Diagnostic {
+        code: .UnsupportedSyntax
+        message: "bad \"quote\" \\ slash\n"
+        hint: "tab\tcontrol\u{1}"
+        span: Span {
+            start_line: 3
+            start_col: 7
+            end_line: 3
+            end_col: 12
+            byte_start: 19
+            byte_end: 24
+        }
+    }
+    let json = format_diagnostic_json(d)
+    assert json == "{\"code\":\"E_UNSUPPORTED_SYNTAX\",\"message\":\"bad \\\"quote\\\" \\\\ slash\\n\",\"hint\":\"tab\\tcontrol\\u0001\",\"span\":{\"start_line\":3,\"start_col\":7,\"end_line\":3,\"end_col\":12,\"byte_start\":19,\"byte_end\":24}}"
+}
+
+test "diagnostic json keeps non-ascii text intact" {
+    let d = Diagnostic {
+        code: .Syntax
+        message: "é"
+        hint: ""
+        span: zero_span()
+    }
+    let json = format_diagnostic_json(d)
+    assert json.contains("\"message\":\"é\"")
+    assert json.contains("\"hint\":\"\"")
+    assert json.contains("\"byte_start\":0")
+}

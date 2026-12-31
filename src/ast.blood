@@ -1,0 +1,192 @@
+namespace blood_effect
+
+/// Registry supplied to `parse_m1`: allow-listed services and host tools.
+pub struct Registry {
+    pub services: Vec<str>
+    pub tools: Vec<str>
+}
+
+@repr(u8)
+@derive(Copy, Eq)
+pub enum NumberKind {
+    Int
+    Float
+}
+
+@repr(u8)
+@derive(Copy, Eq)
+pub enum BinOp {
+    Or
+    And
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+}
+
+@repr(u8)
+@derive(Copy, Eq)
+pub enum UnOp {
+    Neg
+    Not
+}
+
+@repr(u8)
+@derive(Copy, Eq)
+pub enum TemplatePartKind {
+    Text
+    Expr
+}
+
+/// A flat template piece: text indexes `ProgramAst.strings`, expr indexes
+/// `ProgramAst.exprs`.
+@derive(Copy)
+pub struct TemplatePart {
+    pub kind: TemplatePartKind
+    pub value: u32
+}
+
+/// Expression node kinds. Children are arena indices, never recursive values.
+@repr(C, u8)
+@derive(Copy, Eq)
+pub enum ExprKind {
+    Number { lexeme: u32, number_kind: NumberKind }
+    String { idx: u32 }
+    Bool { value: bool }
+    Null
+    Undefined
+    Template { start: u32, len: u32 }
+    Local { name_idx: u32 }
+    Unary { op: UnOp, operand: u32 }
+    Binary { op: BinOp, lhs: u32, rhs: u32 }
+}
+
+@derive(Copy)
+pub struct Expr {
+    pub kind: ExprKind
+    pub span: Span
+}
+
+@repr(C, u8)
+@derive(Copy, Eq)
+pub enum StmtKind {
+    ConstDecl { name_idx: u32, expr: u32 }
+    LetDecl { name_idx: u32, expr: u32 }
+    Assign { name_idx: u32, expr: u32 }
+    Return { expr: u32, has_value: bool }
+    If {
+        cond: u32
+        then_start: u32
+        then_len: u32
+        else_start: u32
+        else_len: u32
+    }
+    Yield { effect: u32 }
+}
+
+pub struct Stmt {
+    pub kind: StmtKind
+    pub span: Span
+}
+
+@repr(u8)
+@derive(Copy, Eq)
+pub enum EffectKind {
+    Gen
+    Succeed
+    Fail
+    ConsoleLog
+    ClockNow
+    ToolCall
+}
+
+/// Effect expression descriptor. `expr` is the value for succeed/fail,
+/// `start`/`len` select statements for gen or `list_items` expression
+/// arguments for Console.log/tool calls, `name_idx` is a tool name, and
+/// `tool_idx` is the validated registry tool index.
+pub struct EffectExpr {
+    pub kind: EffectKind
+    pub span: Span
+    pub expr: u32
+    pub start: u32
+    pub len: u32
+    pub name_idx: u32
+    pub tool_idx: u32
+}
+
+/// Flat index-arena program produced by the M1 parser.
+pub struct ProgramAst {
+    pub services: Vec<str>
+    pub tools: Vec<str>
+    pub imported_console: bool
+    pub imported_clock: bool
+    pub imported_tools: Vec<u32>
+    pub has_export_default: bool
+    pub entry_effect: EffectExpr
+    pub exprs: Vec<Expr>
+    pub stmts: Vec<Stmt>
+    pub effects: Vec<EffectExpr>
+    pub list_items: Vec<u32>
+    pub template_parts: Vec<TemplatePart>
+    pub strings: Vec<str>
+    pub local_names: Vec<u32>
+}
+
+/// Token kinds shared by the lexer and parser.
+@repr(u8)
+@derive(Copy, Eq)
+pub enum TokenKind {
+    Eof
+    Ident
+    Keyword
+    RejectedKeyword
+    Int
+    Float
+    Str
+    TemplateFull
+    TemplateHead
+    TemplateMiddle
+    TemplateTail
+    TemplateExprEnd
+    LBrace
+    RBrace
+    LParen
+    RParen
+    LBracket
+    RBracket
+    Comma
+    Semi
+    Colon
+    Dot
+    Star
+    Plus
+    Minus
+    Slash
+    Percent
+    Bang
+    Equal
+    EqEqEq
+    NotEqEq
+    Lt
+    Le
+    Gt
+    Ge
+    AmpAmp
+    PipePipe
+    RejectedOp
+}
+
+/// A lexer token. Text-bearing tokens index the lexer string arena.
+@derive(Copy)
+pub struct Token {
+    pub kind: TokenKind
+    pub span: Span
+    pub text: u32
+}

@@ -1,0 +1,1035 @@
+namespace blood_effect
+
+/// Result of lexing: all tokens (ending in `Eof`) plus the decoded string arena.
+pub struct LexResult {
+    pub tokens: Vec<Token>
+    pub strings: Vec<str>
+}
+
+priv struct LexState {
+    tokens: Vec<Token>
+    strings: Vec<str>
+    pos: u64
+    line: u64
+    col: u64
+    template_depths: Vec<u32>
+}
+
+priv fn no_text() -> u32 {
+    std.u32.MAX
+}
+
+priv fn byte_at(source: str, pos: u64) -> u8 {
+    if pos < source.len() {
+        source.byte(pos)
+    } else {
+        0
+    }
+}
+
+priv fn bump_ascii(mut st: LexState) {
+    st.pos += 1
+    st.col += 1
+}
+
+priv fn advance_char(source: str, mut st: LexState) -> u32 {
+    let d = std.text.decode_char(source, st.pos)
+    let cp: u32 = d.c
+    st.pos += d.len
+    if cp == 10 {
+        st.line += 1
+        st.col = 1
+    } else {
+        st.col += 1
+    }
+    cp
+}
+
+priv fn current_span(st: LexState, start_line: u64, start_col: u64, start_byte: u64) -> Span {
+    Span {
+        start_line
+        start_col
+        end_line: st.line
+        end_col: st.col
+        byte_start: start_byte
+        byte_end: st.pos
+    }
+}
+
+priv fn push_string(mut st: LexState, s: str) -> u32 {
+    let idx = st.strings.len().to_u32()
+    st.strings.push(s.clone())
+    idx
+}
+
+priv fn bytes_text(out: std.bytes.Bytes) -> str {
+    // Every byte pushed here is a decoded Unicode scalar or ASCII byte, so the
+    // buffer is always valid UTF-8.
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == '$'
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+priv fn is_supported_keyword(w: str) -> bool {
+    w == "import"
+        || w == "from"
+        || w == "export"
+        || w == "default"
+        || w == "const"
+        || w == "let"
+        || w == "return"
+        || w == "if"
+        || w == "else"
+        || w == "function"
+        || w == "yield"
+        || w == "true"
+        || w == "false"
+        || w == "null"
+        || w == "undefined"
+}
+
+priv fn is_rejected_keyword(w: str) -> bool {
+    w == "while"
+        || w == "do"
+        || w == "for"
+        || w == "switch"
+        || w == "case"
+        || w == "try"
+        || w == "catch"
+        || w == "finally"
+        || w == "throw"
+        || w == "var"
+        || w == "class"
+        || w == "extends"
+        || w == "new"
+        || w == "async"
+        || w == "await"
+        || w == "this"
+        || w == "super"
+        || w == "typeof"
+        || w == "instanceof"
+        || w == "in"
+        || w == "delete"
+        || w == "with"
+        || w == "debugger"
+        || w == "void"
+        || w == "break"
+        || w == "continue"
+        || w == "enum"
+        || w == "implements"
+        || w == "interface"
+        || w == "package"
+        || w == "private"
+        || w == "protected"
+        || w == "public"
+        || w == "static"
+}
+
+priv fn hex_value(b: u8) -> u32 {
+    if b >= '0' && b <= '9' {
+        (b - 48).to_u32()
+    } else if b >= 'A' && b <= 'F' {
+        (b - 55).to_u32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 87).to_u32()
+    } else {
+        std.u32.MAX
+    }
+}
+
+priv fn valid_scalar(cp: u32) -> bool {
+    cp <= 0x10FFFF && (cp < 0xD800 || cp > 0xDFFF)
+}
+
+priv fn parse_unicode_escape(
+    source: str,
+    mut st: LexState,
+    start_line: u64,
+    start_col: u64,
+    start_byte: u64,
+) -> Result<u32, Diagnostic> {
+    let value: u32 = 0
+    if byte_at(source, st.pos) == '{' {
+        bump_ascii(mut st)
+        let digits: u32 = 0
+        loop {
+            if st.pos >= source.len() {
+                let span = current_span(st, start_line, start_col, start_byte)
+                return .Err(diag(
+                    .Syntax,
+                    "unterminated unicode escape"
+                    "write \\u{...} with a closing brace",
+                    span,
+                ))
+            }
+            let b = byte_at(source, st.pos)
+            if b == '}' {
+                if digits == 0 {
+                    let span = current_span(st, start_line, start_col, start_byte)
+                    return .Err(diag(.Syntax, "empty unicode escape", "write \\u{...}", span))
+                }
+                bump_ascii(mut st)
+                if valid_scalar(value) {
+                    return .Ok(value)
+                }
+                let span = current_span(st, start_line, start_col, start_byte)
+                return .Err(diag(
+                    .Syntax,
+                    "invalid unicode scalar"
+                    "use a scalar value up to 0x10FFFF outside the surrogate range",
+                    span,
+                ))
+            }
+            let h = hex_value(b)
+            if h == std.u32.MAX {
+                let span = current_span(st, start_line, start_col, start_byte)
+                return .Err(diag(
+                    .Syntax,
+                    "invalid unicode escape"
+                    "use hexadecimal digits inside \\u{...}",
+                    span,
+                ))
+            }
+            if digits >= 6 {
+                let span = current_span(st, start_line, start_col, start_byte)
+                return .Err(diag(
+                    .Syntax,
+                    "invalid unicode escape"
+                    "use at most six hexadecimal digits",
+                    span,
+                ))
+            }
+            value = value * 16 + h
+            digits += 1
+            bump_ascii(mut st)
+        }
+    } else {
+        let i: u32 = 0
+        loop {
+            if i == 4 {
+                break
+            }
+            if st.pos >= source.len() {
+                let span = current_span(st, start_line, start_col, start_byte)
+                return .Err(diag(
+                    .Syntax,
+                    "unterminated unicode escape"
+                    "write four hexadecimal digits after \\u",
+                    span,
+                ))
+            }
+            let h = hex_value(byte_at(source, st.pos))
+            if h == std.u32.MAX {
+                let span = current_span(st, start_line, start_col, start_byte)
+                return .Err(diag(
+                    .Syntax,
+                    "invalid unicode escape"
+                    "write four hexadecimal digits after \\u",
+                    span,
+                ))
+            }
+            value = value * 16 + h
+            i += 1
+            bump_ascii(mut st)
+        }
+        if valid_scalar(value) {
+            .Ok(value)
+        } else {
+            let span = current_span(st, start_line, start_col, start_byte)
+            .Err(diag(
+                .Syntax,
+                "invalid unicode scalar"
+                "surrogate escapes are not valid scalar values",
+                span,
+            ))
+        }
+    }
+}
+
+priv fn scan_escape(
+    source: str,
+    mut st: LexState,
+    mut out: std.bytes.Bytes,
+) -> Result<(), Diagnostic> {
+    let start_line = st.line
+    let start_col = st.col
+    let start_byte = st.pos
+    bump_ascii(mut st)
+    if st.pos >= source.len() {
+        let span = current_span(st, start_line, start_col, start_byte)
+        return .Err(diag(
+            .Syntax,
+            "unterminated escape sequence"
+            "complete the escape before the end of input",
+            span,
+        ))
+    }
+    let esc = byte_at(source, st.pos)
+    bump_ascii(mut st)
+    if esc == 'n' {
+        out.push_byte(10)
+        .Ok(())
+    } else if esc == 'r' {
+        out.push_byte(13)
+        .Ok(())
+    } else if esc == 't' {
+        out.push_byte(9)
+        .Ok(())
+    } else if esc == '\\' {
+        out.push_byte(92)
+        .Ok(())
+    } else if esc == '\'' {
+        out.push_byte(39)
+        .Ok(())
+    } else if esc == '"' {
+        out.push_byte(34)
+        .Ok(())
+    } else if esc == '0' {
+        out.push_byte(0)
+        .Ok(())
+    } else if esc == '`' {
+        out.push_byte(96)
+        .Ok(())
+    } else if esc == '$' {
+        out.push_byte(36)
+        .Ok(())
+    } else if esc == 'u' {
+        let cp = parse_unicode_escape(source, mut st, start_line, start_col, start_byte)?
+        let _ = out.push_scalar(cp)
+        .Ok(())
+    } else {
+        let span = current_span(st, start_line, start_col, start_byte)
+        .Err(diag(
+            .Syntax,
+            "invalid escape sequence"
+            "supported escapes: \\n \\r \\t \\\\ \\' \\\" \\0 \\uXXXX \\u{...}",
+            span,
+        ))
+    }
+}
+
+priv fn push_token(
+    mut st: LexState,
+    kind: TokenKind,
+    span: Span,
+    text: u32,
+) {
+    st.tokens.push(Token { kind, span, text })
+}
+
+priv fn scan_string(source: str, mut st: LexState) -> Result<Token, Diagnostic> {
+    let start_line = st.line
+    let start_col = st.col
+    let start_byte = st.pos
+    let quote = byte_at(source, st.pos)
+    bump_ascii(mut st)
+    let out = std.bytes.Bytes.new()
+    loop {
+        if st.pos >= source.len() {
+            let span = current_span(st, start_line, start_col, start_byte)
+            return .Err(diag(
+                .Syntax,
+                "unterminated string literal"
+                "add a closing quote",
+                span,
+            ))
+        }
+        let b = byte_at(source, st.pos)
+        if b == quote {
+            bump_ascii(mut st)
+            let span = current_span(st, start_line, start_col, start_byte)
+            let idx = push_string(mut st, bytes_text(out))
+            return .Ok(Token { kind: .Str, span, text: idx })
+        }
+        if b == 10 || b == 13 {
+            let span = current_span(st, start_line, start_col, start_byte)
+            return .Err(diag(
+                .Syntax,
+                "newline in string literal"
+                "use a template literal or an escape such as \\n",
+                span,
+            ))
+        }
+        if b == '\\' {
+            scan_escape(source, mut st, mut out)?
+        } else {
+            let cp = advance_char(source, mut st)
+            let _ = out.push_scalar(cp)
+        }
+    }
+}
+
+priv fn scan_template_start(source: str, mut st: LexState) -> Result<Token, Diagnostic> {
+    let start_line = st.line
+    let start_col = st.col
+    let start_byte = st.pos
+    bump_ascii(mut st)
+    let out = std.bytes.Bytes.new()
+    loop {
+        if st.pos >= source.len() {
+            let span = current_span(st, start_line, start_col, start_byte)
+            return .Err(diag(
+                .Syntax,
+                "unterminated template literal"
+                "add a closing backtick",
+                span,
+            ))
+        }
+        let b = byte_at(source, st.pos)
+        if b == '`' {
+            bump_ascii(mut st)
+            let span = current_span(st, start_line, start_col, start_byte)
+            let idx = push_string(mut st, bytes_text(out))
+            return .Ok(Token { kind: .TemplateFull, span, text: idx })
+        }
+        if b == '$' && byte_at(source, st.pos + 1) == '{' {
+            bump_ascii(mut st)
+            bump_ascii(mut st)
+            st.template_depths.push(0)
+            let span = current_span(st, start_line, start_col, start_byte)
+            let idx = push_string(mut st, bytes_text(out))
+            return .Ok(Token { kind: .TemplateHead, span, text: idx })
+        }
+        if b == '\\' {
+            scan_escape(source, mut st, mut out)?
+        } else {
+            let cp = advance_char(source, mut st)
+            let _ = out.push_scalar(cp)
+        }
+    }
+}
+
+priv fn scan_template_cont(source: str, mut st: LexState) -> Result<Token, Diagnostic> {
+    let start_line = st.line
+    let start_col = st.col
+    let start_byte = st.pos
+    let out = std.bytes.Bytes.new()
+    loop {
+        if st.pos >= source.len() {
+            let span = current_span(st, start_line, start_col, start_byte)
+            return .Err(diag(
+                .Syntax,
+                "unterminated template literal"
+                "add a closing backtick",
+                span,
+            ))
+        }
+        let b = byte_at(source, st.pos)
+        if b == '`' {
+            bump_ascii(mut st)
+            let n = st.template_depths.len()
+            if n > 0 {
+                st.template_depths.truncate(n - 1)
+            }
+            let span = current_span(st, start_line, start_col, start_byte)
+            let idx = push_string(mut st, bytes_text(out))
+            return .Ok(Token { kind: .TemplateTail, span, text: idx })
+        }
+        if b == '$' && byte_at(source, st.pos + 1) == '{' {
+            bump_ascii(mut st)
+            bump_ascii(mut st)
+            let n = st.template_depths.len()
+            if n > 0 {
+                st.template_depths.items.set(n - 1, 0)
+            }
+            let span = current_span(st, start_line, start_col, start_byte)
+            let idx = push_string(mut st, bytes_text(out))
+            return .Ok(Token { kind: .TemplateMiddle, span, text: idx })
+        }
+        if b == '\\' {
+            scan_escape(source, mut st, mut out)?
+        } else {
+            let cp = advance_char(source, mut st)
+            let _ = out.push_scalar(cp)
+        }
+    }
+}
+
+priv fn int_fits_i64(lex: str) -> bool {
+    let max_digits = "9223372036854775807"
+    let n = lex.len()
+    let first_nonzero: u64 = 0
+    while first_nonzero < n && lex.byte(first_nonzero) == '0' {
+        first_nonzero += 1
+    }
+    if first_nonzero >= n {
+        return true
+    }
+    let significant = n - first_nonzero
+    if significant > 19 {
+        false
+    } else if significant < 19 {
+        true
+    } else {
+        let fits = true
+        let decided = false
+        let i: u64 = 0
+        while i < 19 && !decided {
+            let d = lex.byte(first_nonzero + i)
+            let m = max_digits.byte(i)
+            if d < m {
+                fits = true
+                decided = true
+            } else if d > m {
+                fits = false
+                decided = true
+            }
+            i += 1
+        }
+        fits
+    }
+}
+
+priv fn scan_number(source: str, mut st: LexState) -> Result<Token, Diagnostic> {
+    let start_line = st.line
+    let start_col = st.col
+    let start_byte = st.pos
+    let has_float: bool = false
+    loop {
+        if st.pos >= source.len() || !is_digit(byte_at(source, st.pos)) {
+            break
+        }
+        bump_ascii(mut st)
+    }
+    if byte_at(source, st.pos) == '.' {
+        has_float = true
+        bump_ascii(mut st)
+        loop {
+            if st.pos >= source.len() || !is_digit(byte_at(source, st.pos)) {
+                break
+            }
+            bump_ascii(mut st)
+        }
+    }
+    if byte_at(source, st.pos) == 'e' || byte_at(source, st.pos) == 'E' {
+        has_float = true
+        bump_ascii(mut st)
+        if byte_at(source, st.pos) == '+' || byte_at(source, st.pos) == '-' {
+            bump_ascii(mut st)
+        }
+        let exp_digits: u64 = 0
+        loop {
+            if st.pos >= source.len() || !is_digit(byte_at(source, st.pos)) {
+                break
+            }
+            bump_ascii(mut st)
+            exp_digits += 1
+        }
+        if exp_digits == 0 {
+            let span = current_span(st, start_line, start_col, start_byte)
+            return .Err(diag(
+                .Syntax,
+                "invalid number literal"
+                "an exponent needs at least one digit",
+                span,
+            ))
+        }
+    }
+    let span = current_span(st, start_line, start_col, start_byte)
+    let lex = source[start_byte..st.pos].clone()
+    let kind: TokenKind = if has_float || !int_fits_i64(lex) {
+        TokenKind.Float
+    } else {
+        TokenKind.Int
+    }
+    let idx = push_string(mut st, lex)
+    .Ok(Token { kind, span, text: idx })
+}
+
+priv fn push_punct(
+    mut st: LexState,
+    kind: TokenKind,
+    start_line: u64,
+    start_col: u64,
+    start_byte: u64,
+    width: u64,
+) {
+    loop (i: u64 = 0) {
+        if i == width {
+            break
+        }
+        bump_ascii(mut st)
+        continue(i + 1)
+    }
+    let span = current_span(st, start_line, start_col, start_byte)
+    push_token(mut st, kind, span, no_text())
+}
+
+pub fn lex(source: str) -> Result<LexResult, Diagnostic> {
+    let st = LexState {
+        tokens: Vec.new()
+        strings: Vec.new()
+        pos: 0
+        line: 1
+        col: 1
+        template_depths: Vec.new()
+    }
+    loop {
+        // Whitespace and comments.
+        loop {
+            if st.pos >= source.len() {
+                break
+            }
+            let b = byte_at(source, st.pos)
+            if is_space(b) {
+                let _ = advance_char(source, mut st)
+            } else if b == '/' && byte_at(source, st.pos + 1) == '/' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                loop {
+                    if st.pos >= source.len() {
+                        break
+                    }
+                    let c = byte_at(source, st.pos)
+                    if c == 10 || c == 13 {
+                        break
+                    }
+                    let _ = advance_char(source, mut st)
+                }
+            } else if b == '/' && byte_at(source, st.pos + 1) == '*' {
+                let start_line = st.line
+                let start_col = st.col
+                let start_byte = st.pos
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let closed: bool = false
+                loop {
+                    if st.pos >= source.len() {
+                        break
+                    }
+                    if byte_at(source, st.pos) == '*' && byte_at(source, st.pos + 1) == '/' {
+                        bump_ascii(mut st)
+                        bump_ascii(mut st)
+                        closed = true
+                        break
+                    }
+                    let _ = advance_char(source, mut st)
+                }
+                if !closed {
+                    let span = current_span(st, start_line, start_col, start_byte)
+                    return .Err(diag(
+                        .Syntax,
+                        "unterminated block comment"
+                        "close the comment with */",
+                        span,
+                    ))
+                }
+            } else {
+                break
+            }
+        }
+        if st.pos >= source.len() {
+            let span = current_span(st, st.line, st.col, st.pos)
+            push_token(mut st, .Eof, span, no_text())
+            break
+        }
+        let start_line = st.line
+        let start_col = st.col
+        let start_byte = st.pos
+        let b = byte_at(source, st.pos)
+        if is_ident_start(b) {
+            loop {
+                if st.pos >= source.len() || !is_ident_continue(byte_at(source, st.pos)) {
+                    break
+                }
+                bump_ascii(mut st)
+            }
+            let span = current_span(st, start_line, start_col, start_byte)
+            let word = source[start_byte..st.pos].clone()
+            let kind: TokenKind = if is_supported_keyword(word) {
+                TokenKind.Keyword
+            } else if is_rejected_keyword(word) {
+                TokenKind.RejectedKeyword
+            } else {
+                TokenKind.Ident
+            }
+            let idx = push_string(mut st, word)
+            push_token(mut st, kind, span, idx)
+        } else if is_digit(b) {
+            let tok = scan_number(source, mut st)?
+            st.tokens.push(tok)
+        } else if b == '\'' || b == '"' {
+            let tok = scan_string(source, mut st)?
+            st.tokens.push(tok)
+        } else if b == '`' {
+            let tok = scan_template_start(source, mut st)?
+            st.tokens.push(tok)
+        } else if b == '{' {
+            let n = st.template_depths.len()
+            if n > 0 {
+                let d = st.template_depths.get(n - 1) ?? 0
+                st.template_depths.items.set(n - 1, d + 1)
+            }
+            push_punct(mut st, .LBrace, start_line, start_col, start_byte, 1)
+        } else if b == '}' {
+            let n = st.template_depths.len()
+            if n > 0 {
+                let d = st.template_depths.get(n - 1) ?? 0
+                if d == 0 {
+                    push_punct(mut st, .TemplateExprEnd, start_line, start_col, start_byte, 1)
+                    let tok = scan_template_cont(source, mut st)?
+                    st.tokens.push(tok)
+                } else {
+                    st.template_depths.items.set(n - 1, d - 1)
+                    push_punct(mut st, .RBrace, start_line, start_col, start_byte, 1)
+                }
+            } else {
+                push_punct(mut st, .RBrace, start_line, start_col, start_byte, 1)
+            }
+        } else if b == '(' {
+            push_punct(mut st, .LParen, start_line, start_col, start_byte, 1)
+        } else if b == ')' {
+            push_punct(mut st, .RParen, start_line, start_col, start_byte, 1)
+        } else if b == '[' {
+            push_punct(mut st, .LBracket, start_line, start_col, start_byte, 1)
+        } else if b == ']' {
+            push_punct(mut st, .RBracket, start_line, start_col, start_byte, 1)
+        } else if b == ',' {
+            push_punct(mut st, .Comma, start_line, start_col, start_byte, 1)
+        } else if b == ';' {
+            push_punct(mut st, .Semi, start_line, start_col, start_byte, 1)
+        } else if b == ':' {
+            push_punct(mut st, .Colon, start_line, start_col, start_byte, 1)
+        } else if b == '.' {
+            if byte_at(source, st.pos + 1) == '.' && byte_at(source, st.pos + 2) == '.' {
+                return .Err(diag(
+                    .UnsupportedSyntax,
+                    "unsupported: spread operator"
+                    "spread and rest syntax are not supported",
+                    current_span(st, start_line, start_col, start_byte),
+                ))
+            }
+            push_punct(mut st, .Dot, start_line, start_col, start_byte, 1)
+        } else if b == '*' {
+            if byte_at(source, st.pos + 1) == '*' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                return .Err(diag(
+                    .UnsupportedSyntax,
+                    "unsupported: **"
+                    "use repeated multiplication",
+                    span,
+                ))
+            } else if byte_at(source, st.pos + 1) == '=' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "*=")
+                push_token(mut st, .RejectedOp, span, idx)
+            } else {
+                push_punct(mut st, .Star, start_line, start_col, start_byte, 1)
+            }
+        } else if b == '+' {
+            if byte_at(source, st.pos + 1) == '+' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "++")
+                push_token(mut st, .RejectedOp, span, idx)
+            } else if byte_at(source, st.pos + 1) == '=' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "+=")
+                push_token(mut st, .RejectedOp, span, idx)
+            } else {
+                push_punct(mut st, .Plus, start_line, start_col, start_byte, 1)
+            }
+        } else if b == '-' {
+            if byte_at(source, st.pos + 1) == '-' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "--")
+                push_token(mut st, .RejectedOp, span, idx)
+            } else if byte_at(source, st.pos + 1) == '=' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "-=")
+                push_token(mut st, .RejectedOp, span, idx)
+            } else {
+                push_punct(mut st, .Minus, start_line, start_col, start_byte, 1)
+            }
+        } else if b == '/' {
+            if byte_at(source, st.pos + 1) == '=' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "/=")
+                push_token(mut st, .RejectedOp, span, idx)
+            } else {
+                push_punct(mut st, .Slash, start_line, start_col, start_byte, 1)
+            }
+        } else if b == '%' {
+            push_punct(mut st, .Percent, start_line, start_col, start_byte, 1)
+        } else if b == '!' {
+            if byte_at(source, st.pos + 1) == '=' && byte_at(source, st.pos + 2) == '=' {
+                push_punct(mut st, .NotEqEq, start_line, start_col, start_byte, 3)
+            } else if byte_at(source, st.pos + 1) == '=' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "!=")
+                push_token(mut st, .RejectedOp, span, idx)
+            } else {
+                push_punct(mut st, .Bang, start_line, start_col, start_byte, 1)
+            }
+        } else if b == '=' {
+            if byte_at(source, st.pos + 1) == '=' && byte_at(source, st.pos + 2) == '=' {
+                push_punct(mut st, .EqEqEq, start_line, start_col, start_byte, 3)
+            } else if byte_at(source, st.pos + 1) == '=' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "==")
+                push_token(mut st, .RejectedOp, span, idx)
+            } else if byte_at(source, st.pos + 1) == '>' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "=>")
+                push_token(mut st, .RejectedOp, span, idx)
+            } else {
+                push_punct(mut st, .Equal, start_line, start_col, start_byte, 1)
+            }
+        } else if b == '<' {
+            if byte_at(source, st.pos + 1) == '=' {
+                push_punct(mut st, .Le, start_line, start_col, start_byte, 2)
+            } else if byte_at(source, st.pos + 1) == '<' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "<<")
+                push_token(mut st, .RejectedOp, span, idx)
+            } else {
+                push_punct(mut st, .Lt, start_line, start_col, start_byte, 1)
+            }
+        } else if b == '>' {
+            if byte_at(source, st.pos + 1) == '=' {
+                push_punct(mut st, .Ge, start_line, start_col, start_byte, 2)
+            } else if byte_at(source, st.pos + 1) == '>' && byte_at(source, st.pos + 2) == '>' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, ">>>")
+                push_token(mut st, .RejectedOp, span, idx)
+            } else if byte_at(source, st.pos + 1) == '>' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, ">>")
+                push_token(mut st, .RejectedOp, span, idx)
+            } else {
+                push_punct(mut st, .Gt, start_line, start_col, start_byte, 1)
+            }
+        } else if b == '&' {
+            if byte_at(source, st.pos + 1) == '&' {
+                push_punct(mut st, .AmpAmp, start_line, start_col, start_byte, 2)
+            } else {
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "&")
+                push_token(mut st, .RejectedOp, span, idx)
+            }
+        } else if b == '|' {
+            if byte_at(source, st.pos + 1) == '|' {
+                push_punct(mut st, .PipePipe, start_line, start_col, start_byte, 2)
+            } else {
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "|")
+                push_token(mut st, .RejectedOp, span, idx)
+            }
+        } else if b == '^' || b == '~' {
+            let raw = if b == '^' { "^" } else { "~" }
+            bump_ascii(mut st)
+            let span = current_span(st, start_line, start_col, start_byte)
+            let idx = push_string(mut st, raw)
+            push_token(mut st, .RejectedOp, span, idx)
+        } else if b == '?' {
+            if byte_at(source, st.pos + 1) == '?' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "??")
+                push_token(mut st, .RejectedOp, span, idx)
+            } else if byte_at(source, st.pos + 1) == '.' {
+                bump_ascii(mut st)
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "?.")
+                push_token(mut st, .RejectedOp, span, idx)
+            } else {
+                bump_ascii(mut st)
+                let span = current_span(st, start_line, start_col, start_byte)
+                let idx = push_string(mut st, "?")
+                push_token(mut st, .RejectedOp, span, idx)
+            }
+        } else {
+            // Unknown non-ASCII or punctuation character.
+            let cp = advance_char(source, mut st)
+            let span = current_span(st, start_line, start_col, start_byte)
+            let _ = cp
+            return .Err(diag(
+                .UnsupportedSyntax,
+                "unexpected character in source"
+                "check for a typo or use the supported M1 subset",
+                span,
+            ))
+        }
+    }
+    .Ok(LexResult { tokens: st.tokens, strings: st.strings })
+}
+
+test "lexer distinguishes int and float literals including i64 overflow" {
+    let r = match lex("0 9223372036854775807 9223372036854775808 0009223372036854775808 1.5 1e3 1.") {
+        .Ok(res) => res
+        .Err(_) => {
+            assert false
+            LexResult { tokens: Vec.new(), strings: Vec.new() }
+        }
+    }
+    let expected: Vec<TokenKind> = [
+        TokenKind.Int,
+        TokenKind.Int,
+        TokenKind.Float,
+        TokenKind.Float,
+        TokenKind.Float,
+        TokenKind.Float,
+        TokenKind.Float,
+        TokenKind.Eof,
+    ]
+    assert r.tokens.len() == expected.len()
+    for i in 0..expected.len() {
+        let got = match r.tokens.get_cloned(i) {
+            .Some(t) => t.kind
+            .None => TokenKind.Semi
+        }
+        let want = match expected.get_cloned(i) {
+            .Some(k) => k
+            .None => TokenKind.Semi
+        }
+        assert got == want
+    }
+}
+
+test "lexer tokenizes template interpolation comments and utf8 columns" {
+    let src = r#"`a ${1 + 2} é` // tail
+/* block */ "x\n""#
+    match lex(src) {
+        .Ok(r) => {
+            let expected: Vec<TokenKind> = [
+                TokenKind.TemplateHead,
+                TokenKind.Int,
+                TokenKind.Plus,
+                TokenKind.Int,
+                TokenKind.TemplateExprEnd,
+                TokenKind.TemplateTail,
+                TokenKind.Str,
+                TokenKind.Eof,
+            ]
+            assert r.tokens.len() == expected.len()
+            for i in 0..expected.len() {
+                let got = match r.tokens.get_cloned(i) {
+                    .Some(t) => t.kind
+                    .None => TokenKind.Semi
+                }
+                let want = match expected.get_cloned(i) {
+                    .Some(k) => k
+                    .None => TokenKind.Semi
+                }
+                assert got == want
+            }
+            let tail = match r.tokens.get_cloned(5) {
+                .Some(t) => t
+                .None => missing_token()
+            }
+            match r.strings.get_cloned(tail.text.to_u64()) {
+                .Some(s) => assert s == " é"
+                .None => assert false
+            }
+            let string_tok = match r.tokens.get_cloned(6) {
+                .Some(t) => t
+                .None => missing_token()
+            }
+            match r.strings.get_cloned(string_tok.text.to_u64()) {
+                .Some(s) => assert s == "x\n"
+                .None => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+    match lex("\"é\" 1") {
+        .Ok(r) => {
+            match r.tokens.get_cloned(0) {
+                .Some(t) => {
+                    assert t.span.start_line == 1
+                    assert t.span.start_col == 1
+                    assert t.span.end_line == 1
+                    assert t.span.end_col == 4
+                    assert t.span.byte_start == 0
+                    assert t.span.byte_end == 4
+                }
+                .None => assert false
+            }
+            match r.tokens.get_cloned(1) {
+                .Some(t) => {
+                    assert t.span.start_col == 5
+                    assert t.span.end_col == 6
+                    assert t.span.byte_start == 5
+                    assert t.span.byte_end == 6
+                }
+                .None => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "lexer handles nested template interpolation" {
+    let src = r#"`a ${`b ${1}`} c`"#
+    match lex(src) {
+        .Ok(r) => {
+            let expected: Vec<TokenKind> = [
+                TokenKind.TemplateHead,
+                TokenKind.TemplateHead,
+                TokenKind.Int,
+                TokenKind.TemplateExprEnd,
+                TokenKind.TemplateTail,
+                TokenKind.TemplateExprEnd,
+                TokenKind.TemplateTail,
+                TokenKind.Eof,
+            ]
+            assert r.tokens.len() == expected.len()
+            for i in 0..expected.len() {
+                let got = match r.tokens.get_cloned(i) {
+                    .Some(t) => t.kind
+                    .None => TokenKind.Semi
+                }
+                let want = match expected.get_cloned(i) {
+                    .Some(k) => k
+                    .None => TokenKind.Semi
+                }
+                assert got == want
+            }
+        }
+        .Err(_) => assert false
+    }
+}

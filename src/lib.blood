@@ -11,7 +11,155 @@ pub fn version() -> u32 {
     abi_version()
 }
 
+/// Parses and allow-list-validates an M1 program against the given registry.
+pub fn check_m1(source: str, services: [str], tools: [str]) -> Result<ProgramAst, Diagnostic> {
+    let svc: Vec<str> = Vec.new()
+    for s in services {
+        svc.push(s.clone())
+    }
+    let reg_tools: Vec<str> = Vec.new()
+    for t in tools {
+        reg_tools.push(t.clone())
+    }
+    parse_m1(source, Registry { services: svc, tools: reg_tools })
+}
+
+/// Convenience wrapper returning the diagnostic JSON on rejection and an empty
+/// string on success.
+pub fn check_m1_json_error(source: str, services: [str], tools: [str]) -> str {
+    match check_m1(source, services, tools) {
+        .Ok(_) => ""
+        .Err(d) => format_diagnostic_json(d)
+    }
+}
+
+priv fn decode_utf8(bytes: [u8]) -> Result<str, Diagnostic> {
+    match try { std.text.from_utf8_slice(bytes)? } {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err(diag(
+            .InvalidUtf8,
+            "invalid UTF-8"
+            "source and registry lists must be valid UTF-8",
+            zero_span(),
+        ))
+    }
+}
+
+priv fn registry_list(bytes: [u8]) -> Result<Vec<str>, Diagnostic> {
+    let text = decode_utf8(bytes)?
+    if text.is_empty() {
+        .Ok(Vec.new())
+    } else {
+        .Ok(text.split(","))
+    }
+}
+
+priv fn write_diag_output(mut out: [u8], d: Diagnostic) -> u32 {
+    let json = format_diagnostic_json(d)
+    let bytes = std.bytes.of_str(json)
+    let n = bytes.len()
+    let cap = out.len()
+    let copy_len = std.num.min(n, cap)
+    let i: u64 = 0
+    while i < copy_len {
+        let b = bytes.get_cloned(i) ?? 0
+        out[i] = b
+        i += 1
+    }
+    n.to_u32()
+}
+
+/// C/Wasm parser-gate entry: source and comma-separated services/tools lists
+/// are UTF-8 bytes. Returns 0 on success; on rejection writes the diagnostic
+/// JSON into `out` (as much as fits) and returns the full required byte count.
+@export("blood_effect_check_m1_json")
+pub fn check_m1_json_export(
+    source: [u8],
+    services: [u8],
+    tools: [u8],
+    mut out: [u8],
+) -> u32 {
+    let src = match decode_utf8(source) {
+        .Ok(s) => s
+        .Err(d) => {
+            return write_diag_output(mut out, d)
+        }
+    }
+    let svc = match registry_list(services) {
+        .Ok(s) => s
+        .Err(d) => {
+            return write_diag_output(mut out, d)
+        }
+    }
+    let reg_tools = match registry_list(tools) {
+        .Ok(t) => t
+        .Err(d) => {
+            return write_diag_output(mut out, d)
+        }
+    }
+    let json = check_m1_json_error(src, svc, reg_tools)
+    if json.is_empty() {
+        return 0
+    }
+    let bytes = std.bytes.of_str(json)
+    let n = bytes.len()
+    let copy_len = std.num.min(n, out.len())
+    let i: u64 = 0
+    while i < copy_len {
+        let b = bytes.get_cloned(i) ?? 0
+        out[i] = b
+        i += 1
+    }
+    n.to_u32()
+}
+
 test "abi version" {
     assert abi_version() == 1
     assert version() == 1
+}
+
+test "check_m1_json_error formats a parse rejection and stays empty on success" {
+    let bad = r#"import { Effect } from "effect"
+Effect.gen(function* () { while (true) {} })"#
+    let json = check_m1_json_error(bad, [], [])
+    assert json.contains("\"code\":\"E_UNSUPPORTED_SYNTAX\"")
+    assert json.contains("\"message\":\"unsupported: while\"")
+    assert json.contains("\"start_line\":2")
+    let good = r#"import { Effect } from "effect"
+Effect.succeed(1)"#
+    assert check_m1_json_error(good, [], []) == ""
+}
+
+test "exported parser gate writes diagnostics and validates utf8" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () { while (true) {} })"#
+    let sbytes = std.bytes.of_str(src)
+    let none = std.bytes.of_str("")
+    let out = std.bytes.Bytes.zeroed(512)
+    let out_view = out.slice_mut(0, 512)
+    let n = check_m1_json_export(sbytes, none, none, mut out_view)
+    assert n > 0
+    let text = match try { std.text.from_utf8_slice(out.view_range(0, n.to_u64()))? } {
+        .Ok(t) => t
+        .Err(_) => ""
+    }
+    assert text.contains("\"code\":\"E_UNSUPPORTED_SYNTAX\"")
+    assert text.contains("\"message\":\"unsupported: while\"")
+
+    let good = std.bytes.of_str("import { Effect } from \"effect\"\nEffect.succeed(1)")
+    let out2 = std.bytes.Bytes.zeroed(64)
+    let out2_view = out2.slice_mut(0, 64)
+    assert check_m1_json_export(good, none, none, mut out2_view) == 0
+
+    let bad = std.bytes.Bytes.with_capacity(1)
+    bad.push_byte(255)
+    let out3 = std.bytes.Bytes.zeroed(512)
+    let out3_view = out3.slice_mut(0, 512)
+    let n3 = check_m1_json_export(bad, none, none, mut out3_view)
+    assert n3 > 0
+    let text3 = match try { std.text.from_utf8_slice(out3.view_range(0, n3.to_u64()))? } {
+        .Ok(t) => t
+        .Err(_) => ""
+    }
+    assert text3.contains("\"code\":\"E_INVALID_UTF8\"")
 }
