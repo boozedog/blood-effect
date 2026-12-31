@@ -1,0 +1,17 @@
+namespace blood_effect
+
+/// ABI version reported to hosts loading the library.
+pub fn abi_version() -> u32 {
+    1
+}
+
+/// C/Wasm ABI entry point; returns the current ABI version.
+@export("blood_effect_abi_version")
+pub fn version() -> u32 {
+    abi_version()
+}
+
+test "abi version" {
+    assert abi_version() == 1
+    assert version() == 1
+}
