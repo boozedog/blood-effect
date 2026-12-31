@@ -1,0 +1,900 @@
+{
+  "version": 1,
+  "description": "Agent codemode eval corpus for blood-effect. Tasks model realistic Effect 4 scripts that compose mock host tools; near-miss tasks assert current compile-time allow-list diagnostics and pair with minimal reference repairs.",
+  "categories": [
+    {
+      "name": "fanout",
+      "description": "Sequential and bounded-parallel tool fan-out plus aggregation."
+    },
+    {
+      "name": "failure",
+      "description": "Partial tool failure handling with Effect.catchAll / Effect.orElse."
+    },
+    {
+      "name": "retry",
+      "description": "Retry with backoff schedules and Effect.timeout."
+    },
+    {
+      "name": "schema",
+      "description": "Schema.Struct validation of JSON tool responses plus filtering/formatting."
+    },
+    {
+      "name": "fibers",
+      "description": "Ref accumulation and Fiber.fork/join/interrupt coordination."
+    },
+    {
+      "name": "near-miss",
+      "description": "Realistic near-miss Effect 4 patterns that hit the current allow-list."
+    }
+  ],
+  "tasks": [
+    {
+      "name": "fanout_sequential_profile",
+      "category": "fanout",
+      "description": "Fetch a profile then orders sequentially and aggregate order totals.",
+      "path": "evals/codemode/tasks/fanout_sequential_profile.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchProfile", "fetchOrders"]
+      },
+      "handlers": {
+        "fetchProfile": {
+          "kind": "map",
+          "keyField": "userId",
+          "cases": {
+            "u-1": {
+              "ok": true,
+              "value": { "name": "Ada", "tier": "gold" }
+            }
+          }
+        },
+        "fetchOrders": {
+          "kind": "map",
+          "keyField": "userId",
+          "cases": {
+            "u-1": {
+              "ok": true,
+              "value": [
+                { "id": "o1", "amount": 25, "status": "shipped" },
+                { "id": "o2", "amount": 10, "status": "pending" },
+                { "id": "o3", "amount": 15, "status": "shipped" }
+              ]
+            }
+          }
+        }
+      },
+      "expect": {
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "name": "Ada",
+          "orderCount": 3,
+          "shippedCount": 2,
+          "total": 50
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "fanout_parallel_catalog",
+      "category": "fanout",
+      "description": "Bounded-parallel product fetch with stock filtering and aggregation.",
+      "path": "evals/codemode/tasks/fanout_parallel_catalog.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchProduct"]
+      },
+      "handlers": {
+        "fetchProduct": {
+          "kind": "map",
+          "keyField": "sku",
+          "cases": {
+            "sku-a": { "ok": true, "value": { "sku": "sku-a", "stock": 3 } },
+            "sku-b": { "ok": true, "value": { "sku": "sku-b", "stock": 0 } },
+            "sku-c": { "ok": true, "value": { "sku": "sku-c", "stock": 5 } },
+            "sku-d": { "ok": true, "value": { "sku": "sku-d", "stock": 2 } }
+          }
+        }
+      },
+      "expect": {
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "labels": ["sku-a:3", "sku-c:5", "sku-d:2"],
+          "inStock": 3,
+          "totalStock": 10
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "fanout_foreach_metrics",
+      "category": "fanout",
+      "description": "Effect.forEach bounded fan-out over regions with console progress logs.",
+      "path": "evals/codemode/tasks/fanout_foreach_metrics.ts",
+      "registry": {
+        "services": ["Console.log"],
+        "tools": ["fetchMetric"]
+      },
+      "handlers": {
+        "fetchMetric": {
+          "kind": "map",
+          "keyField": "region",
+          "cases": {
+            "us": { "ok": true, "value": { "region": "us", "latency": 12, "errorRate": 0.01 } },
+            "eu": { "ok": true, "value": { "region": "eu", "latency": 45, "errorRate": 0.08 } },
+            "ap": { "ok": true, "value": { "region": "ap", "latency": 30, "errorRate": 0.02 } }
+          }
+        }
+      },
+      "expect": {
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "names": ["us", "ap"],
+          "sampled": 3
+        },
+        "logs": ["fetching 3 regions", "healthy 2"]
+      }
+    },
+    {
+      "name": "failure_partial_catchall",
+      "category": "failure",
+      "description": "Per-service catchAll converts partial tool failures into structured status entries.",
+      "path": "evals/codemode/tasks/failure_partial_catchall.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchStatus"]
+      },
+      "handlers": {
+        "fetchStatus": {
+          "kind": "map",
+          "keyField": "service",
+          "cases": {
+            "auth": { "ok": true, "value": { "service": "auth", "ok": true, "latency": 12 } },
+            "billing": { "ok": false, "error": "billing down" },
+            "search": { "ok": true, "value": { "service": "search", "ok": true, "latency": 30 } }
+          }
+        }
+      },
+      "expect": {
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "statuses": [
+            { "service": "auth", "ok": true, "latency": 12 },
+            { "service": "billing", "ok": false, "error": "billing down" },
+            { "service": "search", "ok": true, "latency": 30 }
+          ],
+          "down": ["billing"],
+          "up": 2
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "failure_or_else_fallback",
+      "category": "failure",
+      "description": "Effect.catchAll and Effect.orElse recover a failed primary lookup from cache.",
+      "path": "evals/codemode/tasks/failure_or_else_fallback.ts",
+      "registry": {
+        "services": [],
+        "tools": ["primaryLookup", "cacheLookup"]
+      },
+      "handlers": {
+        "primaryLookup": {
+          "kind": "map",
+          "keyField": "key",
+          "cases": {
+            "missing": { "ok": false, "error": "not found" },
+            "present": { "ok": true, "value": { "source": "primary", "label": "live-value" } }
+          }
+        },
+        "cacheLookup": {
+          "kind": "map",
+          "keyField": "key",
+          "cases": {
+            "missing": { "ok": true, "value": { "source": "cache", "label": "stale-value" } },
+            "present": { "ok": true, "value": { "source": "cache", "label": "stale-value" } }
+          }
+        }
+      },
+      "expect": {
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "primary": "primary failed: not found",
+          "recovered": { "source": "cache", "label": "stale-value" },
+          "kept": { "source": "primary", "label": "live-value" }
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "failure_batch_failfast_recover",
+      "category": "failure",
+      "description": "Catch a failing Effect.all batch and return a structured recovery object.",
+      "path": "evals/codemode/tasks/failure_batch_failfast_recover.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchChunk"]
+      },
+      "handlers": {
+        "fetchChunk": {
+          "kind": "map",
+          "keyField": "chunk",
+          "cases": {
+            "a": { "ok": true, "value": ["a1", "a2"] },
+            "b": { "ok": false, "error": "chunk b unavailable" },
+            "c": { "ok": true, "value": ["c1"] }
+          }
+        }
+      },
+      "expect": {
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "recovered": true,
+          "reason": "chunk b unavailable",
+          "chunks": []
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "retry_spaced_flaky",
+      "category": "retry",
+      "description": "Retry a flaky save with Schedule.spaced(25) and measure virtual elapsed time.",
+      "path": "evals/codemode/tasks/retry_spaced_flaky.ts",
+      "registry": {
+        "services": ["Clock.now"],
+        "tools": ["saveRecord"]
+      },
+      "handlers": {
+        "saveRecord": {
+          "kind": "sequence",
+          "steps": [
+            { "ok": false, "error": "transient-1" },
+            { "ok": true, "value": { "id": "rec-7", "written": true } }
+          ]
+        }
+      },
+      "expect": {
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "saved": { "id": "rec-7", "written": true },
+          "elapsed": 25
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "retry_exponential_timeout",
+      "category": "retry",
+      "description": "Retry with capped exponential backoff plus Effect.timeout recovery.",
+      "path": "evals/codemode/tasks/retry_exponential_timeout.ts",
+      "registry": {
+        "services": ["Clock.now"],
+        "tools": ["flakyWrite"]
+      },
+      "handlers": {
+        "flakyWrite": {
+          "kind": "sequence",
+          "steps": [
+            { "ok": false, "error": "transient-1" },
+            { "ok": false, "error": "transient-2" },
+            { "ok": false, "error": "transient-3" },
+            { "ok": true, "value": { "id": "w1", "written": true } }
+          ]
+        }
+      },
+      "expect": {
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "writes": { "id": "w1", "written": true },
+          "elapsed": 30,
+          "fallback": "timed-out",
+          "timeoutElapsed": 10
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "retry_recurs_poll",
+      "category": "retry",
+      "description": "Poll a job until ready using Effect.retry with Schedule.recurs(4).",
+      "path": "evals/codemode/tasks/retry_recurs_poll.ts",
+      "registry": {
+        "services": [],
+        "tools": ["pollJob"]
+      },
+      "handlers": {
+        "pollJob": {
+          "kind": "sequence",
+          "steps": [
+            { "ok": false, "error": "pending" },
+            { "ok": false, "error": "pending" },
+            { "ok": true, "value": { "jobId": "j1", "state": "ready" } }
+          ]
+        }
+      },
+      "expect": {
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "id": "j1",
+          "state": "ready"
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "schema_validate_and_format",
+      "category": "schema",
+      "description": "Decode JSON account records with Schema.Struct, filter active rows, and format labels.",
+      "path": "evals/codemode/tasks/schema_validate_and_format.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchAccount"]
+      },
+      "handlers": {
+        "fetchAccount": {
+          "kind": "map",
+          "keyField": "id",
+          "cases": {
+            "acct-1": {
+              "ok": true,
+              "value": "{\"name\":\"Ada\",\"balance\":1200,\"active\":true,\"tier\":\"gold\"}"
+            },
+            "acct-2": {
+              "ok": true,
+              "value": "{\"name\":\"Grace\",\"balance\":50,\"active\":false,\"tier\":\"basic\"}"
+            },
+            "acct-3": {
+              "ok": true,
+              "value": "{\"name\":\"Linus\",\"balance\":300,\"active\":true,\"tier\":\"silver\"}"
+            }
+          }
+        }
+      },
+      "expect": {
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "labels": ["Ada:1200:gold", "Linus:300:silver"],
+          "activeBalance": 1500
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "schema_reject_invalid_payload",
+      "category": "schema",
+      "description": "Recover from a Schema.Struct validation failure and format an optional field.",
+      "path": "evals/codemode/tasks/schema_reject_invalid_payload.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchRecord"]
+      },
+      "handlers": {
+        "fetchRecord": {
+          "kind": "map",
+          "keyField": "id",
+          "cases": {
+            "good": {
+              "ok": true,
+              "value": "{\"id\":\"r-1\",\"score\":42,\"note\":\"verified\"}"
+            },
+            "bad": {
+              "ok": true,
+              "value": "{\"id\":\"r-2\",\"score\":\"high\"}"
+            }
+          }
+        }
+      },
+      "expect": {
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "id": "r-1",
+          "score": 42,
+          "note": "verified",
+          "fallback": "rejected-invalid-schema"
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "fibers_ref_accumulator",
+      "category": "fibers",
+      "description": "Bounded Effect.forEach updates a shared Ref accumulator under concurrency.",
+      "path": "evals/codemode/tasks/fibers_ref_accumulator.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchItem"]
+      },
+      "handlers": {
+        "fetchItem": {
+          "kind": "map",
+          "keyField": "id",
+          "cases": {
+            "a": { "ok": true, "value": { "id": "a", "amount": 10 } },
+            "b": { "ok": true, "value": { "id": "b", "amount": 20 } },
+            "c": { "ok": true, "value": { "id": "c", "amount": 30 } },
+            "d": { "ok": true, "value": { "id": "d", "amount": 40 } }
+          }
+        }
+      },
+      "expect": {
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "sum": 100,
+          "names": ["a", "b", "c", "d"]
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "fibers_fork_join_workers",
+      "category": "fibers",
+      "description": "Fork two worker fibers, join them in order, and count completed work with a Ref.",
+      "path": "evals/codemode/tasks/fibers_fork_join_workers.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchPrice", "fetchDiscount"]
+      },
+      "handlers": {
+        "fetchPrice": {
+          "kind": "map",
+          "keyField": "sku",
+          "cases": {
+            "sku-1": { "ok": true, "value": { "price": 200, "quantity": 2 } }
+          }
+        },
+        "fetchDiscount": {
+          "kind": "map",
+          "keyField": "sku",
+          "cases": {
+            "sku-1": { "ok": true, "value": { "percent": 15 } }
+          }
+        }
+      },
+      "expect": {
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "subtotal": 400,
+          "discount": 15,
+          "total": 340,
+          "workers": 2
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "fibers_interrupt_abandoned",
+      "category": "fibers",
+      "description": "Fork a pending audit fiber, join the summary worker, then interrupt the abandoned audit.",
+      "path": "evals/codemode/tasks/fibers_interrupt_abandoned.ts",
+      "registry": {
+        "services": [],
+        "tools": ["startAudit", "fetchSummary"]
+      },
+      "handlers": {
+        "startAudit": {
+          "kind": "pending"
+        },
+        "fetchSummary": {
+          "kind": "map",
+          "keyField": "scope",
+          "cases": {
+            "all": { "ok": true, "value": { "count": 12, "ok": true } }
+          }
+        }
+      },
+      "expect": {
+        "compile": "accept",
+        "status": "done",
+        "value": {
+          "result": { "count": 12, "ok": true },
+          "status": "audit-cancelled"
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "near_miss_effect_catch",
+      "category": "near-miss",
+      "description": "Upstream Effect.catch name instead of Effect.catchAll.",
+      "path": "evals/codemode/tasks/near_miss_effect_catch.ts",
+      "registry": {
+        "services": [],
+        "tools": ["lookup"]
+      },
+      "handlers": {
+        "lookup": {
+          "kind": "map",
+          "keyField": "id",
+          "cases": {
+            "missing": { "ok": false, "error": "not-found" }
+          }
+        }
+      },
+      "expect": {
+        "compile": "reject",
+        "diagnostic": {
+          "code": "E_UNSUPPORTED_SYNTAX",
+          "message": "unsupported: try/catch"
+        }
+      },
+      "repair": {
+        "path": "evals/codemode/repairs/near_miss_effect_catch.ts",
+        "expect": {
+          "status": "done",
+          "value": "fallback:not-found",
+          "logs": []
+        }
+      }
+    },
+    {
+      "name": "near_miss_fork_child",
+      "category": "near-miss",
+      "description": "Upstream Effect.forkChild name instead of Fiber.fork.",
+      "path": "evals/codemode/tasks/near_miss_fork_child.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "compile": "reject",
+        "diagnostic": {
+          "code": "E_UNSUPPORTED_API",
+          "message": "unsupported Effect API: Effect.forkChild"
+        }
+      },
+      "repair": {
+        "path": "evals/codemode/repairs/near_miss_fork_child.ts",
+        "expect": {
+          "status": "done",
+          "value": 42,
+          "logs": []
+        }
+      }
+    },
+    {
+      "name": "near_miss_clock_current_time_millis",
+      "category": "near-miss",
+      "description": "Upstream Clock.currentTimeMillis name instead of Clock.now.",
+      "path": "evals/codemode/tasks/near_miss_clock_current_time_millis.ts",
+      "registry": {
+        "services": ["Clock.now"],
+        "tools": ["fetchNote"]
+      },
+      "handlers": {
+        "fetchNote": {
+          "kind": "map",
+          "keyField": "id",
+          "cases": {
+            "n1": { "ok": true, "value": { "id": "n1", "text": "ok" } }
+          }
+        }
+      },
+      "expect": {
+        "compile": "reject",
+        "diagnostic": {
+          "code": "E_UNSUPPORTED_API",
+          "message": "unsupported Clock API: Clock.currentTimeMillis"
+        }
+      },
+      "repair": {
+        "path": "evals/codemode/repairs/near_miss_clock_current_time_millis.ts",
+        "expect": {
+          "status": "done",
+          "value": {
+            "note": { "id": "n1", "text": "ok" },
+            "elapsed": 0
+          },
+          "logs": []
+        }
+      }
+    },
+    {
+      "name": "near_miss_schema_decode_unknown_sync",
+      "category": "near-miss",
+      "description": "Upstream Schema.decodeUnknownSync + JSON.parse pipeline instead of Schema.decode on a JSON string.",
+      "path": "evals/codemode/tasks/near_miss_schema_decode_unknown_sync.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchUser"]
+      },
+      "handlers": {
+        "fetchUser": {
+          "kind": "map",
+          "keyField": "id",
+          "cases": {
+            "u1": {
+              "ok": true,
+              "value": "{\"name\":\"Ada\",\"age\":37}"
+            }
+          }
+        }
+      },
+      "expect": {
+        "compile": "reject",
+        "diagnostic": {
+          "code": "E_UNSUPPORTED_API",
+          "message": "unsupported Schema API: Schema.decodeUnknownSync"
+        }
+      },
+      "repair": {
+        "path": "evals/codemode/repairs/near_miss_schema_decode_unknown_sync.ts",
+        "expect": {
+          "status": "done",
+          "value": "Ada",
+          "logs": []
+        }
+      }
+    },
+    {
+      "name": "near_miss_pipe",
+      "category": "near-miss",
+      "description": "Top-level pipe(...) imported from effect instead of generator/combinator form.",
+      "path": "evals/codemode/tasks/near_miss_pipe.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "compile": "reject",
+        "diagnostic": {
+          "code": "E_UNSUPPORTED_API",
+          "message": "unsupported effect import: pipe"
+        }
+      },
+      "repair": {
+        "path": "evals/codemode/repairs/near_miss_pipe.ts",
+        "expect": {
+          "status": "done",
+          "value": 12,
+          "logs": []
+        }
+      }
+    },
+    {
+      "name": "near_miss_array_reduce",
+      "category": "near-miss",
+      "description": "Array.prototype.reduce accumulator pattern.",
+      "path": "evals/codemode/tasks/near_miss_array_reduce.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchScores"]
+      },
+      "handlers": {
+        "fetchScores": {
+          "kind": "map",
+          "keyField": "classId",
+          "cases": {
+            "c1": {
+              "ok": true,
+              "value": [
+                { "value": 8 },
+                { "value": 7 },
+                { "value": 5 }
+              ]
+            }
+          }
+        }
+      },
+      "expect": {
+        "compile": "reject",
+        "diagnostic": {
+          "code": "E_UNSUPPORTED_API",
+          "message": "unsupported method: reduce"
+        }
+      },
+      "repair": {
+        "path": "evals/codemode/repairs/near_miss_array_reduce.ts",
+        "expect": {
+          "status": "done",
+          "value": 20,
+          "logs": []
+        }
+      }
+    },
+    {
+      "name": "near_miss_object_entries",
+      "category": "near-miss",
+      "description": "Object.entries over a tool-returned object.",
+      "path": "evals/codemode/tasks/near_miss_object_entries.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchCounts"]
+      },
+      "handlers": {
+        "fetchCounts": {
+          "kind": "map",
+          "keyField": "day",
+          "cases": {
+            "monday": {
+              "ok": true,
+              "value": {
+                "alerts": 2,
+                "errors": 3,
+                "warnings": 1
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "compile": "reject",
+        "diagnostic": {
+          "code": "E_UNSUPPORTED_API",
+          "message": "unsupported: Object"
+        }
+      },
+      "repair": {
+        "path": "evals/codemode/repairs/near_miss_object_entries.ts",
+        "expect": {
+          "status": "done",
+          "value": 6,
+          "logs": []
+        }
+      }
+    },
+    {
+      "name": "near_miss_try_catch",
+      "category": "near-miss",
+      "description": "JavaScript try/catch around a tool call.",
+      "path": "evals/codemode/tasks/near_miss_try_catch.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchDoc"]
+      },
+      "handlers": {
+        "fetchDoc": {
+          "kind": "map",
+          "keyField": "id",
+          "cases": {
+            "d-1": { "ok": false, "error": "not-found" }
+          }
+        }
+      },
+      "expect": {
+        "compile": "reject",
+        "diagnostic": {
+          "code": "E_UNSUPPORTED_SYNTAX",
+          "message": "unsupported: try/catch"
+        }
+      },
+      "repair": {
+        "path": "evals/codemode/repairs/near_miss_try_catch.ts",
+        "expect": {
+          "status": "done",
+          "value": "missing",
+          "logs": []
+        }
+      }
+    },
+    {
+      "name": "near_miss_async_await",
+      "category": "near-miss",
+      "description": "await inside Effect.gen instead of yield*.",
+      "path": "evals/codemode/tasks/near_miss_async_await.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchDoc"]
+      },
+      "handlers": {
+        "fetchDoc": {
+          "kind": "map",
+          "keyField": "id",
+          "cases": {
+            "d-2": { "ok": true, "value": { "title": "async-ok" } }
+          }
+        }
+      },
+      "expect": {
+        "compile": "reject",
+        "diagnostic": {
+          "code": "E_UNSUPPORTED_SYNTAX",
+          "message": "unsupported: async/await"
+        }
+      },
+      "repair": {
+        "path": "evals/codemode/repairs/near_miss_async_await.ts",
+        "expect": {
+          "status": "done",
+          "value": "async-ok",
+          "logs": []
+        }
+      }
+    },
+    {
+      "name": "near_miss_while_loop",
+      "category": "near-miss",
+      "description": "while loop indexed accumulation instead of for..of.",
+      "path": "evals/codemode/tasks/near_miss_while_loop.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchSteps"]
+      },
+      "handlers": {
+        "fetchSteps": {
+          "kind": "map",
+          "keyField": "flow",
+          "cases": {
+            "f1": {
+              "ok": true,
+              "value": [
+                { "weight": 2 },
+                { "weight": 4 },
+                { "weight": 6 }
+              ]
+            }
+          }
+        }
+      },
+      "expect": {
+        "compile": "reject",
+        "diagnostic": {
+          "code": "E_UNSUPPORTED_SYNTAX",
+          "message": "unsupported: while"
+        }
+      },
+      "repair": {
+        "path": "evals/codemode/repairs/near_miss_while_loop.ts",
+        "expect": {
+          "status": "done",
+          "value": 12,
+          "logs": []
+        }
+      }
+    },
+    {
+      "name": "near_miss_array_push",
+      "category": "near-miss",
+      "description": "Array.prototype.push accumulation loop instead of map.",
+      "path": "evals/codemode/tasks/near_miss_array_push.ts",
+      "registry": {
+        "services": [],
+        "tools": ["fetchItems"]
+      },
+      "handlers": {
+        "fetchItems": {
+          "kind": "map",
+          "keyField": "batch",
+          "cases": {
+            "b1": {
+              "ok": true,
+              "value": [
+                { "name": "alpha" },
+                { "name": "beta" }
+              ]
+            }
+          }
+        }
+      },
+      "expect": {
+        "compile": "reject",
+        "diagnostic": {
+          "code": "E_UNSUPPORTED_API",
+          "message": "unsupported method: push"
+        }
+      },
+      "repair": {
+        "path": "evals/codemode/repairs/near_miss_array_push.ts",
+        "expect": {
+          "status": "done",
+          "value": ["alpha", "beta"],
+          "logs": []
+        }
+      }
+    }
+  ]
+}
