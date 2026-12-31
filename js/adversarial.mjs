@@ -454,7 +454,7 @@ Effect.succeed(${JSON.stringify(input)}.split(",").map(x => x))`;
 
   const splitFresh = await freshClient();
   const splitResult = await splitFresh.client.run(splitSource, {
-    limits: { max_memory_bytes: 192 * 1024 },
+    limits: { max_memory_bytes: 256 * 1024 },
   });
   assertDone(splitResult, "ArrAlloc control split");
   assertEqual(splitResult.value.length, 5000, "ArrAlloc control split length");
@@ -462,7 +462,7 @@ Effect.succeed(${JSON.stringify(input)}.split(",").map(x => x))`;
 
   const mapFresh = await freshClient();
   const mapResult = await mapFresh.client.run(mapSource, {
-    limits: { max_memory_bytes: 192 * 1024 },
+    limits: { max_memory_bytes: 256 * 1024 },
   });
   assertLimitExceeded(mapResult, "memory", "ArrAlloc map preallocation");
   assertMemoryBounded(mapFresh, 3 * 1024 * 1024, "ArrAlloc map preallocation");
@@ -492,6 +492,90 @@ Effect.succeed([${Array(65536).fill("1").join(",")}])`,
     "oversized array literal",
     "maximum register count",
   );
+});
+
+await probe("#50 capturing-callback repeat keeps wasm linear memory tightly bounded", async () => {
+  const source = `import { Effect, Ref, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const a = 1
+    const b = 2
+    const c = 3
+    const d = 4
+    return yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Ref.update(r, (x) => x + a + b + c + d)
+    }), Schedule.recurs(999999999999999999999999999999999))
+})`;
+  const defaultFresh = await freshClient();
+  const defaultResult = await defaultFresh.client.run(source, {
+    limits: {
+      fuel: 9007199254740992n,
+      max_memory_bytes: 9007199254740992n,
+      max_fibers: 4294967295,
+      max_call_depth: 262144,
+    },
+  });
+  assertLimitExceeded(defaultResult, "memory", "#50 capturing repeat default clamp");
+  assertMemoryBounded(
+    defaultFresh,
+    16 * 1024 * 1024 + 256 * 1024,
+    "#50 capturing repeat default clamp",
+  );
+
+  const tightMax = 2 * 1024 * 1024;
+  const tightFresh = await freshClient();
+  const tightResult = await tightFresh.client.run(source, {
+    limits: { max_memory_bytes: tightMax },
+  });
+  assertLimitExceeded(tightResult, "memory", "#50 capturing repeat tight budget");
+  assertMemoryBounded(
+    tightFresh,
+    tightMax + 256 * 1024,
+    "#50 capturing repeat tight budget",
+  );
+});
+
+await probe("#50 array/object/string repeat growth loops stay tightly bounded", async () => {
+  const cases = [
+    [
+      "array",
+      `import { Effect, Schedule } from "effect"
+export default Effect.repeat(Effect.gen(function* () {
+    const a = [1, 2, 3]
+    return a
+}), Schedule.recurs(999999999999999999999999999999999))`,
+    ],
+    [
+      "object",
+      `import { Effect, Schedule } from "effect"
+export default Effect.repeat(Effect.gen(function* () {
+    const a = { x: 1, y: 2, z: 3 }
+    return a
+}), Schedule.recurs(999999999999999999999999999999999))`,
+    ],
+    [
+      "string",
+      `import { Effect, Schedule } from "effect"
+export default Effect.repeat(Effect.gen(function* () {
+    let s = "abcdefgh"
+    s = s + s + "abcdefgh"
+    return s
+}), Schedule.recurs(999999999999999999999999999999999))`,
+    ],
+  ];
+  const budget = 2 * 1024 * 1024;
+  for (const [label, source] of cases) {
+    const fresh = await freshClient();
+    const result = await fresh.client.run(source, {
+      limits: { max_memory_bytes: budget },
+    });
+    assertLimitExceeded(result, "memory", `#50 ${label} repeat growth`);
+    assertMemoryBounded(
+      fresh,
+      budget + 256 * 1024,
+      `#50 ${label} repeat growth`,
+    );
+  }
 });
 
 // ---------------------------------------------------------------------------

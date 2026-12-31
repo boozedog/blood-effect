@@ -142,14 +142,19 @@ All VM data uses flat index arenas owned by the VM handle:
 
 No GC runs during a run. Memory is charged before every allocation/in-place
 growth and before growing a fiber stack or pending tool batch. Accounting uses
-fixed nominal sizes so native and wasm report identical numbers:
-`VALUE=16`, `INST=16`, string bytes = UTF-8 length + 8-byte span,
-array = `len * 16 + 8`, object = `len * 20 + 8`, ref = 16, error = 20,
-fiber fixed = 64 bytes plus its preallocated register/handler capacities,
-program = `code.len()*16` + `const_pool.len()*16` + string bytes +
-`services/tools/functions` metadata, logs = UTF-8 byte length. Exceeding
-`max_memory_bytes` fails with `LimitExceeded(Memory)`; no partial mutation is
-visible.
+deterministic vector capacity growth so native and wasm report identical
+numbers: backing vectors start empty (or at their preallocated program length)
+and double their requested slot capacity as needed, charging only the new
+capacity increment at the element's fixed layout size (`VALUE=16`, `INST=16`,
+`FRAME=24`, `HANDLER_ENTRY=12`, `SPAN=8`, object entry = 24, ref = 16, error
+entry = 16), while fiber stacks, frames, handlers, array operations, and ref
+updates grow lazily and charge their exact struct/capacity growth. Program
+memory is `code.len()*16` + `const_pool.len()*16` + string bytes +
+`services/tools/functions` metadata; logs charge log-vector capacity growth plus
+UTF-8 bytes. Exceeding `max_memory_bytes` fails with `LimitExceeded(Memory)`;
+no partial mutation is visible. The sealed stdlib exposes no wasm32
+`memory.size` primitive, so bounds are enforced by capacity-increment
+accounting rather than a host linear-memory probe.
 
 ## 3. Module and Bytecode Format
 
@@ -386,11 +391,10 @@ pub enum FiberState {
   - else deadlock → `failed` (unless root is terminal).
 - **Frames**: each fiber has a bounded flat frame stack. A `Frame` records
   `fn_id`, return PC, return dst, register base, and handler base. Registers
-  live in a preallocated contiguous stack sized by the program’s declared
-  maximum depth and `reg_count`; `CALL_FN` checks `max_call_depth` and then
-  advances frame base without allocation. The explicit handler stack is
-  preallocated from `max_handler_depth * max_call_depth`; happy-path
-  instructions never allocate.
+  and the explicit handler stack grow lazily on call depth and handler push;
+  their capacity growth is charged before growth, and happy-path instructions
+  do not allocate once capacity is present. `CALL_FN` checks `max_call_depth`
+  and then advances frame base.
 - **Handlers and failures**: `FAIL`/runtime errors set the fiber’s pending
   error. The VM scans the handler stack top-down for the innermost handler in
   the current fiber: if present, it unwinds frames to that handler’s frame
@@ -464,10 +468,11 @@ pub enum LimitKind {
   `resume` calls. Omitted JSON fields take defaults; explicit `0` is valid and
   immediately unsatisfiable for cumulative limits. Negative/overflowing JSON
   values are protocol rejection (`E_PROTOCOL`).
-- The cumulative `fuel`, `max_memory_bytes`, `max_output_bytes`, and
-  `max_fibers` budgets are clamped to the default ceilings (`10_000_000`,
-  `16_777_216`, `65_536`, and `64`) so extreme host values stay within wasm32
-  linear memory and bounded run time; lower values are honored exactly.
+- The cumulative `fuel`, `max_memory_bytes`, `max_output_bytes`, `max_fibers`,
+  and `max_call_depth` budgets are clamped to the default ceilings
+  (`10_000_000`, `16_777_216`, `65_536`, `64`, and `64`) so extreme host
+  values stay within wasm32 linear memory and bounded run time; lower values
+  are honored exactly.
 - Any exhaustion ends the run terminally (handle remains valid only for
   `drop`). It is always `limit_exceeded`, never a trap or partial status.
 

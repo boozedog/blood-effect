@@ -1,5 +1,30 @@
 namespace blood_effect
 
+/// Deterministic power-of-two vector capacity used by VM accounting.
+priv fn test_vec_cap(need: u64) -> u64 {
+    if need == 0 {
+        return 0
+    }
+    let cap: u64 = 1
+    while cap < need {
+        cap = cap * 2u64
+    }
+    cap
+}
+
+/// Initial root memory charge: program metadata, the root fiber slot, root
+/// register file capacity, and the root frame stack slot.
+priv fn root_accounted_bytes(p: Program) -> u64 {
+    let root_regs = match p.functions.get_cloned(0) {
+        .Some(f) => f.reg_count.to_u64()
+        .None => 0
+    }
+    program_memory(p)
+        + mem_size_of_fiber()
+        + test_vec_cap(root_regs) * mem_size_of_value()
+        + mem_size_of_frame()
+}
+
 test "limits defaults and limit kind names" {
     let d = Limits.default_limits()
     assert d.fuel == 10_000_000
@@ -539,7 +564,7 @@ Effect.gen(function* () {
 })"#
     match compile_m1_source(growing, [], []) {
         .Ok(p) => {
-            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * mem_size_of_value()
+            let base = root_accounted_bytes(p)
             let d2 = Limits.default_limits()
             d2.max_memory_bytes = base + 20
             let vm = Vm.new(p)
@@ -946,8 +971,8 @@ Effect.map(Effect.succeed(1), (x) => x + 1)"#
     }
     match compile_m1_source(src, [], []) {
         .Ok(p) => {
-            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * mem_size_of_value()
-            let handler_bytes = p.functions[0].max_handler_depth.to_u64() * 64 * 12
+            let base = root_accounted_bytes(p)
+            let handler_bytes = 2u64 * mem_size_of_handler_entry()
             let too_small = Limits.default_limits()
             too_small.max_memory_bytes = base + handler_bytes - 1
             let vm_small = Vm.new(p)
@@ -1194,11 +1219,7 @@ Effect.catchAll(Effect.gen(function* () {
 }), (e) => Effect.succeed("caught"))"#
     match compile_m1_source(mem_src, [], []) {
         .Ok(p) => {
-            let handler_cap: u64 = std.num.min(
-                p.functions[0].max_handler_depth.to_u64() * 64,
-                1024,
-            )
-            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * mem_size_of_value() + handler_cap * 12
+            let base = root_accounted_bytes(p) + 2u64 * mem_size_of_handler_entry()
             let mem_limits = Limits.default_limits()
             mem_limits.max_memory_bytes = base + 8
             let vm = Vm.new(p)
@@ -1238,6 +1259,7 @@ export default Effect.gen(function* () {
             assert vm.limits.max_memory_bytes == 16_777_216
             assert vm.limits.max_output_bytes == 65_536
             assert vm.limits.max_fibers == 64
+            assert vm.limits.max_call_depth == 64
             assert vm.memory_bytes < 65_536
         }
         _ => assert false
@@ -1911,7 +1933,7 @@ test "M2 memory and call depth limits fail cleanly in data operations" {
     let arr_src = "import { Effect } from \"effect\"\nEffect.succeed([1, 2, 3])"
     match compile_m1_source(arr_src, [], []) {
         .Ok(p) => {
-            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * 16
+            let base = root_accounted_bytes(p)
             let d = Limits.default_limits()
             d.max_memory_bytes = base + 20
             let vm = Vm.new(p)
@@ -1925,7 +1947,7 @@ test "M2 memory and call depth limits fail cleanly in data operations" {
     let obj_src = "import { Effect } from \"effect\"\nEffect.succeed({ a: 1 })"
     match compile_m1_source(obj_src, [], []) {
         .Ok(p) => {
-            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * 16
+            let base = root_accounted_bytes(p)
             let d = Limits.default_limits()
             d.max_memory_bytes = base + 20
             let vm = Vm.new(p)
@@ -1939,7 +1961,7 @@ test "M2 memory and call depth limits fail cleanly in data operations" {
     let split_src = "import { Effect } from \"effect\"\nEffect.succeed(\"abc\".split(\"\"))"
     match compile_m1_source(split_src, [], []) {
         .Ok(p) => {
-            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * 16
+            let base = root_accounted_bytes(p)
             let d = Limits.default_limits()
             d.max_memory_bytes = base + 20
             let vm = Vm.new(p)
@@ -2000,7 +2022,7 @@ Effect.gen(function* () {
     }
 }
 
-test "M2 arena relocation charges full allocation on non-contiguous growth" {
+test "M2 arena relocation charges capacity growth on non-contiguous relocation" {
     match compile_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1)", [], []) {
         .Ok(p) => {
             let vm = Vm.new(p)
@@ -2008,14 +2030,14 @@ test "M2 arena relocation charges full allocation on non-contiguous growth" {
                 .Ok(a) => match vm.array_alloc(1) {
                     .Ok(_b) => {
                         let base = vm.memory_bytes
-                        vm.limits.max_memory_bytes = base + 47
+                        vm.limits.max_memory_bytes = base + 63
                         match vm.array_append_checked(a, Value.Int { value: 1 }) {
                             .Err(.Memory) => {}
                             _ => assert false
                         }
-                        vm.limits.max_memory_bytes = base + 48
+                        vm.limits.max_memory_bytes = base + 64
                         match vm.array_append_checked(a, Value.Int { value: 1 }) {
-                            .Ok(_) => assert vm.memory_bytes == base + 48
+                            .Ok(_) => assert vm.memory_bytes == base + 64
                             .Err(_) => assert false
                         }
                         vm.limits.max_memory_bytes = 16_777_216
@@ -2028,14 +2050,14 @@ test "M2 arena relocation charges full allocation on non-contiguous growth" {
                 .Ok(c) => match vm.array_alloc(1) {
                     .Ok(_d) => {
                         let base = vm.memory_bytes
-                        vm.limits.max_memory_bytes = base + 31
+                        vm.limits.max_memory_bytes = base + 127
                         match vm.array_set_checked(c, 1, Value.Int { value: 1 }) {
                             .Err(.Memory) => {}
                             _ => assert false
                         }
-                        vm.limits.max_memory_bytes = base + 32
+                        vm.limits.max_memory_bytes = base + 128
                         match vm.array_set_checked(c, 1, Value.Int { value: 1 }) {
-                            .Ok(_) => assert vm.memory_bytes == base + 32
+                            .Ok(_) => assert vm.memory_bytes == base + 128
                             .Err(_) => assert false
                         }
                         vm.limits.max_memory_bytes = 16_777_216
@@ -2058,14 +2080,14 @@ test "M2 arena relocation charges full allocation on non-contiguous growth" {
                                     .Err(_) => assert false
                                 }
                                 let base = vm.memory_bytes
-                                vm.limits.max_memory_bytes = base + 39
+                                vm.limits.max_memory_bytes = base + 47
                                 match vm.object_set_checked(o1, k2, Value.Unit) {
                                     .Err(.Memory) => {}
                                     _ => assert false
                                 }
-                                vm.limits.max_memory_bytes = base + 40
+                                vm.limits.max_memory_bytes = base + 48
                                 match vm.object_set_checked(o1, k2, Value.Unit) {
-                                    .Ok(_) => assert vm.memory_bytes == base + 40
+                                    .Ok(_) => assert vm.memory_bytes == base + 48
                                     .Err(_) => assert false
                                 }
                             }
@@ -2086,7 +2108,7 @@ test "M2 split streams memory and map preallocation fails cleanly under tight me
     let split_src = "import { Effect } from \"effect\"\nEffect.succeed(\"aaaa,bbbb,cccc,dddd\".split(\",\"))"
     match compile_m1_source(split_src, [], []) {
         .Ok(p) => {
-            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * 16
+            let base = root_accounted_bytes(p)
             let d = Limits.default_limits()
             d.max_memory_bytes = base + 80
             let vm = Vm.new(p)
@@ -2100,7 +2122,7 @@ test "M2 split streams memory and map preallocation fails cleanly under tight me
     let map_src = "import { Effect } from \"effect\"\nEffect.succeed([1, 2, 3].map(x => [x]))"
     match compile_m1_source(map_src, [], []) {
         .Ok(p) => {
-            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * 16
+            let base = root_accounted_bytes(p)
             let d = Limits.default_limits()
             d.max_memory_bytes = base + 130
             let vm = Vm.new(p)
@@ -6001,8 +6023,7 @@ Effect.catchAll(Effect.gen(function* () {
     assert src.contains("Schema.decode")
     match compile_m1_source(src, [], []) {
         .Ok(p) => {
-            let handler_cap = p.functions[0].max_handler_depth.to_u64() * 64
-            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * mem_size_of_value() + handler_cap * 12
+            let base = root_accounted_bytes(p) + 2u64 * mem_size_of_handler_entry()
             let d = Limits.default_limits()
             d.max_memory_bytes = base + 4
             let vm = Vm.new(p)
@@ -6383,6 +6404,7 @@ priv fn prepare_hot_dispatch_vm() -> Vm {
     vm.frame_base = 0
     vm.pc = 0
     std.Vec.reserve(mut vm.frames, 4)
+    vm.frames_cap = 4
     vm.frames.push(Frame {
         fn_id: 0
         ret_pc: 0
@@ -6394,6 +6416,7 @@ priv fn prepare_hot_dispatch_vm() -> Vm {
         ref_update: false
     })
     std.Vec.reserve(mut vm.handlers, 64)
+    vm.handlers_cap = 64
     std.Vec.reserve(mut vm.refs.cells, 1)
     vm
 }
@@ -6431,7 +6454,294 @@ test "Vm.step entry performs only bounded one-time setup allocations" {
         .Done { value: .Int { value: n }, .. } => assert n == 69
         _ => assert false
     }
-    // One-time setup only (verifier scratch, root frame, handler prealloc,
-    // root fiber, initial Ref cell); dispatch itself is covered above.
+    // One-time setup only (verifier scratch, root frame slot, root fiber,
+    // initial Ref cell); dispatch itself is covered above.
     assert after - before <= 8
+}
+
+test "lazy handler stack charges capacity growth exactly" {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 7 })
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 8 })
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 9 })
+    code.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 3 })
+    let p = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let expected = root_accounted_bytes(p) + 4u64 * mem_size_of_handler_entry()
+    let exact = Limits.default_limits()
+    exact.max_memory_bytes = expected
+    let vm = Vm.new(p)
+    match vm.step(exact) {
+        .Done { value: .Int { value: n }, .. } => assert n == 0
+        _ => assert false
+    }
+    assert vm.memory_bytes == expected
+    assert vm.handlers.is_empty()
+    let too_small = Limits.default_limits()
+    too_small.max_memory_bytes = expected - 1
+    let vm_small = Vm.new(p)
+    match vm_small.step(too_small) {
+        .LimitExceeded { limit: .Memory, .. } => {}
+        _ => assert false
+    }
+    assert vm_small.memory_bytes <= too_small.max_memory_bytes
+}
+
+test "spawn_fork charges fiber struct, registers, frame and child link exactly" {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .FiberFork, a: 1, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .FiberJoin, a: 0, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 4, reg_count: 3, param_count: 1, max_handler_depth: 0 })
+    let p = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let child_cost = mem_size_of_fiber()
+        + test_vec_cap(3) * mem_size_of_value()
+        + mem_size_of_frame()
+        + std.mem.size_of<u32>()
+        + std.mem.size_of<u32>()
+    let expected = root_accounted_bytes(p) + child_cost
+    let exact = Limits.default_limits()
+    exact.max_memory_bytes = expected
+    let vm = Vm.new(p)
+    match vm.step(exact) {
+        .Done { value: .Int { value: n }, .. } => assert n == 0
+        _ => assert false
+    }
+    assert vm.memory_bytes == expected
+    assert vm.live_fibers == 0
+    let too_small = Limits.default_limits()
+    too_small.max_memory_bytes = expected - std.mem.size_of<u32>() - 1u64
+    let vm_small = Vm.new(p)
+    match vm_small.step(too_small) {
+        .LimitExceeded { limit: .Memory, .. } => {}
+        _ => assert false
+    }
+    assert vm_small.memory_bytes <= too_small.max_memory_bytes
+    assert vm_small.fibers.len() == 1
+    assert vm_small.live_fibers == 1
+}
+
+test "spawn_job charges fiber struct, registers, frame and child link exactly" {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 1 })
+    pool.push(Value.Int { value: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrNew, a: 2, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrSet, a: 2, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrSet, a: 3, b: 1, c: 2, imm: 0 })
+    code.push(Inst { op: .ForkAll, a: 4, b: 3, c: 1, imm: 0 })
+    code.push(Inst { op: .AwaitAll, a: 0, b: 4, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 5, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 9, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    let p = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let array_slot_cost = 8u64 + mem_size_of_value()
+    let child_cost = mem_size_of_fiber()
+        + mem_size_of_value()
+        + mem_size_of_frame()
+        + std.mem.size_of<u32>()
+    let expected = root_accounted_bytes(p)
+        + 4u64 * array_slot_cost
+        + 64u64
+        + child_cost
+    let exact = Limits.default_limits()
+    exact.max_memory_bytes = expected
+    let vm = Vm.new(p)
+    match vm.step(exact) {
+        .Done { .. } => {}
+        _ => assert false
+    }
+    assert vm.memory_bytes == expected
+    assert vm.live_fibers == 0
+    let too_small = Limits.default_limits()
+    too_small.max_memory_bytes = expected - 1
+    let vm_small = Vm.new(p)
+    match vm_small.step(too_small) {
+        .LimitExceeded { limit: .Memory, .. } => {}
+        _ => assert false
+    }
+    assert vm_small.memory_bytes <= too_small.max_memory_bytes
+    assert vm_small.fibers.len() == 1
+    assert vm_small.live_fibers == 1
+}
+
+test "child fiber handler growth interleaves with parent handlers and fails cleanly" {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 6 })
+    code.push(Inst { op: .FiberFork, a: 1, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .FiberJoin, a: 0, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 7 })
+    code.push(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 8 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 15 })
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 16 })
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 17 })
+    code.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 2 })
+    funcs.push(FuncMeta { entry_pc: 9, reg_count: 1, param_count: 1, max_handler_depth: 3 })
+    let p = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let child_cost = mem_size_of_fiber()
+        + mem_size_of_value()
+        + mem_size_of_frame()
+        + std.mem.size_of<u32>()
+        + std.mem.size_of<u32>()
+    let handler_cost = 6u64 * mem_size_of_handler_entry()
+    let expected = root_accounted_bytes(p) + child_cost + handler_cost
+    let exact = Limits.default_limits()
+    exact.max_memory_bytes = expected
+    let vm = Vm.new(p)
+    match vm.step(exact) {
+        .Done { value: .Int { value: n }, .. } => assert n == 0
+        _ => assert false
+    }
+    assert vm.memory_bytes == expected
+    assert vm.handlers.len() == 2
+
+    let handler_fail = Limits.default_limits()
+    handler_fail.max_memory_bytes = expected - mem_size_of_handler_entry() * 2u64
+    let vm_handler = Vm.new(p)
+    match vm_handler.step(handler_fail) {
+        .LimitExceeded { limit: .Memory, .. } => {}
+        _ => assert false
+    }
+    assert vm_handler.memory_bytes <= handler_fail.max_memory_bytes
+
+    let spawn_fail = Limits.default_limits()
+    spawn_fail.max_memory_bytes = root_accounted_bytes(p)
+        + 2u64 * mem_size_of_handler_entry()
+        + child_cost
+        - std.mem.size_of<u32>()
+        - 1u64
+    let vm_spawn = Vm.new(p)
+    match vm_spawn.step(spawn_fail) {
+        .LimitExceeded { limit: .Memory, .. } => {}
+        _ => assert false
+    }
+    assert vm_spawn.fibers.len() == 1
+    assert vm_spawn.live_fibers == 1
+}
+
+test "M2 Effect.all accounts for child fiber storage" {
+    let src = r#"import { Effect } from "effect"
+Effect.all([Effect.succeed(1), Effect.succeed(2)])"#
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let base = root_accounted_bytes(p)
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { .. } => {}
+                _ => assert false
+            }
+            assert vm.fibers.len() == 3
+            assert vm.memory_bytes
+                >= base + 3u64 * mem_size_of_fiber() + 2u64 * mem_size_of_frame()
+                    + 2u64 * mem_size_of_value()
+            let tight = Limits.default_limits()
+            tight.max_memory_bytes = base + 2u64 * mem_size_of_fiber()
+            let vm_tight = Vm.new(p)
+            match vm_tight.step(tight) {
+                .LimitExceeded { limit: .Memory, .. } => {}
+                _ => assert false
+            }
+            assert vm_tight.memory_bytes <= tight.max_memory_bytes
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "sequential fiber flood hits memory limit before runaway growth with high max_fibers" {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .FiberFork, a: 1, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .FiberJoin, a: 2, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 4, reg_count: 1, param_count: 1, max_handler_depth: 0 })
+    let p = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let limits = Limits.default_limits()
+    limits.max_fibers = 1_000_000
+    limits.max_memory_bytes = root_accounted_bytes(p) + 8u64 * mem_size_of_fiber()
+    let vm = Vm.new(p)
+    match vm.step(limits) {
+        .LimitExceeded { limit: .Memory, .. } => {}
+        _ => assert false
+    }
+    assert vm.limits.max_fibers == 64
+    assert vm.memory_bytes <= limits.max_memory_bytes
+    assert vm.fibers.len() <= 12
 }
