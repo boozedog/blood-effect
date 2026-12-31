@@ -26,6 +26,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
+      - name: Typecheck JS wrapper
+        run: npx --yes --package=typescript@5.8.3 tsc -p js/tsconfig.json --noEmit
       - uses: DeterminateSystems/nix-installer-action@v23
       - name: Allow unprivileged user namespaces
         run: |
