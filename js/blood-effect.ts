@@ -101,6 +101,9 @@ export type Status =
   | LimitExceededStatus
   | NeedToolsStatus;
 
+// Alias for consumers referring to the step/resume result as StepStatus.
+export type StepStatus = Status;
+
 export interface DropOk {
   v: 1;
   ok: true;
