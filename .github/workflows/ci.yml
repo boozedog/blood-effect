@@ -46,5 +46,7 @@ jobs:
         run: node --version && node js/smoke.mjs
       - name: Run adversarial Wasm regression suite
         run: node js/adversarial.mjs
+      - name: Run bounded ABI fuzz suite
+        run: node js/fuzz.mjs --seed 1 --iters 500
       - name: Run differential fixture suite
         run: node js/diff-effect4.mjs --blood-only

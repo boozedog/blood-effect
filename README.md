@@ -51,6 +51,7 @@ const result = await client.run(source, {
 
 - `fixtures/effect4/` holds positive Effect 4 subset programs; `fixtures/reject/` holds negative compile-diagnostic programs; `fixtures/manifest.json` describes registries, handlers, and expected outcomes.
 - `node js/diff-effect4.mjs --blood-only` runs the whole corpus against `target/blood_effect.wasm` with zero external dependencies. With an isolated `effect` v4 install (for example `EFFECT_NODE_MODULES=/tmp/blood-effect-m4/node_modules`), full mode also runs the positive fixtures against real Effect 4 through a compatibility shim (`js/diff-effect4.mjs`) and compares observable outcomes, with intentional API and behavioral differences documented below.
+- `node js/fuzz.mjs --seed 1 --iters 500` runs the deterministic mutating Wasm ABI/VM fuzzer (grammar-mutated sources, malformed envelopes, wire result trees, handle lifecycle probes) against `target/blood_effect.wasm` with zero dependencies. Failures print the seed, iteration, failing input, and a `--replay` command.
 - `node js/bench.mjs` compares `target/blood_effect.wasm` against `quickjs-emscripten`; measured results and reproduction steps are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Differences from upstream Effect 4.2
@@ -91,5 +92,6 @@ compatibility shim and flags intentional divergences explicitly.
 blood-gate
 blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect.wasm
 node js/smoke.mjs
+node js/fuzz.mjs --seed 1 --iters 500
 node js/diff-effect4.mjs --blood-only
 ```
