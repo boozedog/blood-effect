@@ -47,10 +47,49 @@ const result = await client.run(source, {
 });
 ```
 
+## Differential fixtures and benchmarks
+
+- `fixtures/effect4/` holds positive Effect 4 subset programs; `fixtures/reject/` holds negative compile-diagnostic programs; `fixtures/manifest.json` describes registries, handlers, and expected outcomes.
+- `node js/diff-effect4.mjs --blood-only` runs the whole corpus against `target/blood_effect.wasm` with zero external dependencies. With an isolated `effect` v4 install (for example `EFFECT_NODE_MODULES=/tmp/blood-effect-m4/node_modules`), full mode also runs the positive fixtures against real Effect 4 through a compatibility shim (`js/diff-effect4.mjs`) and compares observable outcomes, with intentional API and behavioral differences documented below.
+- `node js/bench.mjs` compares `target/blood_effect.wasm` against `quickjs-emscripten`; measured results and reproduction steps are in [docs/benchmarks.md](docs/benchmarks.md).
+
+## Differences from upstream Effect 4.2
+
+`blood-effect` implements an Effect 4 subset, not the full upstream API. Full
+differential mode maps the subset surface onto real Effect 4 with a small
+compatibility shim and flags intentional divergences explicitly.
+
+### API names and signatures (shimmed in `js/diff-effect4.mjs`)
+
+| blood-effect subset | Upstream Effect 4.2 |
+|---|---|
+| `Effect.catchAll` | `Effect.catch` |
+| `Effect.orElse` | `Effect.catch` |
+| `Fiber.fork` | `Effect.forkChild` |
+| `Clock.now` | `Clock.currentTimeMillis` |
+| `Schema.decode(schema, json)` | `Schema.decodeUnknownSync(schema)(JSON.parse(json))` |
+| `Schedule.exponential(base, cap)` | `Schedule.exponential(base, factor?)` + `Schedule.modifyDelay` |
+
+### Behavioral differences
+
+- `Ref.update` returns the updated value (like `Ref.updateAndGet`); upstream
+  Effect 4.2 returns `void`. Side effects match.
+- `Effect.repeat` returns the last effect value; upstream Effect 4.2 returns
+  the schedule output.
+- The deterministic virtual clock starts at `0`; upstream wall-clock
+  `Clock.currentTimeMillis` is Unix epoch milliseconds.
+- String `.length` counts Unicode scalar values; JavaScript/upstream
+  counts UTF-16 code units.
+- Float `ToString` uses shortest scientific notation past 16 digits
+  (`9.223372036854776e18`), whereas JavaScript renders `9223372036854776000`.
+- `Schema.Int` accepts strict integer JSON syntax only; tokens like `1.0` and
+  `1e2` are rejected. Struct decoding also rejects excess fields.
+
 ## Local commands
 
 ```sh
 blood-gate
 blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect.wasm
 node js/smoke.mjs
+node js/diff-effect4.mjs --blood-only
 ```

@@ -6205,3 +6205,119 @@ Effect.gen(function* () {
         _ => assert false
     }
 }
+
+// ---------------------------------------------------------------------------
+// M4: zero-allocation hot VM dispatch checks.
+// ---------------------------------------------------------------------------
+
+/// Straight-line loop exercising arithmetic, comparisons, moves, branches,
+/// happy-path handler push/pop, and Ref get/set with pre-reserved storage.
+priv fn hot_dispatch_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Int { value: 64 })
+    pool.push(Value.Int { value: 1 })
+    pool.push(Value.Int { value: 5 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .LdConst, a: 4, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .LdConst, a: 5, b: 0, c: 0, imm: 3 })
+    code.push(Inst { op: .RefNew, a: 3, b: 5, c: 0, imm: 0 })
+    // loop: r0 (acc) = 0; r1 (limit) = 64; r3 = Ref(5); r4 = 1.
+    code.push(Inst { op: .Add, a: 0, b: 0, c: 4, imm: 0 })
+    code.push(Inst { op: .Mul, a: 6, b: 0, c: 4, imm: 0 })
+    code.push(Inst { op: .Sub, a: 6, b: 6, c: 4, imm: 0 })
+    code.push(Inst { op: .Move, a: 2, b: 6, c: 0, imm: 0 })
+    code.push(Inst { op: .Eq, a: 7, b: 2, c: 6, imm: 0 })
+    code.push(Inst { op: .Ne, a: 8, b: 2, c: 4, imm: 0 })
+    code.push(Inst { op: .Ge, a: 9, b: 0, c: 4, imm: 0 })
+    code.push(Inst { op: .Le, a: 10, b: 0, c: 1, imm: 0 })
+    code.push(Inst { op: .Neg, a: 11, b: 4, c: 0, imm: 0 })
+    code.push(Inst { op: .Not, a: 12, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 23 })
+    code.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefGet, a: 10, b: 3, c: 0, imm: 0 })
+    code.push(Inst { op: .Add, a: 10, b: 10, c: 4, imm: 0 })
+    code.push(Inst { op: .RefSet, a: 3, b: 10, c: 0, imm: 0 })
+    code.push(Inst { op: .Lt, a: 2, b: 0, c: 1, imm: 0 })
+    code.push(Inst { op: .JmpIfTrue, a: 2, b: 0, c: 0, imm: 5 })
+    code.push(Inst { op: .Succeed, a: 10, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 13, param_count: 0, max_handler_depth: 1 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+/// One-time VM setup (register file, root frame, preallocated handler stack
+/// and Ref cell capacity) happens outside the budgeted dispatch wrapper.
+priv fn prepare_hot_dispatch_vm() -> Vm {
+    let vm = Vm.new(hot_dispatch_program())
+    vm.limits = Limits.default_limits()
+    vm.fuel_remaining = 100_000
+    vm.memory_bytes = 0
+    vm.state = VmState.Running
+    vm.active_fiber = 0
+    vm.frame_base = 0
+    vm.pc = 0
+    std.Vec.reserve(mut vm.frames, 4)
+    vm.frames.push(Frame {
+        fn_id: 0
+        ret_pc: 0
+        ret_dst: 0
+        base: 0
+        reg_count: 13
+        handler_base: 0
+        sync_cb: false
+        ref_update: false
+    })
+    std.Vec.reserve(mut vm.handlers, 64)
+    std.Vec.reserve(mut vm.refs.cells, 1)
+    vm
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_hot_dispatch_zero_alloc(mut vm: Vm) -> bool {
+    match run(mut vm) {
+        .Done { value: .Int { value: n }, .. } => n == 69 && vm.handlers.is_empty()
+        _ => false
+    }
+}
+
+test "hot VM dispatch paths allocate zero heap" {
+    let probe_program = hot_dispatch_program()
+    match verify_program(probe_program) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let vm = prepare_hot_dispatch_vm()
+    let before = std.perf.heap_allocs()
+    let ok = run_hot_dispatch_zero_alloc(mut vm)
+    let after = std.perf.heap_allocs()
+    assert ok
+    assert after == before
+    assert vm.handlers.is_empty()
+    assert vm.refs.cells.len() == 1
+}
+
+test "Vm.step entry performs only bounded one-time setup allocations" {
+    let vm = Vm.new(hot_dispatch_program())
+    let before = std.perf.heap_allocs()
+    let status = vm.step(Limits.default_limits())
+    let after = std.perf.heap_allocs()
+    match status {
+        .Done { value: .Int { value: n }, .. } => assert n == 69
+        _ => assert false
+    }
+    // One-time setup only (verifier scratch, root frame, handler prealloc,
+    // root fiber, initial Ref cell); dispatch itself is covered above.
+    assert after - before <= 8
+}

@@ -40,3 +40,5 @@ jobs:
         run: wc -c target/blood_effect.wasm
       - name: Run Wasm smoke test
         run: node --version && node js/smoke.mjs
+      - name: Run differential fixture suite
+        run: node js/diff-effect4.mjs --blood-only

@@ -329,6 +329,8 @@ fiber, no timer, no pending tool call) fails with a runtime error object
 
 - Schedule descriptors are compiler-internal `Object` values with reserved keys
   (`_schedule_kind`, `base`, `cap`, `times`); they never need to cross the wire.
+- `Effect.repeat(effect, schedule)` returns the value of the last `effect`
+  execution, not the schedule output (see §7.4 for the upstream divergence).
 - `TIMEOUT` duration is integer milliseconds; negative clamps to 0. Timeout
   failure payload is `{ "name": "TimeoutError", "message": "timeout" }`.
 - `SCHEMA_DECODE` descriptor JSON:
@@ -658,7 +660,7 @@ of truth shared by parser validation and opcode emission.
 | `Ref.make`, `Ref.get`, `Ref.set`, `Ref.update` | M3 | `REF_*`; callback synchronous and pure relative to suspension. |
 | `Fiber.fork(effect)`, `Fiber.join(fiber)`, `Fiber.interrupt(fiber)` | M3 | `FIBER_*`; `fork` lifts the effect and captures env. |
 | `Effect.race(effectA, effectB)`, `Effect.timeout(effect, ms)` | M3 | `FIBER_FORK` + `RACE`/`TIMEOUT`; losers interrupted. |
-| `Effect.sleep(ms)`, `Effect.retry(effect, schedule)`, `Effect.repeat(effect, schedule)` | M3 | `SLEEP` + `SCHEDULE_*` + `SCHEDULE_NEXT`; deterministic under virtual clock. |
+| `Effect.sleep(ms)`, `Effect.retry(effect, schedule)`, `Effect.repeat(effect, schedule)` | M3 | `SLEEP` + `SCHEDULE_*` + `SCHEDULE_NEXT`; deterministic under virtual clock. `repeat` returns the last effect value. |
 | `Schedule.recurs(n)`, `Schedule.spaced(ms)`, `Schedule.exponential(baseMs)` | M3 | Schedule descriptors; exponential doubles per attempt (cap optional/internal). |
 | `Schema.Struct({...})`, `Schema.String`, `Schema.Number`, `Schema.Int`, `Schema.Boolean`, `Schema.optional(schema)`, `Schema.decode(schema, jsonString)` | M3 | `SCHEMA_DECODE` over `std.json.Cursor`; typed field errors. |
 
@@ -735,6 +737,37 @@ All are compile-time rejections (`E_UNSUPPORTED_SYNTAX` or
   are `0`.
 - The compiler reports the first diagnostic in source order and stops; no
   partial program is emitted.
+
+### 7.4 Differences from upstream Effect 4.2
+
+`blood-effect` implements an Effect 4 subset with deliberate API and semantic
+divergences. Full differential mode shims the names below in
+`js/diff-effect4.mjs`; other differences are intentional and documented.
+
+**API names and signatures**
+
+- `Effect.catchAll` maps to upstream `Effect.catch`; `Effect.orElse` maps to
+  `Effect.catch`.
+- `Fiber.fork` maps to `Effect.forkChild`.
+- `Clock.now` maps to `Clock.currentTimeMillis`.
+- `Schema.decode(schema, json)` maps to
+  `Schema.decodeUnknownSync(schema)(JSON.parse(json))`.
+- `Schedule.exponential(base, cap)` maps to `Schedule.exponential(base,
+  factor?)` plus `Schedule.modifyDelay` for the cap.
+
+**Behavioral differences**
+
+- `Ref.update` returns the updated value (like `Ref.updateAndGet`); upstream
+  Effect 4.2 returns `void`. Side effects match.
+- `Effect.repeat` returns the last effect value; upstream Effect 4.2 returns
+  the schedule output. See §3.3 and §7.1.
+- The virtual clock starts at `0`; upstream `Clock.currentTimeMillis` reports
+  wall-clock Unix epoch milliseconds.
+- `.length` counts Unicode scalar values; JavaScript counts UTF-16 code units.
+- Float `ToString` uses shortest scientific notation past 16 digits
+  (`9.223372036854776e18` vs JavaScript `9223372036854776000`).
+- `Schema.Int` accepts strict integer JSON syntax only and rejects float tokens
+  such as `1.0` and `1e2`; struct decoding rejects excess fields.
 
 ## 8. Blood 0.0.28 Implementation Notes
 

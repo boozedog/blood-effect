@@ -1,0 +1,741 @@
+{
+  "version": 1,
+  "description": "Differential Effect 4 fixture corpus for blood-effect. Positive fixtures use only the supported Effect 4 subset; reject fixtures assert compile-time diagnostics.",
+  "effect4_compat": {
+    "note": "Full differential mode maps the historical Effect 4 subset API used by blood-effect onto the installed Effect 4 release through a thin ESM shim.",
+    "mappings": [
+      "Effect.catchAll(effect, handler) -> Effect.catch(effect, handler)",
+      "Effect.orElse(effect, thunk) -> Effect.catch(effect, () => thunk())",
+      "Fiber.fork(effect) -> Effect.forkChild(effect)",
+      "Clock.now -> Clock.currentTimeMillis",
+      "Schema.decode(schema, jsonString) -> Schema.decodeUnknownSync(schema)(JSON.parse(jsonString))",
+      "Schedule.exponential(base, cap) -> Schedule.exponential(base) with Duration cap via Schedule.modifyDelay"
+    ]
+  },
+  "fixtures": [
+    {
+      "name": "succeed_fail",
+      "path": "fixtures/effect4/succeed_fail.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": {
+          "ok": 42,
+          "caught": "caught:boom"
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "gen_basics",
+      "path": "fixtures/effect4/gen_basics.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": {
+          "total": 7,
+          "i": 3
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "yield_tool",
+      "path": "fixtures/effect4/yield_tool.ts",
+      "registry": {
+        "services": [
+          "Console.log"
+        ],
+        "tools": [
+          "search"
+        ]
+      },
+      "handlers": {
+        "search": {
+          "kind": "map",
+          "cases": {
+            "alpha": {
+              "ok": true,
+              "value": "found:alpha"
+            },
+            "beta": {
+              "ok": true,
+              "value": "found:beta"
+            }
+          }
+        }
+      },
+      "expect": {
+        "status": "done",
+        "value": {
+          "a": "found:alpha",
+          "b": "found:beta"
+        },
+        "logs": [
+          "before 1",
+          "got found:alpha found:beta"
+        ]
+      }
+    },
+    {
+      "name": "js_numbers",
+      "path": "fixtures/effect4/js_numbers.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": {
+          "promoted": "9.223372036854776e18",
+          "half": "0.5",
+          "exact": "3",
+          "mod": "1.5",
+          "nan": "NaN",
+          "inf": "Infinity",
+          "negzero": "0",
+          "eq": true,
+          "nanNe": true,
+          "cmp": true,
+          "truth": true,
+          "promotedEq": true
+        },
+        "logs": []
+      },
+      "diff_note": "Float ToString uses Blood std.text.push_f64_shortest (scientific notation past 16 digits); JavaScript Number::toString renders 2^63 as fixed 9223372036854776000. Numeric equality matches."
+    },
+    {
+      "name": "templates_utf8",
+      "path": "fixtures/effect4/templates_utf8.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": {
+          "line": "héllo 世界 — 7 — true — null — undefined",
+          "pieces": [
+            "café",
+            "🚀"
+          ],
+          "len": 2,
+          "has": true
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "combinators_map_flatmap_andthen",
+      "path": "fixtures/effect4/combinators_map_flatmap_andthen.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": {
+          "a": 4,
+          "b": 8,
+          "c": 13,
+          "d": 14
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "catch_all_or_else",
+      "path": "fixtures/effect4/catch_all_or_else.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": [
+          "caught:boom",
+          "ok",
+          5,
+          4
+        ],
+        "logs": []
+      }
+    },
+    {
+      "name": "data_literals_for_of",
+      "path": "fixtures/effect4/data_literals_for_of.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": {
+          "obj": {
+            "id": 7,
+            "nested": {
+              "ok": true,
+              "tags": [
+                "a",
+                "b"
+              ]
+            },
+            "k-1": null
+          },
+          "sum": 7,
+          "skipped": 2,
+          "first": 1,
+          "missing": true
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "array_methods_chain",
+      "path": "fixtures/effect4/array_methods_chain.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": {
+          "ys": [
+            40,
+            60
+          ],
+          "found": 5,
+          "miss": true,
+          "tail": [
+            7,
+            8
+          ],
+          "len": 8
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "string_methods_utf8",
+      "path": "fixtures/effect4/string_methods_utf8.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": {
+          "trimmed": "café 🚀",
+          "parts": [
+            "café",
+            "🚀"
+          ],
+          "has": true,
+          "missing": false,
+          "asciiLen": 5,
+          "unicodeLen": 2
+        },
+        "logs": []
+      },
+      "diff_note": "blood-effect .length counts Unicode scalar values per spec; JavaScript .length counts UTF-16 code units, so unicodeLen is 2 vs 3 for \"🚀é\"."
+    },
+    {
+      "name": "effect_all_concurrent",
+      "path": "fixtures/effect4/effect_all_concurrent.ts",
+      "registry": {
+        "services": [],
+        "tools": [
+          "fetchItem"
+        ]
+      },
+      "handlers": {
+        "fetchItem": {
+          "kind": "map",
+          "cases": {
+            "a": {
+              "ok": true,
+              "value": {
+                "key": "a",
+                "n": 1
+              }
+            },
+            "b": {
+              "ok": true,
+              "value": {
+                "key": "b",
+                "n": 2
+              }
+            },
+            "c": {
+              "ok": true,
+              "value": {
+                "key": "c",
+                "n": 3
+              }
+            },
+            "d": {
+              "ok": true,
+              "value": {
+                "key": "d",
+                "n": 4
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "status": "done",
+        "value": [
+          "a:1",
+          "b:2",
+          "c:3",
+          "d:4"
+        ],
+        "logs": []
+      }
+    },
+    {
+      "name": "effect_foreach_bounded",
+      "path": "fixtures/effect4/effect_foreach_bounded.ts",
+      "registry": {
+        "services": [],
+        "tools": [
+          "fetchItem"
+        ]
+      },
+      "handlers": {
+        "fetchItem": {
+          "kind": "map",
+          "cases": {
+            "a": {
+              "ok": true,
+              "value": {
+                "key": "a",
+                "n": 1
+              }
+            },
+            "b": {
+              "ok": true,
+              "value": {
+                "key": "b",
+                "n": 2
+              }
+            },
+            "c": {
+              "ok": true,
+              "value": {
+                "key": "c",
+                "n": 3
+              }
+            },
+            "d": {
+              "ok": true,
+              "value": {
+                "key": "d",
+                "n": 4
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "status": "done",
+        "value": {
+          "count": 4,
+          "items": [
+            "a:1",
+            "b:2",
+            "c:3",
+            "d:4"
+          ]
+        },
+        "logs": []
+      }
+    },
+    {
+      "name": "effect_all_fail_fast",
+      "path": "fixtures/effect4/effect_all_fail_fast.ts",
+      "registry": {
+        "services": [],
+        "tools": [
+          "fetchItem"
+        ]
+      },
+      "handlers": {
+        "fetchItem": {
+          "kind": "map",
+          "cases": {
+            "a": {
+              "ok": false,
+              "error": "fail-a"
+            },
+            "b": {
+              "ok": true,
+              "value": "ok-b"
+            },
+            "c": {
+              "ok": false,
+              "error": "fail-c"
+            }
+          }
+        }
+      },
+      "expect": {
+        "status": "done",
+        "value": "caught:fail-a",
+        "logs": []
+      },
+      "diff_note": "Lowest-index failure ordering is deterministic in blood-effect; concurrent Effect JS may reject with any failing child's cause if multiple fail in the same scheduler turn."
+    },
+    {
+      "name": "ref_update",
+      "path": "fixtures/effect4/ref_update.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": [
+          1,
+          15,
+          15,
+          30
+        ],
+        "logs": []
+      },
+      "diff_note": "Effect 4.2 Ref.update returns void; blood-effect's Effect 4 subset returns the updated value per docs/spec.md and existing VM tests. Side effects match."
+    },
+    {
+      "name": "fiber_fork_join",
+      "path": "fixtures/effect4/fiber_fork_join.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": [
+          20,
+          22,
+          42
+        ],
+        "logs": []
+      }
+    },
+    {
+      "name": "fiber_interrupt",
+      "path": "fixtures/effect4/fiber_interrupt.ts",
+      "registry": {
+        "services": [],
+        "tools": [
+          "slow"
+        ]
+      },
+      "handlers": {
+        "slow": {
+          "kind": "pending"
+        }
+      },
+      "expect": {
+        "status": "done",
+        "value": "cancelled:1",
+        "logs": []
+      }
+    },
+    {
+      "name": "race_timeout_sleep",
+      "path": "fixtures/effect4/race_timeout_sleep.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": [
+          "fast",
+          "timeout",
+          "quick"
+        ],
+        "logs": []
+      }
+    },
+    {
+      "name": "schedule_retry_recurs_spaced",
+      "path": "fixtures/effect4/schedule_retry_recurs_spaced.ts",
+      "registry": {
+        "services": [
+          "Clock.now"
+        ],
+        "tools": [
+          "probe"
+        ]
+      },
+      "handlers": {
+        "probe": {
+          "kind": "sequence",
+          "steps": [
+            {
+              "ok": false,
+              "error": "flaky-1"
+            },
+            {
+              "ok": false,
+              "error": "flaky-2"
+            },
+            {
+              "ok": true,
+              "value": "done"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "status": "done",
+        "value": [
+          3,
+          3,
+          "done",
+          50
+        ],
+        "logs": []
+      },
+      "diff_note": "Virtual clock starts at 0 and advances deterministically by schedule delays (50ms = 25 + 25); real Effect uses wall-clock epoch milliseconds for Clock.currentTimeMillis."
+    },
+    {
+      "name": "schedule_exponential_cap",
+      "path": "fixtures/effect4/schedule_exponential_cap.ts",
+      "registry": {
+        "services": [
+          "Clock.now"
+        ],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": [
+          4,
+          4,
+          55
+        ],
+        "logs": []
+      },
+      "diff_note": "Virtual clock starts at 0 and advances deterministically by schedule delays (55ms = 10 + 20 + 25 capped); real Effect uses wall-clock epoch milliseconds."
+    },
+    {
+      "name": "schedule_repeat",
+      "path": "fixtures/effect4/schedule_repeat.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": [
+          3,
+          3
+        ],
+        "logs": []
+      },
+      "diff_note": "Effect 4.2 Effect.repeat returns the schedule output (2 for recurs(2)); blood-effect's Effect 4 subset returns the last effect value (3) per docs/spec.md and existing VM tests."
+    },
+    {
+      "name": "schema_struct_decode",
+      "path": "fixtures/effect4/schema_struct_decode.ts",
+      "registry": {
+        "services": [],
+        "tools": [
+          "search"
+        ]
+      },
+      "handlers": {
+        "search": {
+          "kind": "map",
+          "cases": {
+            "user": {
+              "ok": true,
+              "value": "{\"name\":\"Ada\",\"age\":37,\"score\":9.5,\"active\":true,\"tag\":\"beta\"}"
+            }
+          }
+        }
+      },
+      "expect": {
+        "status": "done",
+        "value": {
+          "name": "Ada",
+          "age": 37,
+          "score": 9.5,
+          "active": true,
+          "tag": "beta"
+        },
+        "logs": []
+      },
+      "note": "blood-effect Schema.Int accepts strict integer JSON syntax only (rejecting fractional numbers, 1.0, and 1e2) and strict struct decoding rejects extra fields; real Effect Schema may coerce/allow different excess-property defaults outside this positive case."
+    }
+  ],
+  "rejects": [
+    {
+      "name": "while",
+      "path": "fixtures/reject/while.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_SYNTAX",
+        "message": "unsupported: while"
+      }
+    },
+    {
+      "name": "try_catch",
+      "path": "fixtures/reject/try_catch.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_SYNTAX",
+        "message": "unsupported: try/catch"
+      }
+    },
+    {
+      "name": "async_await",
+      "path": "fixtures/reject/async_await.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_SYNTAX",
+        "message": "unsupported: async/await"
+      }
+    },
+    {
+      "name": "loose_equal",
+      "path": "fixtures/reject/loose_equal.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_SYNTAX",
+        "message": "unsupported: =="
+      }
+    },
+    {
+      "name": "eval",
+      "path": "fixtures/reject/eval.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_API",
+        "message": "unsupported: eval"
+      }
+    },
+    {
+      "name": "proto_access",
+      "path": "fixtures/reject/proto_access.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_API",
+        "message": "unsupported: __proto__"
+      }
+    },
+    {
+      "name": "array_push",
+      "path": "fixtures/reject/array_push.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_API",
+        "message": "unsupported method: push"
+      }
+    },
+    {
+      "name": "outer_let_in_all",
+      "path": "fixtures/reject/outer_let_in_all.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_SYNTAX",
+        "message": "cannot reassign outer variable inside Effect.all"
+      }
+    },
+    {
+      "name": "schema_value_leak",
+      "path": "fixtures/reject/schema_value_leak.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_API",
+        "message": "schema cannot be used as a runtime value"
+      }
+    },
+    {
+      "name": "yield_in_map_cb",
+      "path": "fixtures/reject/yield_in_map_cb.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_SYNTAX",
+        "message": "unsupported: yield outside Effect.gen"
+      }
+    },
+    {
+      "name": "break_across_gen",
+      "path": "fixtures/reject/break_across_gen.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_SYNTAX",
+        "message": "break outside loop"
+      }
+    }
+  ]
+}
