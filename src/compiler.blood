@@ -623,12 +623,6 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
     }
 }
 
-/// Parses, allow-list-validates, compiles, and verifies one M1 program.
-pub fn compile_source_m1(source: str, registry: Registry) -> Result<Program, Diagnostic> {
-    let ast = parse_m1(source, registry)?
-    compile_m1(ast)
-}
-
 test "compile_source_m1 lowers precedence, templates and utf-8 strings" {
     let src = r#"import { Effect } from "effect"
 Effect.gen(function* () {
