@@ -404,6 +404,81 @@ assertEqual(dollarRun.status, "done", "$obj single-key round-trip completes");
 assertDeepEqual(dollarRun.value, { $custom: 1 }, "$obj single-key round-trips host/guest");
 
 // ---------------------------------------------------------------------------
+// M2 concurrency: Effect.forEach with a bounded parallel batch and Effect.all
+// fail-fast recovery across the real Wasm binary.
+// ---------------------------------------------------------------------------
+const parallelSource = `import { Effect } from "effect"
+import { fetchItem } from "tools"
+Effect.gen(function* () {
+    const results = yield* Effect.forEach(["a", "b", "c", "d"], (k) => fetchItem({ key: k }), { concurrency: 2 })
+    const items = results.filter((r) => r.n > 0).map((r) => r.key + ":" + r.n)
+    return { count: items.length, items }
+})`;
+const parallelCompiled = client.compile(parallelSource, { tools: ["fetchItem"] });
+assertEqual(parallelCompiled.ok, true, "parallel forEach compile succeeds");
+const parallelHandle = parallelCompiled.handle;
+const batchSizes = [];
+let maxConcurrent = 0;
+let activeTools = 0;
+let parallelStatus = client.step(parallelHandle);
+while (parallelStatus.status === "need_tools") {
+  batchSizes.push(parallelStatus.batch.length);
+  const completed = [];
+  await Promise.all(
+    parallelStatus.batch.map(async (request) => {
+      activeTools += 1;
+      if (activeTools > maxConcurrent) {
+        maxConcurrent = activeTools;
+      }
+      const key = request.args.key;
+      await new Promise((resolve) => setTimeout(resolve, key === "a" ? 20 : 4));
+      activeTools -= 1;
+      completed.push({
+        call_id: request.call_id,
+        ok: true,
+        value: { key, n: key.charCodeAt(0) },
+      });
+    }),
+  );
+  parallelStatus = client.resume(parallelHandle, completed);
+}
+assertDeepEqual(batchSizes, [2, 2], "parallel forEach emits bounded batches [2, 2]");
+assertEqual(maxConcurrent, 2, "host executes each need_tools batch via Promise.all");
+assertEqual(parallelStatus.status, "done", "parallel forEach completes");
+if (parallelStatus.status === "done") {
+  assertDeepEqual(
+    parallelStatus.value,
+    { count: 4, items: ["a:97", "b:98", "c:99", "d:100"] },
+    "parallel forEach preserves input order through filter/map",
+  );
+}
+assertEqual(client.drop(parallelHandle).ok, true, "drop parallel forEach handle");
+
+const failFastSource = `import { Effect } from "effect"
+import { fetchItem } from "tools"
+Effect.catchAll(
+    Effect.all([
+        fetchItem({ key: "a" }),
+        fetchItem({ key: "b" }),
+        fetchItem({ key: "c" })
+    ]),
+    (e) => Effect.succeed("caught:" + e)
+)`;
+const failFastRun = await client.run(failFastSource, {
+  tools: ["fetchItem"],
+  handlers: {
+    fetchItem: async (args) => {
+      if (args.key === "a" || args.key === "c") {
+        throw new Error(`fail-${args.key}`);
+      }
+      return `ok-${args.key}`;
+    },
+  },
+});
+assertEqual(failFastRun.status, "done", "Effect.all fail-fast is caught by catchAll");
+assertEqual(failFastRun.value, "caught:fail-a", "Effect.all propagates the lowest-index failure");
+
+// ---------------------------------------------------------------------------
 // Long postfix/binary chains are rejected cleanly by the parser (no Wasm trap).
 // ---------------------------------------------------------------------------
 function chainSource(prefix, suffix, count) {
@@ -600,6 +675,110 @@ if (protoRun.status === "done") {
   assert(Object.getPrototypeOf(out) === Object.prototype, "__proto__ result keeps plain prototype");
   assert(Object.prototype.hasOwnProperty.call(out, "__proto__"), "__proto__ stays an own property");
   assertDeepEqual(out.a, 1, "__proto__ sibling field preserved");
+}
+
+// ---------------------------------------------------------------------------
+// Missing handlers use own-property lookup (tool named "toString").
+// ---------------------------------------------------------------------------
+const toStringSource = `import { Effect } from "effect"
+import { toString } from "tools"
+Effect.gen(function* () {
+    const r = yield* toString()
+    return r
+})`;
+const toStringRun = await client.run(toStringSource, {
+  tools: ["toString"],
+  handlers: {},
+});
+assertEqual(toStringRun.status, "failed", "missing toString handler fails");
+if (toStringRun.status === "failed") {
+  assertEqual(
+    toStringRun.error,
+    "no handler for tool: toString",
+    "prototype properties are not treated as tool handlers",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 20-fiber need_tools batch shares the 100k wire node budget across entries.
+// ---------------------------------------------------------------------------
+const wireDagSource = `import { Effect, Console } from "effect"
+import { take } from "tools"
+Effect.gen(function* () {
+    yield* Console.log("pre")
+    let a = 1
+    for (const x of [1,2,3,4,5,6,7,8,9,10,11,12,13]) {
+        a = [a, a]
+    }
+    return yield* Effect.all([
+${"        take(a),".repeat(20)}
+    ])
+})`;
+const wireDagCompiled = client.compile(wireDagSource, {
+  services: ["Console.log"],
+  tools: ["take"],
+});
+assertEqual(wireDagCompiled.ok, true, "20-fiber DAG batch source compiles");
+if (wireDagCompiled.ok) {
+  const wireDagHandle = wireDagCompiled.handle;
+  const wireDagStep = client.step(wireDagHandle);
+  assertEqual(wireDagStep.status, "limit_exceeded", "20-fiber DAG batch hits wire memory limit");
+  if (wireDagStep.status === "limit_exceeded") {
+    assertEqual(wireDagStep.limit, "memory", "20-fiber DAG batch reports memory limit");
+    assertDeepEqual(wireDagStep.logs, ["pre"], "pre-error logs survive memory fallback");
+  }
+  const wireDagRetry = client.resume(wireDagHandle, [{ call_id: 1, ok: true, value: 1 }]);
+  assertEqual(wireDagRetry.status, "rejected", "resume after wire memory limit is rejected");
+  if (wireDagRetry.status === "rejected") {
+    assertEqual(wireDagRetry.error.code, "E_HANDLE_STATE", "wire memory limit is terminal");
+  }
+  assertEqual(client.drop(wireDagHandle).ok, true, "drop wire DAG handle");
+}
+
+// ---------------------------------------------------------------------------
+// 2,000-item Effect.forEach completes with linear memory under 2 MiB.
+// ---------------------------------------------------------------------------
+const largeForEachSource = `import { Effect } from "effect"
+Effect.forEach("${"a".repeat(2000)}".split(""), (x) => Effect.succeed(1), { concurrency: 2 })`;
+const largeForEachRun = await client.run(largeForEachSource, {
+  limits: { max_memory_bytes: 2 * 1024 * 1024 },
+});
+assertEqual(largeForEachRun.status, "done", "2000-item forEach completes under 2 MiB");
+if (largeForEachRun.status === "done") {
+  assert(Array.isArray(largeForEachRun.value), "2000-item forEach returns an array");
+  assertEqual(largeForEachRun.value.length, 2000, "2000-item forEach preserves length");
+  assertEqual(largeForEachRun.value[0], 1, "2000-item forEach first value");
+  assertEqual(largeForEachRun.value[1999], 1, "2000-item forEach last value");
+}
+
+// ---------------------------------------------------------------------------
+// Effect.all rejects outer let reassignment at compile time.
+// ---------------------------------------------------------------------------
+const allReassignSource = `import { Effect } from "effect"
+Effect.gen(function* () {
+    let total = 0
+    const rs = yield* Effect.all([
+        Effect.gen(function* () {
+            total = total + 1
+            return total
+        })
+    ])
+    return rs
+})`;
+const allReassign = client.compile(allReassignSource);
+assertEqual(allReassign.ok, false, "Effect.all outer capture reassignment is rejected");
+if (!allReassign.ok) {
+  assertEqual(allReassign.error.code, "E_UNSUPPORTED_SYNTAX", "Effect.all reassign diagnostic code");
+  assertEqual(
+    allReassign.error.message,
+    "cannot reassign outer variable inside Effect.all",
+    "Effect.all reassign diagnostic message",
+  );
+  assertEqual(
+    allReassign.error.hint,
+    "return values from Effect.all and combine them after",
+    "Effect.all reassign diagnostic hint",
+  );
 }
 
 console.log(`ok: ${assertions} assertions passed`);

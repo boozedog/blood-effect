@@ -142,6 +142,8 @@ pub enum EffectKind {
     AndThen
     CatchAll
     OrElse
+    All
+    ForEach
 }
 
 /// Kind of the second argument of a combinator effect.
@@ -192,6 +194,8 @@ pub struct EffectExpr {
     pub first_effect: u32
     pub second_kind: SecondKind
     pub second_idx: u32
+    pub concurrency_expr: u32
+    pub has_concurrency: bool
 }
 
 /// Flat index-arena program produced by the M1 parser.

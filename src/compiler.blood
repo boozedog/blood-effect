@@ -22,7 +22,10 @@ priv struct LoopMark {
 priv struct LiftTask {
     fn_id: u32
     callback_idx: u32
+    effect_idx: u32
     captures: Vec<CaptureSpec>
+    param_count: u16
+    is_effect: bool
 }
 
 priv struct Compiler {
@@ -444,16 +447,22 @@ priv fn scan_stmt_refs(
             add_unique_u32(mut declared, name_idx)
             scan_range_refs(ast, body_start, body_len, mut used, mut declared, depth + 1)?
         }
-        .ConstDeclYield { name_idx, .. } | .LetDeclYield { name_idx, .. } => {
+        .ConstDeclYield { name_idx, effect } => {
             add_unique_u32(mut declared, name_idx)
+            scan_effect_refs(ast, effect, mut used, mut declared, depth + 1)?
         }
-        .AssignYield { name_idx, .. } => {
+        .LetDeclYield { name_idx, effect } => {
+            add_unique_u32(mut declared, name_idx)
+            scan_effect_refs(ast, effect, mut used, mut declared, depth + 1)?
+        }
+        .AssignYield { name_idx, effect } => {
             add_unique_u32(mut used, name_idx)
+            scan_effect_refs(ast, effect, mut used, mut declared, depth + 1)?
         }
-        .ReturnYield { .. }
-        | .ReturnEffect { .. }
-        | .Yield { .. }
-        | .Break
+        .ReturnYield { effect } | .ReturnEffect { effect } | .Yield { effect } => {
+            scan_effect_refs(ast, effect, mut used, mut declared, depth + 1)?
+        }
+        .Break
         | .Continue => {}
     }
     .Ok(())
@@ -496,7 +505,9 @@ priv fn scan_callback_refs(
         add_unique_u32(mut declared, cb.param_name2_idx)
     }
     if cb.body_kind == CallbackBodyKind.Expr {
-        if !cb.effect_body {
+        if cb.effect_body {
+            scan_effect_refs(ast, cb.expr, mut used, mut declared, depth + 1)?
+        } else {
             scan_expr_refs(ast, cb.expr, mut used, mut declared, depth + 1)?
         }
     } else {
@@ -505,14 +516,75 @@ priv fn scan_callback_refs(
     .Ok(())
 }
 
-priv fn collect_captures(
+priv fn scan_effect_refs(
+    ast: ProgramAst,
+    effect_idx: u32,
+    mut used: Vec<u32>,
+    mut declared: Vec<u32>,
+    depth: u32,
+) -> Result<(), Diagnostic> {
+    if depth > 64 {
+        return .Err(scan_depth_diag())
+    }
+    let e = match ast.effects.get_cloned(effect_idx.to_u64()) {
+        .Some(e) => e
+        .None => return .Ok(())
+    }
+    match e.kind {
+        .Gen => scan_range_refs(ast, e.start, e.len, mut used, mut declared, depth + 1)?,
+        .Succeed | .Fail => scan_expr_refs(ast, e.expr, mut used, mut declared, depth + 1)?,
+        .ConsoleLog | .ToolCall => {
+            let i: u64 = 0
+            while i < e.len.to_u64() {
+                match ast.list_items.get_cloned(e.start.to_u64() + i) {
+                    .Some(item) => scan_expr_refs(ast, item, mut used, mut declared, depth + 1)?
+                    .None => {}
+                }
+                i += 1
+            }
+        }
+        .ClockNow => {}
+        .Map | .FlatMap | .AndThen | .CatchAll | .OrElse => {
+            scan_effect_refs(ast, e.first_effect, mut used, mut declared, depth + 1)?
+            match e.second_kind {
+                .Effect => scan_effect_refs(ast, e.second_idx, mut used, mut declared, depth + 1)?
+                .Callback => scan_callback_refs(ast, e.second_idx, mut used, mut declared, depth + 1)?
+                .Value => scan_expr_refs(ast, e.second_idx, mut used, mut declared, depth + 1)?
+                .None => {}
+            }
+        }
+        .All => {
+            let i: u64 = 0
+            while i < e.len.to_u64() {
+                match ast.list_items.get_cloned(e.start.to_u64() + i) {
+                    .Some(item) => scan_effect_refs(ast, item, mut used, mut declared, depth + 1)?
+                    .None => {}
+                }
+                i += 1
+            }
+            if e.has_concurrency {
+                scan_expr_refs(ast, e.concurrency_expr, mut used, mut declared, depth + 1)?
+            }
+        }
+        .ForEach => {
+            scan_expr_refs(ast, e.expr, mut used, mut declared, depth + 1)?
+            if e.second_kind == SecondKind.Callback {
+                scan_callback_refs(ast, e.second_idx, mut used, mut declared, depth + 1)?
+            }
+            if e.has_concurrency {
+                scan_expr_refs(ast, e.concurrency_expr, mut used, mut declared, depth + 1)?
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn collect_captures_from_used(
     c: Compiler,
     ast: ProgramAst,
-    cb_idx: u32,
+    used: Vec<u32>,
+    declared: Vec<u32>,
 ) -> Result<Vec<CaptureSpec>, Diagnostic> {
-    let used: Vec<u32> = Vec.new()
-    let declared: Vec<u32> = Vec.new()
-    scan_callback_refs(ast, cb_idx, mut used, mut declared, 0)?
     let caps: Vec<CaptureSpec> = Vec.new()
     let i: u64 = 0
     while i < used.len() {
@@ -554,6 +626,28 @@ priv fn collect_captures(
         i += 1
     }
     .Ok(caps)
+}
+
+priv fn collect_captures(
+    c: Compiler,
+    ast: ProgramAst,
+    cb_idx: u32,
+) -> Result<Vec<CaptureSpec>, Diagnostic> {
+    let used: Vec<u32> = Vec.new()
+    let declared: Vec<u32> = Vec.new()
+    scan_callback_refs(ast, cb_idx, mut used, mut declared, 0)?
+    collect_captures_from_used(c, ast, used, declared)
+}
+
+priv fn collect_effect_captures(
+    c: Compiler,
+    ast: ProgramAst,
+    effect_idx: u32,
+) -> Result<Vec<CaptureSpec>, Diagnostic> {
+    let used: Vec<u32> = Vec.new()
+    let declared: Vec<u32> = Vec.new()
+    scan_effect_refs(ast, effect_idx, mut used, mut declared, 0)?
+    collect_captures_from_used(c, ast, used, declared)
 }
 
 priv fn parse_int_literal(text: str) -> Option<i64> {
@@ -947,23 +1041,11 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
     }
 }
 
-priv fn compile_array_callback(
+priv fn build_capture_env(
     mut c: Compiler,
     ast: ProgramAst,
-    base: u32,
-    callback: u32,
-    opcode: Op,
+    caps: Vec<CaptureSpec>,
 ) -> Result<u16, Diagnostic> {
-    let base_reg = compile_expr(mut c, ast, base)?
-    let caps = collect_captures(c, ast, callback)?
-    check_array_callback_captures(ast, callback, caps)?
-    let fn_id = c.functions.len().to_u32()
-    c.functions.push(FuncMeta {
-        entry_pc: 0
-        reg_count: 0
-        param_count: 3
-        max_handler_depth: 0
-    })
     let env_reg = c.alloc_reg()?
     let _ = c.emit(Inst { op: .ArrNew, a: env_reg, b: 0, c: 0, imm: 0 })
     let ci: u64 = 0
@@ -987,14 +1069,218 @@ priv fn compile_array_callback(
         let _ = c.emit(Inst { op: .ArrPush, a: env_reg, b: binding.reg, c: 0, imm: 0 })
         ci += 1
     }
+    .Ok(env_reg)
+}
+
+priv fn compile_array_callback(
+    mut c: Compiler,
+    ast: ProgramAst,
+    base: u32,
+    callback: u32,
+    opcode: Op,
+) -> Result<u16, Diagnostic> {
+    let base_reg = compile_expr(mut c, ast, base)?
+    let caps = collect_captures(c, ast, callback)?
+    check_array_callback_captures(ast, callback, caps)?
+    let fn_id = c.functions.len().to_u32()
+    c.functions.push(FuncMeta {
+        entry_pc: 0
+        reg_count: 0
+        param_count: 3
+        max_handler_depth: 0
+    })
+    let env_reg = build_capture_env(mut c, ast, caps)?
     c.lift_tasks.push(LiftTask {
         fn_id
         callback_idx: callback
+        effect_idx: 0
         captures: caps.clone()
+        param_count: 3
+        is_effect: false
     })
     let dst = c.alloc_reg()?
     let _ = c.emit(Inst { op: opcode, a: dst, b: base_reg, c: env_reg, imm: fn_id })
     .Ok(dst)
+}
+
+priv fn expr_is_literal_one(ast: ProgramAst, idx: u32) -> bool {
+    match ast.exprs.get_cloned(idx.to_u64()) {
+        .Some(e) => match e.kind {
+            .Number { lexeme, number_kind } => {
+                if number_kind == NumberKind.Int {
+                    let text = ast_string(ast, lexeme)
+                    match parse_int_literal(text) {
+                        .Some(n) => n == 1
+                        .None => false
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+        .None => false,
+    }
+}
+
+priv fn compile_all_effect(
+    mut c: Compiler,
+    ast: ProgramAst,
+    e: EffectExpr,
+) -> Result<u16, Diagnostic> {
+    let jobs_len_reg = c.load_const(Value.Int { value: e.len.to_i64() })?
+    let jobs_reg = c.alloc_reg()?
+    let _ = c.emit(Inst { op: .ArrAlloc, a: jobs_reg, b: jobs_len_reg, c: 0, imm: 0 })
+    let i: u64 = 0
+    while i < e.len.to_u64() {
+        let element_idx = match ast.list_items.get_cloned(e.start.to_u64() + i) {
+            .Some(v) => v
+            .None => {
+                return .Err(diag(
+                    .InvalidProgram,
+                    "missing Effect.all element",
+                    "effect element index is out of bounds",
+                    e.span,
+                ))
+            }
+        }
+        let caps = collect_effect_captures(c, ast, element_idx)?
+        match find_capture_assign_in_effect(ast, element_idx, caps, 0)? {
+            .Some(span) => {
+                return .Err(diag(
+                    .UnsupportedSyntax,
+                    "cannot reassign outer variable inside Effect.all",
+                    "return values from Effect.all and combine them after",
+                    span,
+                ))
+            }
+            .None => {}
+        }
+        let fn_id = c.functions.len().to_u32()
+        c.functions.push(FuncMeta {
+            entry_pc: 0
+            reg_count: 0
+            param_count: 1
+            max_handler_depth: 0
+        })
+        let env_reg = build_capture_env(mut c, ast, caps)?
+        let job_reg = c.alloc_reg()?
+        let _ = c.emit(Inst { op: .ArrNew, a: job_reg, b: 0, c: 0, imm: 0 })
+        let fn_reg = c.load_const(Value.Int { value: fn_id.to_i64() })?
+        let _ = c.emit(Inst { op: .ArrPush, a: job_reg, b: fn_reg, c: 0, imm: 0 })
+        let _ = c.emit(Inst { op: .ArrPush, a: job_reg, b: env_reg, c: 0, imm: 0 })
+        let idx_reg = c.load_const(Value.Int { value: i.to_i64() })?
+        let _ = c.emit(Inst { op: .ArrSet, a: jobs_reg, b: idx_reg, c: job_reg, imm: 0 })
+        c.lift_tasks.push(LiftTask {
+            fn_id
+            callback_idx: 0
+            effect_idx: element_idx
+            captures: caps.clone()
+            param_count: 1
+            is_effect: true
+        })
+        i += 1
+    }
+    let conc_reg: u16 = if e.has_concurrency {
+        compile_expr(mut c, ast, e.concurrency_expr)?
+    } else {
+        c.load_const(Value.Int { value: 0 })?
+    }
+    let fibers_reg = c.alloc_reg()?
+    let _ = c.emit(Inst { op: .ForkAll, a: fibers_reg, b: jobs_reg, c: conc_reg, imm: 0 })
+    let result = c.alloc_reg()?
+    let _ = c.emit(Inst { op: .AwaitAll, a: result, b: fibers_reg, c: 0, imm: 0 })
+    .Ok(result)
+}
+
+priv fn check_for_each_callback_captures(
+    ast: ProgramAst,
+    callback: u32,
+    captures: Vec<CaptureSpec>,
+) -> Result<(), Diagnostic> {
+    match find_capture_assign_in_callback(ast, callback, captures, 0)? {
+        .Some(span) => .Err(diag(
+            .UnsupportedSyntax,
+            "cannot reassign outer variable inside Effect.forEach callback",
+            "use a local variable inside the callback or return the updated value",
+            span,
+        ))
+        .None => .Ok(())
+    }
+}
+
+priv fn compile_for_each_effect(
+    mut c: Compiler,
+    ast: ProgramAst,
+    e: EffectExpr,
+) -> Result<u16, Diagnostic> {
+    if e.second_kind != SecondKind.Callback {
+        return .Err(diag(
+            .InvalidProgram,
+            "Effect.forEach requires a callback",
+            "callback operand is missing",
+            e.span,
+        ))
+    }
+    let array_reg = compile_expr(mut c, ast, e.expr)?
+    let cb_idx = e.second_idx
+    let caps = collect_captures(c, ast, cb_idx)?
+    check_for_each_callback_captures(ast, cb_idx, caps)?
+    let fn_id = c.functions.len().to_u32()
+    c.functions.push(FuncMeta {
+        entry_pc: 0
+        reg_count: 0
+        param_count: 3
+        max_handler_depth: 0
+    })
+    let env_reg = build_capture_env(mut c, ast, caps)?
+    c.lift_tasks.push(LiftTask {
+        fn_id
+        callback_idx: cb_idx
+        effect_idx: 0
+        captures: caps.clone()
+        param_count: 3
+        is_effect: false
+    })
+    if e.has_concurrency && expr_is_literal_one(ast, e.concurrency_expr) {
+        let dst = c.alloc_reg()?
+        let _ = c.emit(Inst { op: .ForEach, a: dst, b: array_reg, c: env_reg, imm: fn_id })
+        return .Ok(dst)
+    }
+    let len_reg = c.alloc_reg()?
+    let _ = c.emit(Inst { op: .ArrLen, a: len_reg, b: array_reg, c: 0, imm: 2 })
+    let jobs_reg = c.alloc_reg()?
+    let _ = c.emit(Inst { op: .ArrAlloc, a: jobs_reg, b: len_reg, c: 0, imm: 0 })
+    let idx_reg = c.load_const(Value.Int { value: 0 })?
+    let one_reg = c.load_const(Value.Int { value: 1 })?
+    let loop_start = c.code.len().to_u32()
+    let cond_reg = c.alloc_reg()?
+    let _ = c.emit(Inst { op: .Lt, a: cond_reg, b: idx_reg, c: len_reg, imm: 0 })
+    let end_jump = c.emit(Inst { op: .JmpIfFalse, a: cond_reg, b: 0, c: 0, imm: 0 })
+    let item_reg = c.alloc_reg()?
+    let _ = c.emit(Inst { op: .ArrGet, a: item_reg, b: array_reg, c: idx_reg, imm: 0 })
+    let job_reg = c.alloc_reg()?
+    let _ = c.emit(Inst { op: .ArrNew, a: job_reg, b: 0, c: 0, imm: 0 })
+    let fn_reg = c.load_const(Value.Int { value: fn_id.to_i64() })?
+    let _ = c.emit(Inst { op: .ArrPush, a: job_reg, b: fn_reg, c: 0, imm: 0 })
+    let _ = c.emit(Inst { op: .ArrPush, a: job_reg, b: item_reg, c: 0, imm: 0 })
+    let _ = c.emit(Inst { op: .ArrPush, a: job_reg, b: idx_reg, c: 0, imm: 0 })
+    let _ = c.emit(Inst { op: .ArrPush, a: job_reg, b: env_reg, c: 0, imm: 0 })
+    let _ = c.emit(Inst { op: .ArrSet, a: jobs_reg, b: idx_reg, c: job_reg, imm: 0 })
+    let _ = c.emit(Inst { op: .Add, a: idx_reg, b: idx_reg, c: one_reg, imm: 0 })
+    let _ = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: loop_start })
+    let end_pc = c.code.len().to_u32()
+    c.patch_imm(end_jump, end_pc)
+    let conc_reg: u16 = if e.has_concurrency {
+        compile_expr(mut c, ast, e.concurrency_expr)?
+    } else {
+        c.load_const(Value.Int { value: 0 })?
+    }
+    let fibers_reg = c.alloc_reg()?
+    let _ = c.emit(Inst { op: .ForkAll, a: fibers_reg, b: jobs_reg, c: conc_reg, imm: 0 })
+    let result = c.alloc_reg()?
+    let _ = c.emit(Inst { op: .AwaitAll, a: result, b: fibers_reg, c: 0, imm: 0 })
+    .Ok(result)
 }
 
 priv fn compile_callback(
@@ -1297,6 +1583,8 @@ priv fn compile_effect_node(
             c.patch_imm(jmp_pc, end_pc)
             .Ok(result)
         }
+        .All => compile_all_effect(mut c, ast, e),
+        .ForEach => compile_for_each_effect(mut c, ast, e),
     }
 }
 
@@ -1550,6 +1838,31 @@ priv fn compile_lifted_body(
     ast: ProgramAst,
     task: LiftTask,
 ) -> Result<(), Diagnostic> {
+    if task.is_effect {
+        let env_reg = c.alloc_reg()?
+        let _ = c.emit(Inst { op: .Move, a: env_reg, b: 0, c: 0, imm: 0 })
+        let ci: u64 = 0
+        while ci < task.captures.len() {
+            let spec = match task.captures.get_cloned(ci) {
+                .Some(s) => s
+                .None => CaptureSpec { name_idx: 0, mutable: false }
+            }
+            let cap_reg = c.alloc_reg()?
+            let idx_reg = c.load_const(Value.Int { value: ci.to_i64() })?
+            let tmp = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .ArrGet, a: tmp, b: env_reg, c: idx_reg, imm: 0 })
+            let _ = c.emit(Inst { op: .Move, a: cap_reg, b: tmp, c: 0, imm: 0 })
+            c.locals.push(Binding {
+                name_idx: spec.name_idx
+                reg: cap_reg
+                mutable: spec.mutable
+            })
+            ci += 1
+        }
+        let res = compile_effect(mut c, ast, task.effect_idx)?
+        let _ = c.emit(Inst { op: .Ret, a: res, b: 0, c: 0, imm: 0 })
+        return .Ok(())
+    }
     let cb = match ast.callbacks.get_cloned(task.callback_idx.to_u64()) {
         .Some(node) => node
         .None => {
@@ -1633,7 +1946,7 @@ priv fn find_capture_assign_span(
     while i < len.to_u64() {
         match ast.stmts.get_view(start.to_u64() + i) {
             .Some(stmt) => match stmt.kind {
-                .Assign { name_idx, .. } | .AssignYield { name_idx, .. } => {
+                .Assign { name_idx, .. } => {
                     let j: u64 = 0
                     while j < captures.len() {
                         match captures.get_view(j) {
@@ -1645,6 +1958,36 @@ priv fn find_capture_assign_span(
                             .None => {}
                         }
                         j += 1
+                    }
+                }
+                .AssignYield { name_idx, effect } => {
+                    let j: u64 = 0
+                    while j < captures.len() {
+                        match captures.get_view(j) {
+                            .Some(spec) => {
+                                if spec.name_idx == name_idx {
+                                    return .Ok(.Some(stmt.span))
+                                }
+                            }
+                            .None => {}
+                        }
+                        j += 1
+                    }
+                    match find_capture_assign_in_effect(ast, effect, captures, depth + 1)? {
+                        .Some(sp) => return .Ok(.Some(sp))
+                        .None => {}
+                    }
+                }
+                .ConstDeclYield { effect, .. } | .LetDeclYield { effect, .. } => {
+                    match find_capture_assign_in_effect(ast, effect, captures, depth + 1)? {
+                        .Some(sp) => return .Ok(.Some(sp))
+                        .None => {}
+                    }
+                }
+                .Yield { effect } | .ReturnYield { effect } | .ReturnEffect { effect } => {
+                    match find_capture_assign_in_effect(ast, effect, captures, depth + 1)? {
+                        .Some(sp) => return .Ok(.Some(sp))
+                        .None => {}
                     }
                 }
                 .If { then_start, then_len, else_start, else_len, .. } => {
@@ -1688,6 +2031,84 @@ priv fn find_capture_assign_span(
         i += 1
     }
     .Ok(.None)
+}
+
+priv fn find_capture_assign_in_callback(
+    ast: ProgramAst,
+    cb_idx: u32,
+    captures: Vec<CaptureSpec>,
+    depth: u32,
+) -> Result<Option<Span>, Diagnostic> {
+    if depth > 64 {
+        return .Err(scan_depth_diag())
+    }
+    let cb = match ast.callbacks.get_cloned(cb_idx.to_u64()) {
+        .Some(c) => c
+        .None => return .Ok(.None)
+    }
+    if cb.body_kind == CallbackBodyKind.Block {
+        find_capture_assign_span(ast, cb.start, cb.len, captures, depth + 1)
+    } else if cb.effect_body {
+        find_capture_assign_in_effect(ast, cb.expr, captures, depth + 1)
+    } else {
+        .Ok(.None)
+    }
+}
+
+priv fn find_capture_assign_in_effect(
+    ast: ProgramAst,
+    effect_idx: u32,
+    captures: Vec<CaptureSpec>,
+    depth: u32,
+) -> Result<Option<Span>, Diagnostic> {
+    if depth > 64 {
+        return .Err(scan_depth_diag())
+    }
+    let e = match ast.effects.get_cloned(effect_idx.to_u64()) {
+        .Some(e) => e
+        .None => return .Ok(.None)
+    }
+    match e.kind {
+        .Gen => find_capture_assign_span(ast, e.start, e.len, captures, depth + 1),
+        .Map | .FlatMap | .AndThen | .CatchAll | .OrElse => {
+            match find_capture_assign_in_effect(ast, e.first_effect, captures, depth + 1)? {
+                .Some(sp) => return .Ok(.Some(sp))
+                .None => {}
+            }
+            match e.second_kind {
+                .Effect => find_capture_assign_in_effect(ast, e.second_idx, captures, depth + 1),
+                .Callback => find_capture_assign_in_callback(ast, e.second_idx, captures, depth + 1),
+                _ => .Ok(.None),
+            }
+        }
+        .All => {
+            let i: u64 = 0
+            while i < e.len.to_u64() {
+                let item = match ast.list_items.get_cloned(e.start.to_u64() + i) {
+                    .Some(v) => v
+                    .None => 0
+                }
+                match find_capture_assign_in_effect(ast, item, captures, depth + 1)? {
+                    .Some(sp) => return .Ok(.Some(sp))
+                    .None => {}
+                }
+                i += 1
+            }
+            .Ok(.None)
+        }
+        .ForEach => {
+            if e.second_kind == SecondKind.Callback {
+                find_capture_assign_in_callback(ast, e.second_idx, captures, depth + 1)
+            } else {
+                .Ok(.None)
+            }
+        }
+        .Succeed
+        | .Fail
+        | .ConsoleLog
+        | .ClockNow
+        | .ToolCall => .Ok(.None),
+    }
 }
 
 priv fn check_array_callback_captures(
@@ -1757,7 +2178,14 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
     while ti < c.lift_tasks.len() {
         let task = match c.lift_tasks.get_cloned(ti) {
             .Some(t) => t
-            .None => LiftTask { fn_id: 0, callback_idx: 0, captures: Vec.new() }
+            .None => LiftTask {
+                fn_id: 0
+                callback_idx: 0
+                effect_idx: 0
+                captures: Vec.new()
+                param_count: 1
+                is_effect: false
+            }
         }
         let entry_pc = c.code.len().to_u32()
         c.locals.truncate(0)
@@ -1777,7 +2205,7 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
             let meta = FuncMeta {
                 entry_pc
                 reg_count: c.max_reg
-                param_count: 3
+                param_count: task.param_count
                 max_handler_depth: c.max_handler_depth
             }
             let fview = std.Vec.view_of_mut(mut c.functions)
@@ -1864,6 +2292,8 @@ test "compile_m1 rejects an unbound local identifier with E_SYNTAX" {
         first_effect: 0
         second_kind: .None
         second_idx: 0
+        concurrency_expr: 0
+        has_concurrency: false
     })
     let entry = match effects.get_cloned(0) {
         .Some(e) => e
@@ -1878,6 +2308,8 @@ test "compile_m1 rejects an unbound local identifier with E_SYNTAX" {
             first_effect: 0
             second_kind: .None
             second_idx: 0
+            concurrency_expr: 0
+            has_concurrency: false
         }
     }
     let ast = ProgramAst {
@@ -1953,6 +2385,8 @@ test "compile_m1 rejects programs exceeding maximum register count" {
         first_effect: 0
         second_kind: .None
         second_idx: 0
+        concurrency_expr: 0
+        has_concurrency: false
     }
     let ast = ProgramAst {
         services: Vec.new()

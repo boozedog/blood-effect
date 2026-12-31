@@ -68,6 +68,67 @@ pub struct HandlerEntry {
     pub handler_depth: u32
 }
 
+@repr(u8)
+@derive(Copy, Eq)
+pub enum FiberState {
+    Runnable
+    WaitingTools
+    WaitingTimer
+    WaitingFiber
+    Done
+    Failed
+    Interrupted
+}
+
+@derive(Copy)
+struct AwaitGroup {
+    active: bool
+    parent: u32
+    jobs_arr: u32
+    job_count: u32
+    next_job: u32
+    concurrency: u32
+    results_arr: u32
+    handles_arr: u32
+    completed: u32
+    active_children: u32
+    waiting: bool
+    await_dst: u16
+    failed: bool
+    failure_payload: Value
+}
+
+@derive(Copy)
+struct JobSpec {
+    fn_id: u32
+    argc: u16
+    job_arr: u32
+}
+
+struct Fiber {
+    state: FiberState
+    fn_id: u32
+    parent: i64
+    children: Vec<u32>
+    regs: Vec<Value>
+    frames: Vec<Frame>
+    handlers: Vec<HandlerEntry>
+    array_ops: Vec<ArrayOpState>
+    pending_error: Option<Value>
+    frame_base: u32
+    pc: u32
+    pending_call_id: u64
+    pending_dst: u16
+    pending_tool_id: u32
+    pending_args: Value
+    await_group: i64
+    job_index: u32
+    result: Value
+    error_pending: bool
+    interrupted: bool
+    resume_failure: Option<Value>
+}
+
 /// Result of one `step` or `resume_tools` call. `logs` is the delta since the
 /// previous status return.
 pub enum VmStatus {
@@ -126,6 +187,7 @@ priv enum ArrayOpKind {
     Map
     Filter
     Find
+    ForEach
 }
 
 @derive(Copy)
@@ -176,10 +238,13 @@ pub struct Vm {
     pub logs: Vec<str>
     pub log_delta_start: u64
     pub next_call_id: u64
-    pub pending_call: Option<ToolRequest>
     pub state: VmState
     pub virtual_time_ms: u64
     pub service_kinds: Vec<u8>
+    fibers: Vec<Fiber>
+    groups: Vec<AwaitGroup>
+    pub live_fibers: u32
+    active_fiber: u32
 }
 
 priv enum OpFail {
@@ -298,10 +363,13 @@ pub fn Vm.new(program: Program) -> Vm {
         logs: Vec.new()
         log_delta_start: 0
         next_call_id: 1
-        pending_call: .None
         state: VmState.Ready
         virtual_time_ms: 0
         service_kinds
+        fibers: Vec.new()
+        groups: Vec.new()
+        live_fibers: 0
+        active_fiber: std.u32.MAX
     }
 }
 
@@ -1406,6 +1474,469 @@ priv fn finish_failed(mut vm: Vm, error: Value) -> VmStatus {
     VmStatus.Failed { error, logs: take_logs(mut vm) }
 }
 
+priv fn slice_done(value: Value) -> VmStatus {
+    VmStatus.Done { value, logs: Vec.new() }
+}
+
+priv fn slice_failed(error: Value) -> VmStatus {
+    VmStatus.Failed { error, logs: Vec.new() }
+}
+
+priv fn fiber_state_live(state: FiberState) -> bool {
+    match state {
+        .Runnable | .WaitingTools | .WaitingTimer | .WaitingFiber => true
+        _ => false
+    }
+}
+
+priv fn get_group(vm: Vm, gid: u32) -> Option<AwaitGroup> {
+    vm.groups.get_cloned(gid.to_u64())
+}
+
+priv fn set_group(mut vm: Vm, gid: u32, group: AwaitGroup) {
+    let i = gid.to_u64()
+    if i < vm.groups.len() {
+        let view = std.Vec.view_of_mut(mut vm.groups)
+        view[i] = group
+    }
+}
+
+priv fn deactivate_group(mut vm: Vm, gid: u32) {
+    match get_group(vm, gid) {
+        .Some(g) => {
+            let mut_g = g
+            mut_g.active = false
+            mut_g.waiting = false
+            set_group(mut vm, gid, mut_g)
+        }
+        .None => {}
+    }
+}
+
+priv fn alloc_group(mut vm: Vm, group: AwaitGroup) -> Result<u32, LimitKind> {
+    charge_memory(mut vm, 64u64)?
+    let i: u64 = 0
+    while i < vm.groups.len() {
+        let inactive = match vm.groups.get_cloned(i) {
+            .Some(g) => !g.active
+            .None => false
+        }
+        if inactive {
+            let view = std.Vec.view_of_mut(mut vm.groups)
+            view[i] = group
+            return .Ok(i.to_u32())
+        }
+        i += 1
+    }
+    let idx = vm.groups.len().to_u32()
+    vm.groups.push(group)
+    .Ok(idx)
+}
+
+priv fn parse_concurrency(v: Value) -> Result<u32, OpFail> {
+    match v {
+        .Int { value } => {
+            if value < 0 {
+                return .Err(OpFail.Type { message: "TypeError: concurrency must be a finite non-negative integer" })
+            }
+            let n = value.to_u64()
+            if n > std.u32.MAX.to_u64() {
+                .Ok(std.u32.MAX)
+            } else {
+                .Ok(n.to_u32())
+            }
+        }
+        .Float { value } => {
+            if std.f64.is_nan(value)
+                || std.f64.is_infinite(value)
+                || value < 0.0
+                || std.f64.trunc(value) != value
+            {
+                return .Err(OpFail.Type { message: "TypeError: concurrency must be a finite non-negative integer" })
+            }
+            if value > 4294967295.0 {
+                .Ok(std.u32.MAX)
+            } else {
+                .Ok(value.to_u64().to_u32())
+            }
+        }
+        _ => .Err(OpFail.Type { message: "TypeError: concurrency must be a finite non-negative integer" }),
+    }
+}
+
+priv fn read_job_spec(vm: Vm, jobs_arr: u32, job_idx: u32) -> Result<JobSpec, OpFail> {
+    let job_v = match vm.array_get(jobs_arr, job_idx.to_u64()) {
+        .Some(v) => v
+        .None => return .Err(OpFail.Type { message: "TypeError: missing FORK_ALL job" })
+    }
+    let job_arr = match job_v {
+        .Array { idx } => idx
+        _ => return .Err(OpFail.Type { message: "TypeError: FORK_ALL job must be an array" })
+    }
+    let job_len = match vm.array_len(job_arr) {
+        .Some(len) => len
+        .None => return .Err(OpFail.Type { message: "TypeError: invalid FORK_ALL job array" })
+    }
+    if job_len == 0 {
+        return .Err(OpFail.Type { message: "TypeError: FORK_ALL job is missing fn_id" })
+    }
+    let fn_v = match vm.array_get(job_arr, 0) {
+        .Some(v) => v
+        .None => return .Err(OpFail.Type { message: "TypeError: FORK_ALL job is missing fn_id" })
+    }
+    let fn_id = match fn_v {
+        .Int { value } => {
+            if value < 0 {
+                return .Err(OpFail.Type { message: "TypeError: FORK_ALL fn_id must be non-negative" })
+            }
+            value.to_u64()
+        }
+        _ => return .Err(OpFail.Type { message: "TypeError: FORK_ALL fn_id must be an integer" })
+    }
+    if fn_id >= vm.program.functions.len() {
+        return .Err(OpFail.Type { message: "TypeError: FORK_ALL fn_id out of bounds" })
+    }
+    let callee = match vm.program.functions.get_cloned(fn_id) {
+        .Some(f) => f
+        .None => return .Err(OpFail.Type { message: "TypeError: FORK_ALL fn_id out of bounds" })
+    }
+    let argc = job_len - 1
+    if argc > std.u16.MAX.to_u64() || argc.to_u16() != callee.param_count {
+        return .Err(OpFail.Type { message: "TypeError: FORK_ALL job argument count mismatch" })
+    }
+    .Ok(JobSpec { fn_id: fn_id.to_u32(), argc: argc.to_u16(), job_arr })
+}
+
+priv fn spawn_job(
+    mut vm: Vm,
+    parent: u32,
+    group_id: u32,
+    spec: JobSpec,
+    job_index: u32,
+) -> Result<u32, OpFail> {
+    if vm.live_fibers >= vm.limits.max_fibers {
+        return .Err(OpFail.Limit { kind: .Fibers })
+    }
+    let callee = match vm.program.functions.get_cloned(spec.fn_id.to_u64()) {
+        .Some(f) => f
+        .None => return .Err(OpFail.Type { message: "TypeError: FORK_ALL fn_id out of bounds" })
+    }
+    let reg_count = callee.reg_count.to_u64()
+    let handler_cap = handler_prealloc_capacity(vm)
+    let handler_cost = match try { handler_cap.checked_mul(12u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+    }
+    let cost = match try { reg_count.checked_mul(mem_size_of_value())? } {
+        .Ok(v) => match try { v.checked_add(64u64)? } {
+            .Ok(v) => match try { v.checked_add(handler_cost)? } {
+                .Ok(v) => v
+                .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+            }
+            .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+        }
+        .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+    }
+    match charge_memory(mut vm, cost) {
+        .Ok(_) => {}
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    let regs: Vec<Value> = Vec.with_capacity(reg_count)
+    let ri: u64 = 0
+    while ri < reg_count {
+        regs.push(Value.Unit)
+        ri += 1
+    }
+    let ai: u16 = 0
+    while ai < spec.argc {
+        let arg = match vm.array_get(spec.job_arr, 1u64 + ai.to_u64()) {
+            .Some(v) => v
+            .None => Value.Unit
+        }
+        let rview = std.Vec.view_of_mut(mut regs)
+        if ai.to_u64() < rview.len() {
+            rview[ai.to_u64()] = arg
+        }
+        ai += 1
+    }
+    let handlers: Vec<HandlerEntry> = Vec.with_capacity(handler_cap)
+    let frames: Vec<Frame> = Vec.with_capacity(1)
+    frames.push(Frame {
+        fn_id: spec.fn_id
+        ret_pc: 0
+        ret_dst: 0
+        base: 0
+        reg_count: callee.reg_count
+        handler_base: 0
+        sync_cb: false
+    })
+    if vm.fibers.len() >= std.u32.MAX.to_u64() {
+        return .Err(OpFail.Limit { kind: .Memory })
+    }
+    let idx = vm.fibers.len().to_u32()
+    vm.fibers.push(Fiber {
+        state: .Runnable
+        fn_id: spec.fn_id
+        parent: parent.to_i64()
+        children: Vec.new()
+        regs
+        frames
+        handlers
+        array_ops: Vec.new()
+        pending_error: .None
+        frame_base: 0
+        pc: callee.entry_pc
+        pending_call_id: 0
+        pending_dst: 0
+        pending_tool_id: 0
+        pending_args: Value.Unit
+        await_group: -1
+        job_index
+        result: Value.Unit
+        error_pending: false
+        interrupted: false
+        resume_failure: .None
+    })
+    vm.live_fibers += 1
+    {
+        let fview = std.Vec.view_of_mut(mut vm.fibers)
+        let pi = parent.to_u64()
+        if pi < fview.len() {
+            fview[pi].children.push(idx)
+        }
+    }
+    let handles_arr = match get_group(vm, group_id) {
+        .Some(g) => g.handles_arr
+        .None => 0
+    }
+    vm.array_set_inbounds(handles_arr, job_index, Value.Fiber { idx })
+    match get_group(vm, group_id) {
+        .Some(g) => {
+            let mut_g = g
+            mut_g.next_job = job_index + 1
+            if mut_g.active_children < std.u32.MAX {
+                mut_g.active_children += 1
+            }
+            set_group(mut vm, group_id, mut_g)
+        }
+        .None => {}
+    }
+    .Ok(idx)
+}
+
+priv fn validate_jobs(vm: Vm, jobs_arr: u32, job_count: u32) -> Result<(), OpFail> {
+    let i: u32 = 0
+    while i < job_count {
+        match read_job_spec(vm, jobs_arr, i) {
+            .Ok(_) => {}
+            .Err(failure) => return .Err(failure)
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+priv fn spawn_initial_jobs(
+    mut vm: Vm,
+    parent: u32,
+    group_id: u32,
+    jobs_arr: u32,
+    count: u32,
+) -> Result<(), OpFail> {
+    let i: u32 = 0
+    while i < count {
+        let spec = match read_job_spec(vm, jobs_arr, i) {
+            .Ok(s) => s
+            .Err(failure) => return .Err(failure)
+        }
+        match spawn_job(mut vm, parent, group_id, spec, i) {
+            .Ok(_) => {}
+            .Err(failure) => return .Err(failure)
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+priv fn interrupt_fiber(mut vm: Vm, idx: u32) {
+    let i = idx.to_u64()
+    if i >= vm.fibers.len() {
+        return
+    }
+    let state = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[i].state
+    }
+    if !fiber_state_live(state) {
+        return
+    }
+    let kids = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[i].children.clone()
+    }
+    let k = kids.len()
+    while k > 0 {
+        let kid = match kids.get_cloned(k - 1) {
+            .Some(v) => v
+            .None => std.u32.MAX
+        }
+        if kid != std.u32.MAX {
+            interrupt_fiber(mut vm, kid)
+        }
+        k -= 1
+    }
+    let ag = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[i].await_group
+    }
+    if idx == vm.active_fiber {
+        vm.regs.clear()
+        vm.frames.clear()
+        vm.handlers.clear()
+        vm.array_ops.clear()
+        vm.pending_error = .None
+        vm.frame_base = 0
+        vm.pc = 0
+        vm.active_fiber = std.u32.MAX
+    }
+    {
+        let fview = std.Vec.view_of_mut(mut vm.fibers)
+        fview[i].state = .Interrupted
+        fview[i].interrupted = true
+        fview[i].pending_call_id = 0
+        fview[i].pending_dst = 0
+        fview[i].pending_tool_id = 0
+        fview[i].pending_args = Value.Unit
+        fview[i].resume_failure = .None
+        fview[i].pending_error = .None
+        fview[i].regs.clear()
+        fview[i].frames.clear()
+        fview[i].handlers.clear()
+        fview[i].array_ops.clear()
+        fview[i].await_group = -1
+    }
+    if ag >= 0 {
+        deactivate_group(mut vm, ag.to_u32())
+    }
+    if vm.live_fibers > 0 {
+        vm.live_fibers -= 1
+    }
+}
+
+/// Clears pending tool call metadata on every fiber (used on terminal errors).
+pub fn Vm.clear_pending_calls(mut vm: Vm) {
+    let i: u64 = 0
+    while i < vm.fibers.len() {
+        let view = std.Vec.view_of_mut(mut vm.fibers)
+        view[i].pending_call_id = 0
+        view[i].pending_dst = 0
+        view[i].pending_tool_id = 0
+        view[i].pending_args = Value.Unit
+        i += 1
+    }
+}
+
+/// Returns all pending tool call ids in ascending order.
+pub fn Vm.pending_call_ids(vm: Vm) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < vm.fibers.len() {
+        let fview = std.Vec.view_of(vm.fibers)
+        if fview[i].state == FiberState.WaitingTools && fview[i].pending_call_id != 0 {
+            ids.push(fview[i].pending_call_id)
+        }
+        i += 1
+    }
+    let j: u64 = 1
+    while j < ids.len() {
+        let cur = match ids.get_cloned(j) {
+            .Some(v) => v
+            .None => 0
+        }
+        let k = j
+        while k > 0 {
+            let prev = match ids.get_cloned(k - 1) {
+                .Some(v) => v
+                .None => 0
+            }
+            if prev > cur {
+                let view = std.Vec.view_of_mut(mut ids)
+                view[k] = prev
+                view[k - 1] = cur
+                k -= 1
+            } else {
+                k = 0
+            }
+        }
+        j += 1
+    }
+    ids
+}
+
+priv fn fiber_write_reg(mut vm: Vm, fiber_idx: u32, base: u32, idx: u16, value: Value) {
+    let fi = fiber_idx.to_u64()
+    let at = base.to_u64() + idx.to_u64()
+    let fview = std.Vec.view_of_mut(mut vm.fibers)
+    if fi < fview.len() {
+        let rlen = fview[fi].regs.len()
+        if at < rlen {
+            let rview = std.Vec.view_of_mut(mut fview[fi].regs)
+            rview[at] = value
+        }
+    }
+}
+
+priv fn fiber_store_active(mut vm: Vm, idx: u32) {
+    let i = idx.to_u64()
+    if i >= vm.fibers.len() {
+        return
+    }
+    let fview = std.Vec.view_of_mut(mut vm.fibers)
+    std.mem.swap(mut vm.regs, mut fview[i].regs)
+    std.mem.swap(mut vm.frames, mut fview[i].frames)
+    std.mem.swap(mut vm.handlers, mut fview[i].handlers)
+    std.mem.swap(mut vm.array_ops, mut fview[i].array_ops)
+    std.mem.swap(mut vm.pending_error, mut fview[i].pending_error)
+    fview[i].frame_base = vm.frame_base
+    fview[i].pc = vm.pc
+}
+
+priv fn fiber_load_active(mut vm: Vm, idx: u32) {
+    let i = idx.to_u64()
+    if i >= vm.fibers.len() {
+        return
+    }
+    let fb: u32 = 0
+    let p: u32 = 0
+    {
+        let fview = std.Vec.view_of(vm.fibers)
+        fb = fview[i].frame_base
+        p = fview[i].pc
+    }
+    {
+        let fview = std.Vec.view_of_mut(mut vm.fibers)
+        std.mem.swap(mut vm.regs, mut fview[i].regs)
+        std.mem.swap(mut vm.frames, mut fview[i].frames)
+        std.mem.swap(mut vm.handlers, mut fview[i].handlers)
+        std.mem.swap(mut vm.array_ops, mut fview[i].array_ops)
+        std.mem.swap(mut vm.pending_error, mut fview[i].pending_error)
+    }
+    vm.frame_base = fb
+    vm.pc = p
+    vm.active_fiber = idx
+}
+
+priv fn discard_active_state(mut vm: Vm) {
+    vm.regs.clear()
+    vm.frames.clear()
+    vm.handlers.clear()
+    vm.array_ops.clear()
+    vm.pending_error = .None
+    vm.frame_base = 0
+    vm.pc = 0
+    vm.active_fiber = std.u32.MAX
+}
+
 priv fn zero_regs(mut vm: Vm, base: u32, count: u16) {
     let i: u16 = 0
     while i < count {
@@ -1508,15 +2039,20 @@ priv fn object_get_name(vm: Vm, idx: u32, name: str) -> Option<Value> {
     .None
 }
 
-priv fn eval_arr_len(mut vm: Vm, v: Value, strict_array: bool) -> Result<Value, OpFail> {
+priv fn eval_arr_len(mut vm: Vm, v: Value, mode: u32) -> Result<Value, OpFail> {
     let _ = vm
-    if strict_array {
+    if mode != 0 {
+        let message = if mode == 2 {
+            "TypeError: Effect.forEach requires an array"
+        } else {
+            "TypeError: for..of requires an array"
+        }
         return match v {
             .Array { idx } => match vm.array_len(idx) {
                 .Some(len) => .Ok(Value.Int { value: len.to_i64() })
                 .None => .Err(OpFail.Type { message: "TypeError: invalid array handle" })
             }
-            _ => .Err(OpFail.Type { message: "TypeError: for..of requires an array" })
+            _ => .Err(OpFail.Type { message })
         }
     }
     match v {
@@ -1862,12 +2398,28 @@ priv enum RouteOutcome {
     Stop { status: VmStatus }
 }
 
+priv fn has_sync_array_callback(vm: Vm) -> bool {
+    let i: u64 = 0
+    while i < vm.array_ops.len() {
+        match vm.array_ops.get_cloned(i) {
+            .Some(st) => {
+                if st.kind != ArrayOpKind.ForEach {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    false
+}
+
 priv fn route_failure_outcome(mut vm: Vm, failure: OpFail, pc: u32) -> RouteOutcome {
     match route_op_fail(mut vm, failure) {
         .Handler { target } => .Continue { target }
         .Failed { error } => {
             vm.pc = pc
-            .Stop { status: finish_failed(mut vm, error) }
+            .Stop { status: slice_failed(error) }
         }
         .Limit { kind } => {
             vm.pc = pc
@@ -1881,7 +2433,7 @@ priv fn route_message_outcome(mut vm: Vm, message: str, pc: u32) -> RouteOutcome
         .Handler { target } => .Continue { target }
         .Failed { error } => {
             vm.pc = pc
-            .Stop { status: finish_failed(mut vm, error) }
+            .Stop { status: slice_failed(error) }
         }
         .Limit { kind } => {
             vm.pc = pc
@@ -1936,7 +2488,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             .Handler { target } => continue(target),
                             .Failed { error } => {
                                 vm.pc = pc
-                                return finish_failed(mut vm, error)
+                                return slice_failed(error)
                             }
                             .Limit { kind } => {
                                 vm.pc = pc
@@ -1958,7 +2510,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             .Handler { target } => continue(target),
                             .Failed { error } => {
                                 vm.pc = pc
-                                return finish_failed(mut vm, error)
+                                return slice_failed(error)
                             }
                             .Limit { kind } => {
                                 vm.pc = pc
@@ -1990,7 +2542,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         .Handler { target } => continue(target),
                         .Failed { error } => {
                             vm.pc = pc
-                            return finish_failed(mut vm, error)
+                            return slice_failed(error)
                         }
                         .Limit { kind } => {
                             vm.pc = pc
@@ -2004,7 +2556,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         .Handler { target } => continue(target),
                         .Failed { error } => {
                             vm.pc = pc
-                            return finish_failed(mut vm, error)
+                            return slice_failed(error)
                         }
                         .Limit { kind } => {
                             vm.pc = pc
@@ -2017,7 +2569,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         .Handler { target } => continue(target),
                         .Failed { error } => {
                             vm.pc = pc
-                            return finish_failed(mut vm, error)
+                            return slice_failed(error)
                         }
                         .Limit { kind } => {
                             vm.pc = pc
@@ -2045,12 +2597,13 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 } else {
                     0
                 }
-                let next_mem = vm.memory_bytes + extra
-                if next_mem > vm.limits.max_memory_bytes {
-                    vm.pc = pc
-                    return limit_status(mut vm, .Memory)
+                match charge_memory(mut vm, extra) {
+                    .Ok(_) => {}
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
                 }
-                vm.memory_bytes = next_mem
                 let spare = if need_end > vm.regs.len() {
                     need_end - vm.regs.len()
                 } else {
@@ -2089,7 +2642,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 let depth = vm.frames.len()
                 if depth <= 1 {
                     vm.pc = pc
-                    return finish_done(mut vm, value)
+                    return slice_done(value)
                 }
                 let callee_frame = match vm.frames.get_cloned(depth - 2) {
                     .Some(f) => f
@@ -2097,7 +2650,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         .Handler { target } => continue(target),
                         .Failed { error } => {
                             vm.pc = pc
-                            return finish_failed(mut vm, error)
+                            return slice_failed(error)
                         }
                         .Limit { kind } => {
                             vm.pc = pc
@@ -2122,7 +2675,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             .Handler { target } => continue(target),
                             .Failed { error } => {
                                 vm.pc = pc
-                                return finish_failed(mut vm, error)
+                                return slice_failed(error)
                             }
                             .Limit { kind } => {
                                 vm.pc = pc
@@ -2195,6 +2748,13 @@ priv fn run(mut vm: Vm) -> VmStatus {
                                 mut_result = Value.Unit
                             }
                         }
+                        .ForEach => {
+                            vm.array_set_inbounds(state.result_idx, cur_index, value)
+                            if next_index >= state.arr_len {
+                                mut_finish = true
+                                mut_result = Value.Array { idx: state.result_idx }
+                            }
+                        }
                     }
                     if mut_finish {
                         vm.array_ops.truncate(nops - 1)
@@ -2243,7 +2803,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                                 .Handler { target } => continue(target),
                                 .Failed { error } => {
                                     vm.pc = pc
-                                    return finish_failed(mut vm, error)
+                                    return slice_failed(error)
                                 }
                                 .Limit { kind } => {
                                     vm.pc = pc
@@ -2260,7 +2820,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
             .Succeed => {
                 let value = read_reg(vm, base, inst.a)
                 vm.pc = pc
-                return finish_done(mut vm, value)
+                return slice_done(value)
             }
             .Fail => {
                 let value = read_reg(vm, base, inst.a)
@@ -2268,7 +2828,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     .Some(target) => continue(target),
                     .None => {
                         vm.pc = pc
-                        return finish_failed(mut vm, value)
+                        return slice_failed(value)
                     }
                 }
             }
@@ -2344,7 +2904,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     .Handler { target } => continue(target),
                     .Failed { error } => {
                         vm.pc = pc
-                        return finish_failed(mut vm, error)
+                        return slice_failed(error)
                     }
                     .Limit { kind } => {
                         vm.pc = pc
@@ -2353,12 +2913,12 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 }
             }
             .CallTool => {
-                if !vm.array_ops.is_empty() {
+                if has_sync_array_callback(vm) {
                     match route_runtime_message(mut vm, "TypeError: tool calls are not allowed in synchronous array callbacks") {
                         .Handler { target } => continue(target),
                         .Failed { error } => {
                             vm.pc = pc
-                            return finish_failed(mut vm, error)
+                            return slice_failed(error)
                         }
                         .Limit { kind } => {
                             vm.pc = pc
@@ -2370,13 +2930,13 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     vm.pc = pc
                     return limit_status(mut vm, .ToolCalls)
                 }
-                let pending_cost = 32
-                let next_mem = vm.memory_bytes + pending_cost
-                if next_mem > vm.limits.max_memory_bytes {
-                    vm.pc = pc
-                    return limit_status(mut vm, .Memory)
+                match charge_memory(mut vm, 32u64) {
+                    .Ok(_) => {}
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
                 }
-                vm.memory_bytes = next_mem
                 vm.tool_calls_used += 1
                 let call_id = vm.next_call_id
                 vm.next_call_id += 1
@@ -2385,22 +2945,232 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 } else {
                     Value.Unit
                 }
-                let tool_name = match vm.program.tools.get_cloned(inst.imm.to_u64()) {
-                    .Some(t) => t
-                    .None => ""
+                let af = vm.active_fiber.to_u64()
+                {
+                    let fview = std.Vec.view_of_mut(mut vm.fibers)
+                    if af < fview.len() {
+                        fview[af].state = FiberState.WaitingTools
+                        fview[af].pending_call_id = call_id
+                        fview[af].pending_dst = inst.a
+                        fview[af].pending_tool_id = inst.imm
+                        fview[af].pending_args = args
+                    }
                 }
-                let request = ToolRequest {
-                    call_id
-                    tool_id: inst.imm
-                    tool: tool_name
-                    args
-                }
-                vm.pending_call = .Some(request.clone())
-                vm.state = VmState.NeedTools
                 vm.pc = pc
-                let batch: Vec<ToolRequest> = Vec.new()
-                batch.push(request)
-                return VmStatus.NeedTools { batch, logs: take_logs(mut vm) }
+                return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
+            }
+            .ForkAll => {
+                let af_current = vm.active_fiber.to_u64()
+                let already_awaiting = {
+                    let fview = std.Vec.view_of(vm.fibers)
+                    if af_current < fview.len() {
+                        fview[af_current].await_group >= 0
+                    } else {
+                        false
+                    }
+                }
+                if already_awaiting {
+                    match route_message_outcome(mut vm, "TypeError: FORK_ALL while already awaiting a group", pc) {
+                        .Continue { target } => continue(target),
+                        .Stop { status } => return status,
+                    }
+                }
+                if has_sync_array_callback(vm) {
+                    match route_message_outcome(mut vm, "TypeError: fork is not allowed in synchronous array callbacks", pc) {
+                        .Continue { target } => continue(target),
+                        .Stop { status } => return status,
+                    }
+                }
+                let jobs_v = read_reg(vm, base, inst.b)
+                let conc_v = read_reg(vm, base, inst.c)
+                let concurrency = match parse_concurrency(conc_v) {
+                    .Ok(c) => c
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let jobs_arr = match jobs_v {
+                    .Array { idx } => idx
+                    _ => match route_message_outcome(mut vm, "TypeError: FORK_ALL requires a jobs array", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let job_count = match vm.array_len(jobs_arr) {
+                    .Some(len) => len
+                    .None => match route_message_outcome(mut vm, "TypeError: invalid jobs array handle", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                match validate_jobs(vm, jobs_arr, job_count) {
+                    .Ok(_) => {}
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let results_arr = match vm.array_alloc(job_count) {
+                    .Ok(idx) => idx
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                let handles_arr = match vm.array_alloc(job_count) {
+                    .Ok(idx) => idx
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                let group_id = match alloc_group(mut vm, AwaitGroup {
+                    active: true
+                    parent: vm.active_fiber
+                    jobs_arr
+                    job_count
+                    next_job: 0
+                    concurrency
+                    results_arr
+                    handles_arr
+                    completed: 0
+                    active_children: 0
+                    waiting: false
+                    await_dst: 0
+                    failed: false
+                    failure_payload: Value.Unit
+                }) {
+                    .Ok(id) => id
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                let parent_idx = vm.active_fiber
+                let af = parent_idx.to_u64()
+                {
+                    let fview = std.Vec.view_of_mut(mut vm.fibers)
+                    if af < fview.len() {
+                        fview[af].await_group = group_id.to_i64()
+                    }
+                }
+                write_reg(mut vm, base, inst.a, Value.Array { idx: handles_arr })
+                let initial_count: u32 = if concurrency == 0 {
+                    job_count
+                } else {
+                    std.num.min(concurrency, job_count)
+                }
+                match spawn_initial_jobs(
+                    mut vm,
+                    parent_idx,
+                    group_id,
+                    jobs_arr,
+                    initial_count,
+                ) {
+                    .Ok(_) => {}
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                continue(pc + 1)
+            }
+            .AwaitAll => {
+                let af = vm.active_fiber.to_u64()
+                let group_id: i64 = {
+                    let fview = std.Vec.view_of(vm.fibers)
+                    if af < fview.len() {
+                        fview[af].await_group
+                    } else {
+                        -1
+                    }
+                }
+                if group_id < 0 {
+                    match route_runtime_message(mut vm, "TypeError: AWAIT_ALL without FORK_ALL") {
+                        .Handler { target } => continue(target)
+                        .Failed { error } => {
+                            vm.pc = pc
+                            return slice_failed(error)
+                        }
+                        .Limit { kind } => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
+                }
+                let gid = group_id.to_u32()
+                let group = match get_group(vm, gid) {
+                    .Some(g) => g
+                    .None => match route_runtime_message(mut vm, "TypeError: invalid AWAIT_ALL group") {
+                        .Handler { target } => continue(target)
+                        .Failed { error } => {
+                            vm.pc = pc
+                            return slice_failed(error)
+                        }
+                        .Limit { kind } => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
+                }
+                if !group.active {
+                    match route_runtime_message(mut vm, "TypeError: AWAIT_ALL group is not active") {
+                        .Handler { target } => continue(target)
+                        .Failed { error } => {
+                            vm.pc = pc
+                            return slice_failed(error)
+                        }
+                        .Limit { kind } => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
+                }
+                let handles_v = read_reg(vm, base, inst.b)
+                let handles_match = match handles_v {
+                    .Array { idx } => idx == group.handles_arr
+                    _ => false
+                }
+                if !handles_match {
+                    match route_runtime_message(mut vm, "TypeError: AWAIT_ALL handles mismatch") {
+                        .Handler { target } => continue(target)
+                        .Failed { error } => {
+                            vm.pc = pc
+                            return slice_failed(error)
+                        }
+                        .Limit { kind } => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
+                    }
+                }
+                if group.completed >= group.job_count {
+                    write_reg(mut vm, base, inst.a, Value.Array { idx: group.results_arr })
+                    deactivate_group(mut vm, gid)
+                    {
+                        let fview = std.Vec.view_of_mut(mut vm.fibers)
+                        if af < fview.len() {
+                            fview[af].await_group = -1
+                        }
+                    }
+                    continue(pc + 1)
+                }
+                {
+                    let gview = std.Vec.view_of_mut(mut vm.groups)
+                    if gid.to_u64() < gview.len() {
+                        gview[gid.to_u64()].waiting = true
+                        gview[gid.to_u64()].await_dst = inst.a
+                    }
+                }
+                {
+                    let fview = std.Vec.view_of_mut(mut vm.fibers)
+                    if af < fview.len() {
+                        fview[af].state = FiberState.WaitingFiber
+                    }
+                }
+                vm.pc = pc + 1
+                return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
             }
             .PushHandler => {
                 let cap = handler_prealloc_capacity(vm)
@@ -2457,6 +3227,35 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                 }
             }
+            .ArrAlloc => {
+                let len_v = read_reg(vm, base, inst.b)
+                let len: u32 = match len_v {
+                    .Int { value } => {
+                        if value < 0 || value.to_u64() > std.u32.MAX.to_u64() {
+                            match route_message_outcome(mut vm, "TypeError: array length must be a non-negative integer", pc) {
+                                .Continue { target } => continue(target),
+                                .Stop { status } => return status,
+                            }
+                        } else {
+                            value.to_u32()
+                        }
+                    }
+                    _ => match route_message_outcome(mut vm, "TypeError: array length must be a non-negative integer", pc) {
+                        .Continue { target } => continue(target),
+                        .Stop { status } => return status,
+                    },
+                }
+                match vm.array_alloc(len) {
+                    .Ok(idx) => {
+                        write_reg(mut vm, base, inst.a, Value.Array { idx })
+                        continue(pc + 1)
+                    }
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+            }
             .ObjNew => {
                 match vm.object_new() {
                     .Ok(idx) => {
@@ -2471,7 +3270,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
             }
             .ArrLen => {
                 let v = read_reg(vm, base, inst.b)
-                match eval_arr_len(mut vm, v, inst.imm == 1) {
+                match eval_arr_len(mut vm, v, inst.imm) {
                     .Ok(result) => {
                         write_reg(mut vm, base, inst.a, result)
                         continue(pc + 1)
@@ -2587,6 +3386,73 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
                         .Continue { target } => continue(target),
                         .Stop { status } => return status,
+                    }
+                }
+            }
+            .ForEach => {
+                let arr_v = read_reg(vm, base, inst.b)
+                let env_v = read_reg(vm, base, inst.c)
+                let arr_idx = match arr_v {
+                    .Array { idx } => idx
+                    _ => match route_message_outcome(mut vm, "TypeError: FOR_EACH requires an array", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let arr_len = match vm.array_len(arr_idx) {
+                    .Some(len) => len
+                    .None => match route_message_outcome(mut vm, "TypeError: invalid array handle", pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
+                }
+                let result_idx = match vm.array_alloc(arr_len) {
+                    .Ok(i) => i
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                if arr_len == 0 {
+                    write_reg(mut vm, base, inst.a, Value.Array { idx: result_idx })
+                    continue(pc + 1)
+                }
+                let state = ArrayOpState {
+                    kind: .ForEach
+                    arr_idx
+                    arr_len
+                    next_index: 0
+                    result_idx
+                    env: env_v
+                    fn_id: inst.imm
+                    found_val: Value.Unit
+                    frame_depth: 0
+                    ret_pc: pc + 1
+                    ret_dst: inst.a
+                }
+                vm.array_ops.push(state)
+                let first_item = match vm.array_get(arr_idx, 0) {
+                    .Some(v) => v
+                    .None => Value.Unit
+                }
+                match push_sync_callback_frame(mut vm, inst.imm, first_item, 0, env_v, pc + 1, inst.a) {
+                    .Ok(entry_pc) => {
+                        let nops = vm.array_ops.len()
+                        if nops > 0 {
+                            let view = std.Vec.view_of_mut(mut vm.array_ops)
+                            view[nops - 1].frame_depth = vm.frames.len().to_u32()
+                        }
+                        continue(entry_pc)
+                    }
+                    .Err(failure) => {
+                        let nops = vm.array_ops.len()
+                        if nops > 0 {
+                            vm.array_ops.truncate(nops - 1)
+                        }
+                        match route_failure_outcome(mut vm, failure, pc) {
+                            .Continue { target } => continue(target)
+                            .Stop { status } => return status
+                        }
                     }
                 }
             }
@@ -2786,10 +3652,475 @@ priv fn run(mut vm: Vm) -> VmStatus {
             }
             .Halt => {
                 vm.pc = pc
-                return finish_done(mut vm, Value.Unit)
+                return slice_done(Value.Unit)
             }
         }
     }
+}
+
+priv fn find_runnable(vm: Vm) -> Option<u32> {
+    let i: u64 = 0
+    let found = Option<u32>.None
+    while i < vm.fibers.len() {
+        let fview = std.Vec.view_of(vm.fibers)
+        if fview[i].state == FiberState.Runnable {
+            return .Some(i.to_u32())
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn find_pending_fiber(vm: Vm, call_id: u64) -> Option<u32> {
+    let i: u64 = 0
+    while i < vm.fibers.len() {
+        let fview = std.Vec.view_of(vm.fibers)
+        if fview[i].state == FiberState.WaitingTools && fview[i].pending_call_id == call_id {
+            return .Some(i.to_u32())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn handle_child_failed_group(mut vm: Vm, child_idx: u32, payload: Value) {
+    let ci = child_idx.to_u64()
+    if ci >= vm.fibers.len() {
+        return
+    }
+    let parent_i64 = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[ci].parent
+    }
+    if parent_i64 < 0 {
+        return
+    }
+    let parent = parent_i64.to_u32()
+    let pi = parent.to_u64()
+    if pi >= vm.fibers.len() {
+        return
+    }
+    let parent_state = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[pi].state
+    }
+    if !fiber_state_live(parent_state) {
+        return
+    }
+    let gid_i64 = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[pi].await_group
+    }
+    if gid_i64 < 0 {
+        return
+    }
+    let gid = gid_i64.to_u32()
+    let group = match get_group(vm, gid) {
+        .Some(g) => g
+        .None => return
+    }
+    if !group.active || group.failed {
+        return
+    }
+    let mut_g = group
+    mut_g.failed = true
+    mut_g.failure_payload = payload
+    set_group(mut vm, gid, mut_g)
+    let kids = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[pi].children.clone()
+    }
+    let k = kids.len()
+    while k > 0 {
+        let kid = match kids.get_cloned(k - 1) {
+            .Some(v) => v
+            .None => std.u32.MAX
+        }
+        if kid != std.u32.MAX && kid != child_idx {
+            interrupt_fiber(mut vm, kid)
+        }
+        k -= 1
+    }
+    {
+        let fview = std.Vec.view_of_mut(mut vm.fibers)
+        if pi < fview.len() {
+            if fview[pi].state == FiberState.WaitingTools {
+                fview[pi].pending_call_id = 0
+                fview[pi].pending_dst = 0
+                fview[pi].pending_tool_id = 0
+                fview[pi].pending_args = Value.Unit
+            }
+            fview[pi].state = FiberState.Runnable
+            fview[pi].await_group = -1
+            fview[pi].resume_failure = .Some(payload)
+        }
+    }
+    deactivate_group(mut vm, gid)
+}
+
+priv fn handle_child_done(
+    mut vm: Vm,
+    child_idx: u32,
+    value: Value,
+) -> Result<(), VmStatus> {
+    let ci = child_idx.to_u64()
+    if ci >= vm.fibers.len() {
+        discard_active_state(mut vm)
+        return .Ok(())
+    }
+    let job_index = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[ci].job_index
+    }
+    {
+        let fview = std.Vec.view_of_mut(mut vm.fibers)
+        fview[ci].state = FiberState.Done
+        fview[ci].result = value
+        fview[ci].error_pending = false
+    }
+    if vm.live_fibers > 0 {
+        vm.live_fibers -= 1
+    }
+    discard_active_state(mut vm)
+    let parent_i64 = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[ci].parent
+    }
+    if parent_i64 < 0 {
+        return .Ok(())
+    }
+    let parent = parent_i64.to_u32()
+    let pi = parent.to_u64()
+    if pi >= vm.fibers.len() {
+        return .Ok(())
+    }
+    let gid_i64 = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[pi].await_group
+    }
+    if gid_i64 < 0 {
+        return .Ok(())
+    }
+    let gid = gid_i64.to_u32()
+    let group = match get_group(vm, gid) {
+        .Some(g) => g
+        .None => return .Ok(())
+    }
+    if !group.active || group.failed {
+        return .Ok(())
+    }
+    vm.array_set_inbounds(group.results_arr, job_index, value)
+    let mut_g = group
+    if mut_g.completed < std.u32.MAX {
+        mut_g.completed += 1
+    }
+    if mut_g.active_children > 0 {
+        mut_g.active_children -= 1
+    }
+    set_group(mut vm, gid, mut_g)
+    let keep_spawning = true
+    while keep_spawning {
+        match get_group(vm, gid) {
+            .None => {
+                keep_spawning = false
+            }
+            .Some(g) => {
+                if !g.active || g.failed || g.next_job >= g.job_count {
+                    keep_spawning = false
+                } else if g.concurrency != 0 && g.active_children >= g.concurrency {
+                    keep_spawning = false
+                } else {
+                    match read_job_spec(vm, g.jobs_arr, g.next_job) {
+                        .Err(failure) => match failure {
+                            .Type { message } => {
+                                let err = match make_runtime_error(mut vm, message) {
+                                    .Ok(v) => v
+                                    .Err(kind) => return .Err(limit_status(mut vm, kind))
+                                }
+                                return .Err(finish_failed(mut vm, err))
+                            }
+                            .Limit { kind } => return .Err(limit_status(mut vm, kind)),
+                        }
+                        .Ok(spec) => {
+                            match spawn_job(mut vm, parent, gid, spec, g.next_job) {
+                                .Ok(_) => {}
+                                .Err(failure) => match failure {
+                                    .Type { message } => {
+                                        let err = match make_runtime_error(mut vm, message) {
+                                            .Ok(v) => v
+                                            .Err(kind) => return .Err(limit_status(mut vm, kind))
+                                        }
+                                        return .Err(finish_failed(mut vm, err))
+                                    }
+                                    .Limit { kind } => return .Err(limit_status(mut vm, kind)),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let final_g = match get_group(vm, gid) {
+        .Some(g) => g
+        .None => return .Ok(())
+    }
+    if final_g.active && !final_g.failed && final_g.waiting && final_g.completed >= final_g.job_count {
+        let parent_base = {
+            let fview = std.Vec.view_of(vm.fibers)
+            fview[pi].frame_base
+        }
+        fiber_write_reg(
+            mut vm,
+            parent,
+            parent_base,
+            final_g.await_dst,
+            Value.Array { idx: final_g.results_arr },
+        )
+        {
+            let fview = std.Vec.view_of_mut(mut vm.fibers)
+            if pi < fview.len() {
+                fview[pi].state = FiberState.Runnable
+                fview[pi].await_group = -1
+            }
+        }
+        deactivate_group(mut vm, gid)
+    }
+    .Ok(())
+}
+
+priv fn finish_active_failure(
+    mut vm: Vm,
+    idx: u32,
+    payload: Value,
+) -> Option<VmStatus> {
+    if idx == 0 {
+        let n = vm.fibers.len()
+        let i = n
+        while i > 1 {
+            interrupt_fiber(mut vm, (i - 1).to_u32())
+            i -= 1
+        }
+        {
+            let fview = std.Vec.view_of_mut(mut vm.fibers)
+            if fview.len() > 0 {
+                fview[0].state = FiberState.Failed
+                fview[0].result = payload
+                fview[0].error_pending = true
+            }
+        }
+        vm.live_fibers = 0
+        return .Some(finish_failed(mut vm, payload))
+    }
+    let ci = idx.to_u64()
+    let own_kids = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[ci].children.clone()
+    }
+    let own_gid = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[ci].await_group
+    }
+    if ci < vm.fibers.len() {
+        let fview = std.Vec.view_of_mut(mut vm.fibers)
+        fview[ci].state = FiberState.Failed
+        fview[ci].result = payload
+        fview[ci].error_pending = true
+        fview[ci].pending_call_id = 0
+        fview[ci].pending_args = Value.Unit
+    }
+    if vm.live_fibers > 0 {
+        vm.live_fibers -= 1
+    }
+    let k = own_kids.len()
+    while k > 0 {
+        let kid = match own_kids.get_cloned(k - 1) {
+            .Some(v) => v
+            .None => std.u32.MAX
+        }
+        if kid != std.u32.MAX {
+            interrupt_fiber(mut vm, kid)
+        }
+        k -= 1
+    }
+    if own_gid >= 0 {
+        deactivate_group(mut vm, own_gid.to_u32())
+    }
+    discard_active_state(mut vm)
+    handle_child_failed_group(mut vm, idx, payload)
+    .None
+}
+
+priv fn build_need_tools_batch(vm: Vm, ids: Vec<u64>) -> Vec<ToolRequest> {
+    let batch: Vec<ToolRequest> = Vec.new()
+    let k: u64 = 0
+    while k < ids.len() {
+        let cid = match ids.get_cloned(k) {
+            .Some(v) => v
+            .None => 0
+        }
+        match find_pending_fiber(vm, cid) {
+            .Some(fi) => {
+                let tool_id: u32 = 0
+                let args: Value = Value.Unit
+                {
+                    let fview = std.Vec.view_of(vm.fibers)
+                    tool_id = fview[fi.to_u64()].pending_tool_id
+                    args = fview[fi.to_u64()].pending_args
+                }
+                let tool_name = match vm.program.tools.get_cloned(tool_id.to_u64()) {
+                    .Some(t) => t
+                    .None => ""
+                }
+                batch.push(ToolRequest { call_id: cid, tool_id, tool: tool_name, args })
+            }
+            .None => {}
+        }
+        k += 1
+    }
+    batch
+}
+
+priv fn quiesce(mut vm: Vm) -> VmStatus {
+    let ids = vm.pending_call_ids()
+    if ids.len() > 0 {
+        let batch = build_need_tools_batch(vm, ids)
+        vm.state = VmState.NeedTools
+        return VmStatus.NeedTools { batch, logs: take_logs(mut vm) }
+    }
+    if vm.fibers.len() > 0 {
+        let root_state = {
+            let fview = std.Vec.view_of(vm.fibers)
+            fview[0].state
+        }
+        if root_state == FiberState.Done {
+            let value = {
+                let fview = std.Vec.view_of(vm.fibers)
+                fview[0].result
+            }
+            return finish_done(mut vm, value)
+        }
+        if root_state == FiberState.Failed {
+            let error = {
+                let fview = std.Vec.view_of(vm.fibers)
+                fview[0].result
+            }
+            return finish_failed(mut vm, error)
+        }
+    }
+    match make_runtime_error(mut vm, "DeadlockError: deadlock with no runnable fibers") {
+        .Ok(payload) => {
+            let n = vm.fibers.len()
+            let i = n
+            while i > 1 {
+                interrupt_fiber(mut vm, (i - 1).to_u32())
+                i -= 1
+            }
+            if vm.fibers.len() > 0 {
+                let fview = std.Vec.view_of_mut(mut vm.fibers)
+                fview[0].state = FiberState.Failed
+                fview[0].result = payload
+                fview[0].error_pending = true
+            }
+            vm.live_fibers = 0
+            vm.state = VmState.Failed
+            VmStatus.Failed { error: payload, logs: take_logs(mut vm) }
+        }
+        .Err(kind) => limit_status(mut vm, kind),
+    }
+}
+
+priv fn scheduler(mut vm: Vm) -> VmStatus {
+    vm.state = VmState.Running
+    let running = true
+    while running {
+        match find_runnable(vm) {
+            .Some(idx) => {
+                if vm.active_fiber != idx {
+                    if vm.active_fiber != std.u32.MAX {
+                        let prev = vm.active_fiber
+                        fiber_store_active(mut vm, prev)
+                    }
+                    fiber_load_active(mut vm, idx)
+                }
+                let mut_rf: Option<Value> = .None
+                {
+                    let fi = idx.to_u64()
+                    let fview = std.Vec.view_of_mut(mut vm.fibers)
+                    if fi < fview.len() {
+                        match fview[fi].resume_failure {
+                            .Some(v) => {
+                                mut_rf = .Some(v)
+                                fview[fi].resume_failure = .None
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                match mut_rf {
+                    .Some(payload) => {
+                        match dispatch_failure(mut vm, payload) {
+                            .Some(target) => {
+                                vm.pc = target
+                            }
+                            .None => {
+                                match finish_active_failure(mut vm, idx, payload) {
+                                    .Some(status) => return status
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                if vm.active_fiber != idx {
+                    // The fiber failed while delivering a resumed failure.
+                } else {
+                    match run(mut vm) {
+                        .NeedTools { .. } => {
+                            if vm.active_fiber != std.u32.MAX {
+                                let af = vm.active_fiber
+                                fiber_store_active(mut vm, af)
+                                vm.active_fiber = std.u32.MAX
+                            }
+                        }
+                        .Done { value, .. } => {
+                            if idx == 0 {
+                                {
+                                    let fview = std.Vec.view_of_mut(mut vm.fibers)
+                                    if fview.len() > 0 {
+                                        fview[0].state = FiberState.Done
+                                        fview[0].result = value
+                                    }
+                                }
+                                vm.live_fibers = 0
+                                return finish_done(mut vm, value)
+                            }
+                            match handle_child_done(mut vm, idx, value) {
+                                .Ok(_) => {}
+                                .Err(status) => return status
+                            }
+                        }
+                        .Failed { error, .. } => {
+                            match finish_active_failure(mut vm, idx, error) {
+                                .Some(status) => return status
+                                .None => {}
+                            }
+                        }
+                        .LimitExceeded { limit, logs } => {
+                            return VmStatus.LimitExceeded { limit, logs }
+                        }
+                        .Rejected { error, logs } => {
+                            vm.state = VmState.Rejected
+                            return VmStatus.Rejected { error, logs }
+                        }
+                    }
+                }
+            }
+            .None => return quiesce(mut vm),
+        }
+    }
+    quiesce(mut vm)
 }
 
 /// Starts a fresh handle with the supplied limits and runs to a terminal
@@ -2823,11 +4154,10 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
     let handler_capacity = handler_prealloc_capacity(vm)
     let handler_cost = handler_capacity * 12
     let init_cost = program_memory(vm.program) + 64 + vm.regs.len() * mem_size_of_value() + handler_cost
-    let next_mem = vm.memory_bytes + init_cost
-    if next_mem > limits.max_memory_bytes {
-        return limit_status(mut vm, .Memory)
+    match charge_memory(mut vm, init_cost) {
+        .Ok(_) => {}
+        .Err(kind) => return limit_status(mut vm, kind),
     }
-    vm.memory_bytes = next_mem
     let handler_spare = if handler_capacity > vm.handlers.len() {
         handler_capacity - vm.handlers.len()
     } else {
@@ -2853,13 +4183,40 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
         .None => 0
     }
     vm.pc = entry_pc
+    vm.fibers.clear()
+    vm.groups.clear()
+    vm.fibers.push(Fiber {
+        state: .Runnable
+        fn_id: 0
+        parent: -1
+        children: Vec.new()
+        regs: Vec.new()
+        frames: Vec.new()
+        handlers: Vec.new()
+        array_ops: Vec.new()
+        pending_error: .None
+        frame_base: 0
+        pc: entry_pc
+        pending_call_id: 0
+        pending_dst: 0
+        pending_tool_id: 0
+        pending_args: Value.Unit
+        await_group: -1
+        job_index: 0
+        result: Value.Unit
+        error_pending: false
+        interrupted: false
+        resume_failure: .None
+    })
+    vm.live_fibers = 1
+    vm.active_fiber = 0
     vm.state = VmState.Running
-    run(mut vm)
+    scheduler(mut vm)
 }
 
 /// Resumes a suspended handle with one result per pending tool call. Bad
 /// state yields `E_HANDLE_STATE`; missing, duplicate, or unknown call IDs yield
-/// `E_PROTOCOL` without consuming the pending call.
+/// `E_PROTOCOL` without consuming any pending call.
 pub fn Vm.resume_tools(mut vm: Vm, results: [ToolResult]) -> VmStatus {
     if vm.state != VmState.NeedTools {
         return VmStatus.Rejected {
@@ -2867,59 +4224,145 @@ pub fn Vm.resume_tools(mut vm: Vm, results: [ToolResult]) -> VmStatus {
             logs: take_logs(mut vm)
         }
     }
-    let pending = match vm.pending_call {
-        .Some(p) => p
-        .None => {
-            return VmStatus.Rejected {
-                error: handle_state_diag("resume_tools")
-                logs: take_logs(mut vm)
-            }
+    let ids = vm.pending_call_ids()
+    if ids.len() == 0 {
+        return VmStatus.Rejected {
+            error: handle_state_diag("resume_tools")
+            logs: take_logs(mut vm)
         }
     }
-    if results.len() != 1 {
+    if results.len() != ids.len() {
         return VmStatus.Rejected {
             error: protocol_diag("results must contain exactly one entry per pending call")
             logs: take_logs(mut vm)
         }
     }
-    let result = results[0]
-    if result.call_id != pending.call_id {
+    let matched: Vec<u8> = Vec.with_capacity(ids.len())
+    let mi: u64 = 0
+    while mi < ids.len() {
+        matched.push(0)
+        mi += 1
+    }
+    let ri: u64 = 0
+    let valid = true
+    while ri < results.len() && valid {
+        let cid = results[ri].call_id
+        let found = false
+        let k: u64 = 0
+        while k < ids.len() {
+            let id = match ids.get_cloned(k) {
+                .Some(v) => v
+                .None => 0
+            }
+            if id == cid {
+                let already = match matched.get_cloned(k) {
+                    .Some(v) => v
+                    .None => 0
+                }
+                if already != 0 {
+                    valid = false
+                } else {
+                    let mview = std.Vec.view_of_mut(mut matched)
+                    mview[k] = 1
+                    found = true
+                }
+                k = ids.len()
+            } else {
+                k += 1
+            }
+        }
+        if !found {
+            valid = false
+        }
+        ri += 1
+    }
+    if !valid {
         return VmStatus.Rejected {
-            error: protocol_diag("result call_id does not match the pending call")
+            error: protocol_diag("results must match every pending call_id exactly once")
             logs: take_logs(mut vm)
         }
     }
-    let inst = match vm.program.code.get_cloned(vm.pc.to_u64()) {
-        .Some(i) => i
-        .None => {
+    // Validate every target fiber before mutating any state.
+    let fibers_for_results: Vec<u32> = Vec.with_capacity(results.len())
+    let ri2: u64 = 0
+    while ri2 < results.len() {
+        let cid = results[ri2].call_id
+        let fi = match find_pending_fiber(vm, cid) {
+            .Some(i) => i
+            .None => {
+                return VmStatus.Rejected {
+                    error: protocol_diag("result call_id does not match a pending call")
+                    logs: take_logs(mut vm)
+                }
+            }
+        }
+        let pc = {
+            let fview = std.Vec.view_of(vm.fibers)
+            fview[fi.to_u64()].pc
+        }
+        let inst = match vm.program.code.get_cloned(pc.to_u64()) {
+            .Some(i) => i
+            .None => {
+                vm.state = VmState.Rejected
+                vm.clear_pending_calls()
+                return VmStatus.Rejected {
+                    error: invalid_program_diag("suspended PC is out of bounds")
+                    logs: take_logs(mut vm)
+                }
+            }
+        }
+        if inst.op != Op.CallTool {
             vm.state = VmState.Rejected
+            vm.clear_pending_calls()
             return VmStatus.Rejected {
-                error: invalid_program_diag("suspended PC is out of bounds")
+                error: invalid_program_diag("suspended PC is not a CALL_TOOL")
                 logs: take_logs(mut vm)
             }
         }
+        fibers_for_results.push(fi)
+        ri2 += 1
     }
-    if inst.op != Op.CallTool {
-        vm.state = VmState.Rejected
-        return VmStatus.Rejected {
-            error: invalid_program_diag("suspended PC is not a CALL_TOOL")
-            logs: take_logs(mut vm)
+    let ri3: u64 = 0
+    while ri3 < results.len() {
+        let result = results[ri3]
+        let fi = match fibers_for_results.get_cloned(ri3) {
+            .Some(v) => v
+            .None => std.u32.MAX
         }
-    }
-    vm.pending_call = .None
-    if !result.ok {
-        match dispatch_failure(mut vm, result.payload) {
-            .Some(target) => {
-                vm.pc = target
-                vm.state = VmState.Running
-                return run(mut vm)
+        if fi != std.u32.MAX {
+            let idx = fi.to_u64()
+            let base: u32 = 0
+            let pc: u32 = 0
+            let dst: u16 = 0
+            {
+                let fview = std.Vec.view_of(vm.fibers)
+                base = fview[idx].frame_base
+                pc = fview[idx].pc
+                dst = fview[idx].pending_dst
             }
-            .None => return finish_failed(mut vm, result.payload)
+            if result.ok {
+                fiber_write_reg(mut vm, fi, base, dst, result.payload)
+                let fview = std.Vec.view_of_mut(mut vm.fibers)
+                fview[idx].pc = pc + 1
+                fview[idx].state = FiberState.Runnable
+                fview[idx].resume_failure = .None
+                fview[idx].pending_call_id = 0
+                fview[idx].pending_dst = 0
+                fview[idx].pending_tool_id = 0
+                fview[idx].pending_args = Value.Unit
+            } else {
+                let fview = std.Vec.view_of_mut(mut vm.fibers)
+                fview[idx].state = FiberState.Runnable
+                fview[idx].resume_failure = .Some(result.payload)
+                fview[idx].pending_call_id = 0
+                fview[idx].pending_dst = 0
+                fview[idx].pending_tool_id = 0
+                fview[idx].pending_args = Value.Unit
+            }
         }
+        ri3 += 1
     }
-    write_reg(mut vm, vm.frame_base, inst.a, result.payload)
-    vm.pc = vm.pc + 1
     vm.state = VmState.Running
-    run(mut vm)
+    scheduler(mut vm)
 }
 

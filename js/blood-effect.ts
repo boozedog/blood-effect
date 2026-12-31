@@ -794,7 +794,11 @@ export async function loadBloodEffect(source: WasmSource): Promise<BloodEffectCl
         const batch = status.batch;
         const results: ResumeResultInput[] = await Promise.all(
           batch.map(async (request) => {
-            const handler = options.handlers?.[request.tool];
+            const handler =
+              options.handlers != null &&
+              Object.prototype.hasOwnProperty.call(options.handlers, request.tool)
+                ? options.handlers[request.tool]
+                : undefined;
             if (!handler) {
               return {
                 call_id: request.call_id,

@@ -2227,3 +2227,993 @@ Effect.gen(function* () {
         _ => assert false
     }
 }
+
+test "M2 Effect.all batches tool calls concurrently and preserves input order" {
+    let src = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    const rs = yield* Effect.all([search("a"), search("b"), search("c")])
+    return [rs[0], rs[1], rs[2], rs.length]
+})"#
+    match compile_m1_source(src, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 3
+                    assert batch[0].call_id == 1
+                    assert batch[1].call_id == 2
+                    assert batch[2].call_id == 3
+                    match batch[0].args {
+                        .Str { idx } => assert vm.get_str(idx) == .Some("a")
+                        _ => assert false
+                    }
+                    match batch[1].args {
+                        .Str { idx } => assert vm.get_str(idx) == .Some("b")
+                        _ => assert false
+                    }
+                    match batch[2].args {
+                        .Str { idx } => assert vm.get_str(idx) == .Some("c")
+                        _ => assert false
+                    }
+                    let r3 = ToolResult { call_id: 3, ok: true, payload: Value.Int { value: 30 } }
+                    let r1 = ToolResult { call_id: 1, ok: true, payload: Value.Int { value: 10 } }
+                    let r2 = ToolResult { call_id: 2, ok: true, payload: Value.Int { value: 20 } }
+                    match vm.resume_tools([r3, r1, r2]) {
+                        .Done { value: .Array { idx }, .. } => {
+                            assert arr_int(vm, idx, 0) == .Some(10)
+                            assert arr_int(vm, idx, 1) == .Some(20)
+                            assert arr_int(vm, idx, 2) == .Some(30)
+                            assert arr_int(vm, idx, 3) == .Some(3)
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 Effect.all concurrency limits batches and preserves input order" {
+    let src = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    const rs = yield* Effect.all([
+        search(0), search(1), search(2), search(3), search(4)
+    ], { concurrency: 2 })
+    return [rs[0], rs[1], rs[2], rs[3], rs[4]]
+})"#
+    match compile_m1_source(src, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 2
+                    let a0 = match batch[0].args {
+                        .Int { value } => value
+                        _ => -1
+                    }
+                    let a1 = match batch[1].args {
+                        .Int { value } => value
+                        _ => -1
+                    }
+                    assert a0 == 0 && a1 == 1
+                    let r1 = ToolResult { call_id: batch[1].call_id, ok: true, payload: Value.Int { value: a1 * 10 } }
+                    let r0 = ToolResult { call_id: batch[0].call_id, ok: true, payload: Value.Int { value: a0 * 10 } }
+                    match vm.resume_tools([r1, r0]) {
+                        .NeedTools { batch: b2, .. } => {
+                            assert b2.len() == 2
+                            let a2 = match b2[0].args {
+                                .Int { value } => value
+                                _ => -1
+                            }
+                            let a3 = match b2[1].args {
+                                .Int { value } => value
+                                _ => -1
+                            }
+                            assert a2 == 2 && a3 == 3
+                            let r2 = ToolResult { call_id: b2[0].call_id, ok: true, payload: Value.Int { value: a2 * 10 } }
+                            let r3 = ToolResult { call_id: b2[1].call_id, ok: true, payload: Value.Int { value: a3 * 10 } }
+                            match vm.resume_tools([r3, r2]) {
+                                .NeedTools { batch: b3, .. } => {
+                                    assert b3.len() == 1
+                                    let a4 = match b3[0].args {
+                                        .Int { value } => value
+                                        _ => -1
+                                    }
+                                    assert a4 == 4
+                                    let r4 = ToolResult { call_id: b3[0].call_id, ok: true, payload: Value.Int { value: a4 * 10 } }
+                                    match vm.resume_tools([r4]) {
+                                        .Done { value: .Array { idx }, .. } => {
+                                            assert arr_int(vm, idx, 0) == .Some(0)
+                                            assert arr_int(vm, idx, 1) == .Some(10)
+                                            assert arr_int(vm, idx, 2) == .Some(20)
+                                            assert arr_int(vm, idx, 3) == .Some(30)
+                                            assert arr_int(vm, idx, 4) == .Some(40)
+                                        }
+                                        _ => assert false
+                                    }
+                                }
+                                _ => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 Effect.forEach concurrency 2 concurrency 1 and default concurrent" {
+    let c2 = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    const rs = yield* Effect.forEach([10, 20, 30], (x, i) => search(x + i), { concurrency: 2 })
+    return [rs[0], rs[1], rs[2]]
+})"#
+    match compile_m1_source(c2, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 2
+                    let a0 = match batch[0].args { .Int { value } => value, _ => -1 }
+                    let a1 = match batch[1].args { .Int { value } => value, _ => -1 }
+                    assert a0 == 10 && a1 == 21
+                    let r0 = ToolResult { call_id: batch[0].call_id, ok: true, payload: Value.Int { value: a0 } }
+                    let r1 = ToolResult { call_id: batch[1].call_id, ok: true, payload: Value.Int { value: a1 } }
+                    match vm.resume_tools([r0, r1]) {
+                        .NeedTools { batch: b2, .. } => {
+                            assert b2.len() == 1
+                            let a2 = match b2[0].args { .Int { value } => value, _ => -1 }
+                            assert a2 == 32
+                            let r2 = ToolResult { call_id: b2[0].call_id, ok: true, payload: Value.Int { value: a2 } }
+                            match vm.resume_tools([r2]) {
+                                .Done { value: .Array { idx }, .. } => {
+                                    assert arr_int(vm, idx, 0) == .Some(10)
+                                    assert arr_int(vm, idx, 1) == .Some(21)
+                                    assert arr_int(vm, idx, 2) == .Some(32)
+                                }
+                                _ => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+
+    let c1 = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    const rs = yield* Effect.forEach([10, 20], (x) => search(x), { concurrency: 1 })
+    return [rs[0], rs[1]]
+})"#
+    match compile_m1_source(c1, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 1
+                    let a0 = match batch[0].args { .Int { value } => value, _ => -1 }
+                    assert a0 == 10
+                    let r0 = ToolResult { call_id: batch[0].call_id, ok: true, payload: Value.Int { value: 100 } }
+                    match vm.resume_tools([r0]) {
+                        .NeedTools { batch: b2, .. } => {
+                            assert b2.len() == 1
+                            let a1 = match b2[0].args { .Int { value } => value, _ => -1 }
+                            assert a1 == 20
+                            let r1 = ToolResult { call_id: b2[0].call_id, ok: true, payload: Value.Int { value: 200 } }
+                            match vm.resume_tools([r1]) {
+                                .Done { value: .Array { idx }, .. } => {
+                                    assert arr_int(vm, idx, 0) == .Some(100)
+                                    assert arr_int(vm, idx, 1) == .Some(200)
+                                }
+                                _ => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+
+    let def = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    const rs = yield* Effect.forEach([5, 6], (x) => {
+        return Effect.gen(function* () {
+            const r = yield* search(x)
+            return r
+        })
+    })
+    return [rs[0], rs[1]]
+})"#
+    match compile_m1_source(def, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 2
+                    let a0 = match batch[0].args { .Int { value } => value, _ => -1 }
+                    let a1 = match batch[1].args { .Int { value } => value, _ => -1 }
+                    assert a0 == 5 && a1 == 6
+                    let r1 = ToolResult { call_id: batch[1].call_id, ok: true, payload: Value.Int { value: 60 } }
+                    let r0 = ToolResult { call_id: batch[0].call_id, ok: true, payload: Value.Int { value: 50 } }
+                    match vm.resume_tools([r1, r0]) {
+                        .Done { value: .Array { idx }, .. } => {
+                            assert arr_int(vm, idx, 0) == .Some(50)
+                            assert arr_int(vm, idx, 1) == .Some(60)
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 Effect.all fail-fast interrupts siblings and propagates lowest failure" {
+    let src = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.catchAll(
+    Effect.all([search("a"), search("b"), search("c")]),
+    (e) => Effect.succeed("caught:" + e)
+)"#
+    match compile_m1_source(src, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 3
+                    let f0 = ToolResult { call_id: 1, ok: false, payload: Value.Int { value: 100 } }
+                    let f2 = ToolResult { call_id: 3, ok: false, payload: Value.Int { value: 300 } }
+                    let ok1 = ToolResult { call_id: 2, ok: true, payload: Value.Int { value: 200 } }
+                    match vm.resume_tools([f2, ok1, f0]) {
+                        .Done { value: .Str { idx }, .. } => {
+                            let s = match vm.get_str(idx) {
+                                .Some(s) => s
+                                .None => ""
+                            }
+                            assert s.contains("caught:") && s.contains("100")
+                        }
+                        _ => assert false
+                    }
+                    let r = ToolResult { call_id: 2, ok: true, payload: Value.Unit }
+                    match vm.resume_tools([r]) {
+                        .Rejected { error, .. } => assert error.code == DiagCode.HandleState
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 max_fibers and max_tool_calls are terminal and uncatchable" {
+    let src = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.catchAll(
+    Effect.all([search("a"), search("b"), search("c")]),
+    (e) => Effect.succeed("caught")
+)"#
+    match compile_m1_source(src, [], ["search"]) {
+        .Ok(p) => {
+            let d = Limits.default_limits()
+            d.max_fibers = 2
+            let vm = Vm.new(p)
+            match vm.step(d) {
+                .LimitExceeded { limit: .Fibers, .. } => {}
+                _ => assert false
+            }
+            let okd = Limits.default_limits()
+            okd.max_fibers = 4
+            let vm2 = Vm.new(p)
+            match vm2.step(okd) {
+                .NeedTools { batch, .. } => assert batch.len() == 3
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+    match compile_m1_source(src, [], ["search"]) {
+        .Ok(p) => {
+            let d = Limits.default_limits()
+            d.max_tool_calls = 2
+            let vm = Vm.new(p)
+            match vm.step(d) {
+                .LimitExceeded { limit: .ToolCalls, .. } => {}
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 multi-call resume validation rejects missing duplicate and unknown ids" {
+    let src = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.all([search("a"), search("b"), search("c")])"#
+    match compile_m1_source(src, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 3
+                    match vm.resume_tools([]) {
+                        .Rejected { error, .. } => assert error.code == DiagCode.Protocol
+                        _ => assert false
+                    }
+                    let r1 = ToolResult { call_id: 1, ok: true, payload: Value.Unit }
+                    let r2 = ToolResult { call_id: 2, ok: true, payload: Value.Unit }
+                    let r3 = ToolResult { call_id: 3, ok: true, payload: Value.Unit }
+                    let r4 = ToolResult { call_id: 4, ok: true, payload: Value.Unit }
+                    match vm.resume_tools([r1, r2]) {
+                        .Rejected { error, .. } => assert error.code == DiagCode.Protocol
+                        _ => assert false
+                    }
+                    match vm.resume_tools([r1, r1, r2]) {
+                        .Rejected { error, .. } => assert error.code == DiagCode.Protocol
+                        _ => assert false
+                    }
+                    match vm.resume_tools([r1, r2, r4]) {
+                        .Rejected { error, .. } => assert error.code == DiagCode.Protocol
+                        _ => assert false
+                    }
+                    match vm.resume_tools([r3, r1, r2]) {
+                        .Done { value: .Array { idx }, .. } => assert vm.array_len(idx) == .Some(3)
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 out-of-order mixed tool results with child catchAll recovery" {
+    let src = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    const rs = yield* Effect.all([
+        search("ok"),
+        Effect.catchAll(search("bad"), (e) => Effect.succeed("recovered:" + e))
+    ])
+    return [rs[0], rs[1]]
+})"#
+    match compile_m1_source(src, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 2
+                    let ok = ToolResult { call_id: batch[0].call_id, ok: true, payload: Value.Int { value: 7 } }
+                    let err_idx = match vm.intern_str("boom") {
+                        .Ok(i) => i
+                        .Err(_) => {
+                            assert false
+                            0u32
+                        }
+                    }
+                    let bad = ToolResult { call_id: batch[1].call_id, ok: false, payload: Value.Str { idx: err_idx } }
+                    match vm.resume_tools([bad, ok]) {
+                        .Done { value: .Array { idx }, .. } => {
+                            assert arr_int(vm, idx, 0) == .Some(7)
+                            match vm.array_get(idx, 1) {
+                                .Some(.Str { idx: sidx }) => {
+                                    assert vm.get_str(sidx) == .Some("recovered:boom")
+                                }
+                                _ => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 concurrent console logs preserve deltas and output cap" {
+    let src = r#"import { Effect, Console } from "effect"
+import { search } from "tools"
+Effect.all([
+    Effect.gen(function* () {
+        yield* Console.log("a1")
+        yield* search("a")
+        yield* Console.log("a2")
+        return 1
+    }),
+    Effect.gen(function* () {
+        yield* Console.log("b1")
+        yield* search("b")
+        return 2
+    })
+])"#
+    match compile_m1_source(src, ["Console.log"], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, logs, .. } => {
+                    assert batch.len() == 2
+                    assert logs.len() == 2
+                    assert logs[0] == "a1"
+                    assert logs[1] == "b1"
+                    let r1 = ToolResult { call_id: batch[0].call_id, ok: true, payload: Value.Unit }
+                    let r2 = ToolResult { call_id: batch[1].call_id, ok: true, payload: Value.Unit }
+                    match vm.resume_tools([r2, r1]) {
+                        .Done { logs: logs2, .. } => {
+                            assert logs2.len() == 1
+                            assert logs2[0] == "a2"
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+    let capped = r#"import { Effect, Console } from "effect"
+import { search } from "tools"
+Effect.catchAll(
+    Effect.all([
+        Effect.gen(function* () {
+            yield* Console.log("aa")
+            yield* search("a")
+            return 1
+        }),
+        Effect.gen(function* () {
+            yield* Console.log("bb")
+            yield* search("b")
+            return 2
+        })
+    ]),
+    (e) => Effect.succeed("caught")
+)"#
+    match compile_m1_source(capped, ["Console.log"], ["search"]) {
+        .Ok(p) => {
+            let d = Limits.default_limits()
+            d.max_output_bytes = 3
+            let vm = Vm.new(p)
+            match vm.step(d) {
+                .LimitExceeded { limit: .OutputBytes, logs } => {
+                    assert logs.len() == 1
+                    assert logs[0] == "aa"
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 all and forEach capture outer locals by value" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const base = 5
+    let mutable = 7
+    const rs = yield* Effect.all([
+        Effect.succeed(base),
+        Effect.map(Effect.succeed(mutable), (x) => x + base)
+    ])
+    const fs = yield* Effect.forEach([1, 2], (x) => Effect.succeed(x + base + mutable))
+    mutable = 100
+    return [rs[0], rs[1], fs[0], fs[1], base, mutable]
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(5)
+            assert arr_int(vm, idx, 1) == .Some(12)
+            assert arr_int(vm, idx, 2) == .Some(13)
+            assert arr_int(vm, idx, 3) == .Some(14)
+            assert arr_int(vm, idx, 4) == .Some(5)
+            assert arr_int(vm, idx, 5) == .Some(100)
+        }
+        _ => assert false
+    }
+}
+
+test "M2 forEach options validation and purity diagnostics" {
+    let bad_key = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    return yield* Effect.all([Effect.succeed(1)], { foo: 1 })
+})"#
+    match compile_error(bad_key) {
+        .Some(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported option: foo"
+            assert d.hint == "supported options: concurrency"
+        }
+        .None => assert false
+    }
+    let neg = r#"import { Effect } from "effect"
+Effect.catchAll(
+    Effect.forEach([1], (x) => Effect.succeed(x), { concurrency: -1 }),
+    (e) => Effect.succeed("caught:" + e)
+)"#
+    match run_m1_source(neg, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            match vm.get_str(idx) {
+                .Some(s) => assert s.contains("caught:") && s.contains("concurrency must be")
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+    let reassign = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let total = 0
+    const out = yield* Effect.forEach([1], (x) => {
+        total = total + x
+        return Effect.succeed(total)
+    })
+    return out
+})"#
+    match compile_error(reassign) {
+        .Some(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "cannot reassign outer variable inside Effect.forEach callback"
+        }
+        .None => assert false
+    }
+    let nested_reassign = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let total = 0
+    const out = yield* Effect.forEach([1], (x) => Effect.gen(function* () {
+        total = total + x
+        return total
+    }))
+    return out
+})"#
+    match compile_error(nested_reassign) {
+        .Some(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "cannot reassign outer variable inside Effect.forEach callback"
+        }
+        .None => assert false
+    }
+}
+
+test "M2 rejects reassigning outer variable inside Effect.all" {
+    let gen_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let total = 0
+    const rs = yield* Effect.all([
+        Effect.gen(function* () {
+            total = total + 1
+            return total
+        })
+    ])
+    return rs
+})"#
+    let flatmap_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let total = 0
+    const rs = yield* Effect.all([
+        Effect.flatMap(Effect.succeed(1), (x) => {
+            total = total + x
+            return Effect.succeed(total)
+        })
+    ])
+    return rs
+})"#
+    let catchall_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let total = 0
+    const rs = yield* Effect.all([
+        Effect.catchAll(Effect.fail("x"), (e) => {
+            total = total + 1
+            return Effect.succeed(total)
+        })
+    ])
+    return rs
+})"#
+    let srcs: Vec<str> = Vec.new()
+    srcs.push(gen_src)
+    srcs.push(flatmap_src)
+    srcs.push(catchall_src)
+    assert srcs.len() == 3
+    let i: u64 = 0
+    while i < srcs.len() {
+        let src = match srcs.get_cloned(i) {
+            .Some(s) => s
+            .None => ""
+        }
+        match compile_error(src) {
+            .Some(d) => {
+                assert d.code == DiagCode.UnsupportedSyntax
+                assert d.message == "cannot reassign outer variable inside Effect.all"
+                assert d.hint == "return values from Effect.all and combine them after"
+            }
+            .None => assert false
+        }
+        i += 1
+    }
+}
+
+test "M2 empty Effect.all and Effect.forEach edge cases" {
+    let all_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    return yield* Effect.all([])
+})"#
+    match run_m1_source(all_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert vm.array_len(idx) == .Some(0)
+        }
+        _ => assert false
+    }
+    let fe_srcs: Vec<str> = Vec.new()
+    fe_srcs.push(r#"import { Effect } from "effect"
+Effect.forEach([], (x) => Effect.succeed(x), { concurrency: 1 })"#)
+    fe_srcs.push(r#"import { Effect } from "effect"
+Effect.forEach([], (x) => Effect.succeed(x), { concurrency: 0 })"#)
+    fe_srcs.push(r#"import { Effect } from "effect"
+Effect.forEach([], (x) => Effect.succeed(x))"#)
+    let i: u64 = 0
+    while i < fe_srcs.len() {
+        let src = match fe_srcs.get_cloned(i) {
+            .Some(s) => s
+            .None => ""
+        }
+        match run_m1_source(src, [], [], Limits.default_limits()) {
+            M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+                assert vm.array_len(idx) == .Some(0)
+            }
+            _ => assert false
+        }
+        i += 1
+    }
+    let fe_neg = r#"import { Effect } from "effect"
+Effect.forEach([], (x) => Effect.succeed(x), { concurrency: -1 })"#
+    match run_m1_source(fe_neg, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(s) => assert s.contains("concurrency must be")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "M2 Effect.forEach rejects non-array with forEach wording" {
+    let src = r#"import { Effect } from "effect"
+Effect.catchAll(
+    Effect.forEach("nope", (x) => Effect.succeed(x)),
+    (e) => Effect.succeed("caught:" + e)
+)"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            match vm.get_str(idx) {
+                .Some(s) => assert s.contains("TypeError: Effect.forEach requires an array")
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "M2 large Effect.forEach uses linear memory under tight limit" {
+    let src = std.text.with_capacity(2600)
+    src.push("import { Effect } from \"effect\"\nEffect.forEach(\"")
+    let i: u64 = 0
+    while i < 2000 {
+        src.push("a")
+        i += 1
+    }
+    src.push("\".split(\"\"), (x) => Effect.succeed(1), { concurrency: 2 })")
+    let d = Limits.default_limits()
+    d.max_memory_bytes = 2_097_152
+    match run_m1_source(src, [], [], d) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert vm.array_len(idx) == .Some(2000)
+            assert arr_int(vm, idx, 0) == .Some(1)
+            assert arr_int(vm, idx, 1999) == .Some(1)
+        }
+        _ => assert false
+    }
+}
+
+test "M2 nested interruption discards grandchild calls and keeps live_fibers at one" {
+    let src = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    const r = yield* Effect.catchAll(
+        Effect.all([
+            Effect.all([search("g1"), search("g2")]),
+            search("bad")
+        ]),
+        (e) => Effect.succeed("recovered")
+    )
+    const after = yield* search("after")
+    return [r, after]
+})"#
+    match compile_m1_source(src, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 3
+                    let bad_id: u64 = 0
+                    let results: Vec<ToolResult> = Vec.new()
+                    let i: u64 = 0
+                    while i < batch.len() {
+                        match batch.get_view(i) {
+                            .Some(req) => {
+                                let is_bad = match req.args {
+                                    .Str { idx } => vm.get_str(idx) == .Some("bad")
+                                    _ => false
+                                }
+                                if is_bad {
+                                    bad_id = req.call_id
+                                    results.push(ToolResult {
+                                        call_id: req.call_id
+                                        ok: false
+                                        payload: Value.Int { value: 1 }
+                                    })
+                                } else {
+                                    results.push(ToolResult {
+                                        call_id: req.call_id
+                                        ok: true
+                                        payload: Value.Int { value: 0 }
+                                    })
+                                }
+                            }
+                            .None => {}
+                        }
+                        i += 1
+                    }
+                    assert bad_id != 0
+                    match vm.resume_tools(results) {
+                        .NeedTools { batch: batch2, .. } => {
+                            assert batch2.len() == 1
+                            assert vm.live_fibers == 1
+                            match batch2.get_view(0) {
+                                .Some(req) => {
+                                    assert req.call_id == 4
+                                    match req.args {
+                                        .Str { idx } => assert vm.get_str(idx) == .Some("after")
+                                        _ => assert false
+                                    }
+                                    let ok = ToolResult {
+                                        call_id: req.call_id
+                                        ok: true
+                                        payload: Value.Int { value: 9 }
+                                    }
+                                    match vm.resume_tools([ok]) {
+                                        .Done { value: .Array { idx }, .. } => {
+                                            assert arr_int(vm, idx, 1) == .Some(9)
+                                            match vm.array_get(idx, 0) {
+                                                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("recovered")
+                                                _ => assert false
+                                            }
+                                        }
+                                        _ => assert false
+                                    }
+                                }
+                                .None => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 sequential fail-fast groups at exact max_fibers and over-limit probe" {
+    let loop_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let total = 0
+    for (const round of [1, 2, 3, 4]) {
+        const v = yield* Effect.catchAll(
+            Effect.all([Effect.fail("a"), Effect.fail("b")]),
+            (e) => Effect.succeed(1)
+        )
+        total = total + v
+    }
+    return total
+})"#
+    let d = Limits.default_limits()
+    d.max_fibers = 3
+    match run_m1_source(loop_src, [], [], d) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Int { value: n }, .. } } => {
+            assert n == 4
+            assert vm.live_fibers == 0
+        }
+        _ => assert false
+    }
+    let probe_src = r#"import { Effect } from "effect"
+Effect.all([Effect.fail("a"), Effect.fail("b"), Effect.fail("c")])"#
+    match run_m1_source(probe_src, [], [], d) {
+        M1Outcome { status: .LimitExceeded { limit: .Fibers, .. }, .. } => {}
+        _ => assert false
+    }
+}
+
+test "M2 synchronous child completion pumps queued job into same NeedTools round" {
+    let src = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.all([
+    Effect.succeed(1),
+    search("a"),
+    search("b")
+], { concurrency: 2 })"#
+    match compile_m1_source(src, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 2
+                    match batch.get_view(0) {
+                        .Some(req) => match req.args {
+                            .Str { idx } => assert vm.get_str(idx) == .Some("a")
+                            _ => assert false
+                        }
+                        .None => assert false
+                    }
+                    match batch.get_view(1) {
+                        .Some(req) => match req.args {
+                            .Str { idx } => assert vm.get_str(idx) == .Some("b")
+                            _ => assert false
+                        }
+                        .None => assert false
+                    }
+                    let r0 = ToolResult {
+                        call_id: batch[0].call_id
+                        ok: true
+                        payload: Value.Int { value: 2 }
+                    }
+                    let r1 = ToolResult {
+                        call_id: batch[1].call_id
+                        ok: true
+                        payload: Value.Int { value: 3 }
+                    }
+                    match vm.resume_tools([r0, r1]) {
+                        .Done { value: .Array { idx }, .. } => {
+                            assert arr_int(vm, idx, 0) == .Some(1)
+                            assert arr_int(vm, idx, 1) == .Some(2)
+                            assert arr_int(vm, idx, 2) == .Some(3)
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 crafted bytecode rejects invalid fork await and callback states" {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 5, param_count: 0, max_handler_depth: 0 })
+
+    let await_code: Vec<Inst> = Vec.new()
+    await_code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 0 })
+    await_code.push(Inst { op: .ArrNew, a: 0, b: 0, c: 0, imm: 0 })
+    await_code.push(Inst { op: .ForkAll, a: 2, b: 0, c: 1, imm: 0 })
+    await_code.push(Inst { op: .ForkAll, a: 3, b: 0, c: 1, imm: 0 })
+    await_code.push(Inst { op: .Succeed, a: 2, b: 0, c: 0, imm: 0 })
+    let p_await = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: await_code
+    }
+    let vm_await = Vm.new(p_await)
+    match vm_await.step(Limits.default_limits()) {
+        .Failed { error: .Error { idx }, .. } => {
+            match vm_await.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm_await.get_str(sidx) {
+                    .Some(s) => assert s.contains("TypeError")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let mismatch_code: Vec<Inst> = Vec.new()
+    mismatch_code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 0 })
+    mismatch_code.push(Inst { op: .ArrNew, a: 0, b: 0, c: 0, imm: 0 })
+    mismatch_code.push(Inst { op: .ForkAll, a: 2, b: 0, c: 1, imm: 0 })
+    mismatch_code.push(Inst { op: .ArrNew, a: 3, b: 0, c: 0, imm: 0 })
+    mismatch_code.push(Inst { op: .AwaitAll, a: 0, b: 3, c: 0, imm: 0 })
+    mismatch_code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs_m: Vec<FuncMeta> = Vec.new()
+    funcs_m.push(FuncMeta { entry_pc: 0, reg_count: 4, param_count: 0, max_handler_depth: 0 })
+    let p_mismatch = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs_m
+        code: mismatch_code
+    }
+    let vm_mismatch = Vm.new(p_mismatch)
+    match vm_mismatch.step(Limits.default_limits()) {
+        .Failed { error: .Error { idx }, .. } => {
+            match vm_mismatch.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm_mismatch.get_str(sidx) {
+                    .Some(s) => assert s.contains("TypeError") && s.contains("AWAIT_ALL")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let cb_pool: Vec<Value> = Vec.new()
+    cb_pool.push(Value.Int { value: 1 })
+    cb_pool.push(Value.Int { value: 0 })
+    let cb_funcs: Vec<FuncMeta> = Vec.new()
+    cb_funcs.push(FuncMeta { entry_pc: 0, reg_count: 4, param_count: 0, max_handler_depth: 0 })
+    cb_funcs.push(FuncMeta { entry_pc: 6, reg_count: 4, param_count: 3, max_handler_depth: 0 })
+    let cb_code: Vec<Inst> = Vec.new()
+    cb_code.push(Inst { op: .LdConst, a: 2, b: 0, c: 0, imm: 1 })
+    cb_code.push(Inst { op: .ArrNew, a: 1, b: 0, c: 0, imm: 0 })
+    cb_code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 0 })
+    cb_code.push(Inst { op: .ArrSet, a: 1, b: 2, c: 3, imm: 0 })
+    cb_code.push(Inst { op: .ArrMap, a: 0, b: 1, c: 2, imm: 1 })
+    cb_code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    cb_code.push(Inst { op: .ArrNew, a: 0, b: 0, c: 0, imm: 0 })
+    cb_code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 1 })
+    cb_code.push(Inst { op: .ForkAll, a: 2, b: 0, c: 1, imm: 0 })
+    cb_code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let p_cb = Program {
+        const_pool: cb_pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: cb_funcs
+        code: cb_code
+    }
+    let vm_cb = Vm.new(p_cb)
+    match vm_cb.step(Limits.default_limits()) {
+        .Failed { error: .Error { idx }, .. } => {
+            match vm_cb.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm_cb.get_str(sidx) {
+                    .Some(s) => assert s.contains("TypeError")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
