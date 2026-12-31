@@ -1,0 +1,324 @@
+namespace blood_effect
+
+/// Tagged runtime value. Handles index arena entries; values are Copy and
+/// never recursive.
+@derive(Copy)
+pub enum Value {
+    Unit
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    Str { idx: u32 }
+    Array { idx: u32 }
+    Object { idx: u32 }
+    Ref { idx: u32 }
+    Fiber { idx: u32 }
+    Error { idx: u32 }
+}
+
+/// M1 opcodes. Fieldless and representable as one byte.
+@repr(u8)
+@derive(Copy, Eq)
+pub enum Op {
+    LdConst
+    Move
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Neg
+    Not
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Jmp
+    JmpIfFalse
+    JmpIfTrue
+    StrConcat
+    CallFn
+    Ret
+    Succeed
+    Fail
+    CallSvc
+    CallTool
+    Halt
+}
+
+/// One flat instruction. `a`, `b`, `c` are frame-relative register indices;
+/// `imm` is an unsigned table index or absolute instruction PC.
+@repr(C)
+@derive(Copy)
+pub struct Inst {
+    pub op: Op
+    pub a: u16
+    pub b: u16
+    pub c: u16
+    pub imm: u32
+}
+
+/// Byte span of one compile-time string in a UTF-8 byte buffer.
+@derive(Copy)
+pub struct StrSpan {
+    pub off: u32
+    pub len: u32
+}
+
+/// Per-function metadata; function 0 is the synthesized entry program.
+@derive(Copy)
+pub struct FuncMeta {
+    pub entry_pc: u32
+    pub reg_count: u16
+    pub param_count: u16
+    pub max_handler_depth: u16
+}
+
+/// Validated flat program emitted by the compiler.
+pub struct Program {
+    pub const_pool: Vec<Value>
+    pub strings: Vec<u8>
+    pub string_spans: Vec<StrSpan>
+    pub services: Vec<str>
+    pub tools: Vec<str>
+    pub functions: Vec<FuncMeta>
+    pub code: Vec<Inst>
+}
+
+priv fn invalid_program(message: str) -> Diagnostic {
+    diag(
+        .InvalidProgram,
+        message,
+        "bytecode must be produced by the compiler and pass verification",
+        zero_span(),
+    )
+}
+
+priv fn span_ok(count: u16, idx: u16) -> bool {
+    idx < count
+}
+
+priv fn call_args_ok(count: u16, base: u16, argc: u16) -> bool {
+    base.to_u64() + argc.to_u64() <= count.to_u64()
+}
+
+/// Verifies structure, table indices, register indices, and jump targets for
+/// an M1 program. Invalid bytecode returns `E_INVALID_PROGRAM`.
+pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
+    if p.functions.is_empty() {
+        return .Err(invalid_program("program has no functions"))
+    }
+    if p.code.is_empty() {
+        return .Err(invalid_program("program has no instructions"))
+    }
+    let code_len = p.code.len()
+    let reg_limit: u16 = 0
+    let fi: u64 = 0
+    for f in p.functions {
+        if f.entry_pc.to_u64() >= code_len {
+            return .Err(invalid_program("function entry PC is out of bounds"))
+        }
+        if f.param_count > f.reg_count {
+            return .Err(invalid_program("function parameters exceed register count"))
+        }
+        if f.reg_count > reg_limit {
+            reg_limit = f.reg_count
+        }
+        fi += 1
+    }
+    let _ = fi
+
+    let pc: u64 = 0
+    while pc < code_len {
+        let inst = match p.code.get_cloned(pc) {
+            .Some(i) => i
+            .None => return .Err(invalid_program("instruction index is out of bounds"))
+        }
+        let a_ok = span_ok(reg_limit, inst.a)
+        let b_ok = span_ok(reg_limit, inst.b)
+        let c_ok = span_ok(reg_limit, inst.c)
+        let imm_const = inst.imm.to_u64() < p.const_pool.len()
+        let imm_code = inst.imm.to_u64() < code_len
+        let imm_fn = inst.imm.to_u64() < p.functions.len()
+        let imm_svc = inst.imm.to_u64() < p.services.len()
+        let imm_tool = inst.imm.to_u64() < p.tools.len()
+        match inst.op {
+            .LdConst => {
+                if !a_ok || !imm_const {
+                    return .Err(invalid_program("LD_CONST operand out of bounds"))
+                }
+            }
+            .Move | .Neg | .Not => {
+                if !a_ok || !b_ok {
+                    return .Err(invalid_program("unary instruction operand out of bounds"))
+                }
+            }
+            .Ret | .Succeed | .Fail => {
+                if !a_ok {
+                    return .Err(invalid_program("result instruction operand out of bounds"))
+                }
+            }
+            .Add | .Sub | .Mul | .Div | .Mod | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .StrConcat => {
+                if !a_ok || !b_ok || !c_ok {
+                    return .Err(invalid_program("binary instruction operand out of bounds"))
+                }
+            }
+            .Jmp => {
+                if !imm_code {
+                    return .Err(invalid_program("JMP target out of bounds"))
+                }
+            }
+            .JmpIfFalse | .JmpIfTrue => {
+                if !a_ok || !imm_code {
+                    return .Err(invalid_program("conditional jump operand out of bounds"))
+                }
+            }
+            .CallFn => {
+                if !a_ok || !imm_fn || !call_args_ok(reg_limit, inst.b, inst.c) {
+                    return .Err(invalid_program("CALL_FN operand out of bounds"))
+                }
+                match p.functions.get_cloned(inst.imm.to_u64()) {
+                    .Some(callee) => {
+                        if inst.c != callee.param_count {
+                            return .Err(invalid_program("CALL_FN argument count mismatch"))
+                        }
+                    }
+                    .None => return .Err(invalid_program("CALL_FN target out of bounds"))
+                }
+            }
+            .CallSvc => {
+                if !a_ok || !imm_svc || !call_args_ok(reg_limit, inst.b, inst.c) {
+                    return .Err(invalid_program("CALL_SVC operand out of bounds"))
+                }
+            }
+            .CallTool => {
+                if !a_ok || !imm_tool || inst.c > 1 {
+                    return .Err(invalid_program("CALL_TOOL operand out of bounds"))
+                }
+                if inst.c == 1 && !b_ok {
+                    return .Err(invalid_program("CALL_TOOL argument register out of bounds"))
+                }
+            }
+            .Halt => {}
+        }
+        pc += 1
+    }
+    .Ok(())
+}
+
+test "value and instruction sizes stay within the 16-byte budget" {
+    assert std.mem.size_of<Value>() <= 16
+    assert std.mem.size_of<Inst>() <= 16
+    assert std.mem.size_of<Op>() <= 1
+}
+
+test "verify_program accepts a minimal program" {
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 7 })
+    let p = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code
+    }
+    match verify_program(p) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+test "verify_program rejects bad jump, register, const, service and tool ids" {
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+
+    let bad_jump: Vec<Inst> = Vec.new()
+    bad_jump.push(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 9 })
+    let p1 = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: bad_jump
+    }
+    match verify_program(p1) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let bad_reg: Vec<Inst> = Vec.new()
+    bad_reg.push(Inst { op: .Move, a: 2, b: 0, c: 0, imm: 0 })
+    let p2 = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: bad_reg
+    }
+    match verify_program(p2) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let bad_const: Vec<Inst> = Vec.new()
+    bad_const.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    let p3 = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: bad_const
+    }
+    match verify_program(p3) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let bad_svc: Vec<Inst> = Vec.new()
+    bad_svc.push(Inst { op: .CallSvc, a: 0, b: 0, c: 0, imm: 0 })
+    let p4 = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: bad_svc
+    }
+    match verify_program(p4) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let bad_tool: Vec<Inst> = Vec.new()
+    bad_tool.push(Inst { op: .CallTool, a: 0, b: 0, c: 0, imm: 0 })
+    let p5 = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: bad_tool
+    }
+    match verify_program(p5) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+}

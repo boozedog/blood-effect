@@ -1,0 +1,712 @@
+namespace blood_effect
+
+@derive(Copy)
+priv struct Binding {
+    name_idx: u32
+    reg: u16
+    mutable: bool
+}
+
+priv struct Compiler {
+    const_pool: Vec<Value>
+    strings: Vec<str>
+    code: Vec<Inst>
+    locals: Vec<Binding>
+    next_reg: u16
+    max_reg: u16
+}
+
+priv fn Compiler.emit(mut c: Compiler, inst: Inst) -> u32 {
+    let pc = c.code.len().to_u32()
+    c.code.push(inst)
+    pc
+}
+
+priv fn Compiler.alloc_reg(mut c: Compiler) -> u16 {
+    let r = c.next_reg
+    c.next_reg = c.next_reg + 1
+    if c.next_reg > c.max_reg {
+        c.max_reg = c.next_reg
+    }
+    r
+}
+
+priv fn Compiler.alloc_regs(mut c: Compiler, count: u16) -> u16 {
+    let base = c.next_reg
+    let i: u16 = 0
+    while i < count {
+        let _ = c.alloc_reg()
+        i += 1
+    }
+    base
+}
+
+priv fn Compiler.patch_imm(mut c: Compiler, pc: u32, imm: u32) {
+    let idx = pc.to_u64()
+    if idx < c.code.len() {
+        let view = std.Vec.view_of_mut(mut c.code)
+        view[idx].imm = imm
+    }
+}
+
+priv fn Compiler.intern_string(mut c: Compiler, s: str) -> u32 {
+    let i: u64 = 0
+    while i < c.strings.len() {
+        match c.strings.get_view(i) {
+            .Some(existing) => {
+                if existing == s {
+                    return i.to_u32()
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let idx = c.strings.len().to_u32()
+    c.strings.push(s.clone())
+    idx
+}
+
+priv fn const_equal(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Unit, .Unit) => true
+        (.Null, .Null) => true
+        (.Bool { value: av }, .Bool { value: bv }) => av == bv
+        (.Int { value: av }, .Int { value: bv }) => av == bv
+        (.Float { value: av }, .Float { value: bv }) => std.f64.to_bits(av) == std.f64.to_bits(bv)
+        (.Str { idx: ai }, .Str { idx: bi }) => ai == bi
+        _ => false
+    }
+}
+
+priv fn Compiler.intern_const(mut c: Compiler, v: Value) -> u32 {
+    let i: u64 = 0
+    while i < c.const_pool.len() {
+        match c.const_pool.get_cloned(i) {
+            .Some(existing) => {
+                if const_equal(existing, v) {
+                    return i.to_u32()
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let idx = c.const_pool.len().to_u32()
+    c.const_pool.push(v)
+    idx
+}
+
+priv fn Compiler.load_const(mut c: Compiler, v: Value) -> u16 {
+    let imm = c.intern_const(v)
+    let dst = c.alloc_reg()
+    let _ = c.emit(Inst { op: .LdConst, a: dst, b: 0, c: 0, imm })
+    dst
+}
+
+priv fn Compiler.load_string(mut c: Compiler, s: str) -> u16 {
+    let idx = c.intern_string(s)
+    c.load_const(Value.Str { idx })
+}
+
+priv fn find_binding(c: Compiler, name_idx: u32) -> Option<Binding> {
+    let found = Option<Binding>.None
+    for b in c.locals {
+        if b.name_idx == name_idx {
+            found = .Some(b)
+        }
+    }
+    found
+}
+
+priv fn ast_string(ast: ProgramAst, idx: u32) -> str {
+    match ast.strings.get_cloned(idx.to_u64()) {
+        .Some(s) => s
+        .None => ""
+    }
+}
+
+priv fn find_service(ast: ProgramAst, name: str, span: Span) -> Result<u32, Diagnostic> {
+    let i: u32 = 0
+    for s in ast.services {
+        if s == name {
+            return .Ok(i)
+        }
+        i += 1
+    }
+    .Err(diag(
+        .ServiceNotAllowed,
+        "service not allowed: $name",
+        "enable \"$name\" in the compile registry",
+        span,
+    ))
+}
+
+priv fn parse_int_literal(text: str) -> Option<i64> {
+    let acc: i64 = 0
+    let i: u64 = 0
+    if text.is_empty() {
+        return .None
+    }
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - 48).to_i64()
+        let m = match try { std.i64.checked_mul(acc, 10)? } {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+        let a = match try { std.i64.checked_add(m, digit)? } {
+            .Ok(v) => v
+            .Err(_) => return .None
+        }
+        acc = a
+        i += 1
+    }
+    .Some(acc)
+}
+
+priv fn compile_expr(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<u16, Diagnostic> {
+    let expr = match ast.exprs.get_cloned(idx.to_u64()) {
+        .Some(e) => e
+        .None => {
+            return .Err(diag(
+                .InvalidProgram,
+                "missing expression node",
+                "expression index is out of bounds",
+                zero_span(),
+            ))
+        }
+    }
+    match expr.kind {
+        .Number { lexeme, number_kind } => {
+            let text = ast_string(ast, lexeme)
+            let v: Value = if number_kind == NumberKind.Int {
+                match parse_int_literal(text) {
+                    .Some(n) => Value.Int { value: n }
+                    .None => {
+                        return .Err(diag(
+                            .Syntax,
+                            "invalid number literal",
+                            "use a decimal integer that fits i64",
+                            expr.span,
+                        ))
+                    }
+                }
+            } else {
+                match try { std.num.parse_f64(text)? } {
+                    .Ok(f) => Value.Float { value: f }
+                    .Err(_) => {
+                        return .Err(diag(
+                            .Syntax,
+                            "invalid number literal",
+                            "check the floating point syntax",
+                            expr.span,
+                        ))
+                    }
+                }
+            }
+            .Ok(c.load_const(v))
+        }
+        .String { idx: sidx } => {
+            let text = ast_string(ast, sidx)
+            .Ok(c.load_string(text))
+        }
+        .Bool { value } => .Ok(c.load_const(Value.Bool { value })),
+        .Null => .Ok(c.load_const(Value.Null)),
+        .Undefined => .Ok(c.load_const(Value.Unit)),
+        .Template { start, len } => {
+            let start_i = start.to_u64()
+            let count = len.to_u64()
+            let result: u16 = 0
+            let has_result = false
+            let i: u64 = 0
+            while i < count {
+                let part = match ast.template_parts.get_cloned(start_i + i) {
+                    .Some(p) => p
+                    .None => {
+                        return .Err(diag(
+                            .InvalidProgram,
+                            "missing template part",
+                            "template part index is out of bounds",
+                            expr.span,
+                        ))
+                    }
+                }
+                let part_reg: u16 = if part.kind == TemplatePartKind.Text {
+                    let text = ast_string(ast, part.value)
+                    c.load_string(text)
+                } else {
+                    compile_expr(mut c, ast, part.value)?
+                }
+                if !has_result {
+                    if part.kind == TemplatePartKind.Text {
+                        result = part_reg
+                        has_result = true
+                    } else {
+                        let empty = c.load_string("")
+                        let dst = c.alloc_reg()
+                        let _ = c.emit(Inst { op: .StrConcat, a: dst, b: empty, c: part_reg, imm: 0 })
+                        result = dst
+                        has_result = true
+                    }
+                } else {
+                    let dst = c.alloc_reg()
+                    let _ = c.emit(Inst { op: .StrConcat, a: dst, b: result, c: part_reg, imm: 0 })
+                    result = dst
+                }
+                i += 1
+            }
+            if !has_result {
+                .Ok(c.load_string(""))
+            } else {
+                .Ok(result)
+            }
+        }
+        .Local { name_idx } => {
+            match find_binding(c, name_idx) {
+                .Some(b) => .Ok(b.reg)
+                .None => {
+                    let name = ast_string(ast, name_idx)
+                    .Err(diag(
+                        .Syntax,
+                        "undefined identifier: $name",
+                        "declare it with const or let before use",
+                        expr.span,
+                    ))
+                }
+            }
+        }
+        .Unary { op, operand } => {
+            let src = compile_expr(mut c, ast, operand)?
+            let dst = c.alloc_reg()
+            let opcode: Op = if op == UnOp.Neg { .Neg } else { .Not }
+            let _ = c.emit(Inst { op: opcode, a: dst, b: src, c: 0, imm: 0 })
+            .Ok(dst)
+        }
+        .Binary { op, lhs, rhs } => {
+            if op == BinOp.And {
+                let lhs_reg = compile_expr(mut c, ast, lhs)?
+                let result_reg = c.alloc_reg()
+                let _ = c.emit(Inst { op: .Move, a: result_reg, b: lhs_reg, c: 0, imm: 0 })
+                let jump_pc = c.emit(Inst { op: .JmpIfFalse, a: result_reg, b: 0, c: 0, imm: 0 })
+                let rhs_reg = compile_expr(mut c, ast, rhs)?
+                let _ = c.emit(Inst { op: .Move, a: result_reg, b: rhs_reg, c: 0, imm: 0 })
+                let end_pc = c.code.len().to_u32()
+                c.patch_imm(jump_pc, end_pc)
+                return .Ok(result_reg)
+            }
+            if op == BinOp.Or {
+                let lhs_reg = compile_expr(mut c, ast, lhs)?
+                let result_reg = c.alloc_reg()
+                let _ = c.emit(Inst { op: .Move, a: result_reg, b: lhs_reg, c: 0, imm: 0 })
+                let jump_pc = c.emit(Inst { op: .JmpIfTrue, a: result_reg, b: 0, c: 0, imm: 0 })
+                let rhs_reg = compile_expr(mut c, ast, rhs)?
+                let _ = c.emit(Inst { op: .Move, a: result_reg, b: rhs_reg, c: 0, imm: 0 })
+                let end_pc = c.code.len().to_u32()
+                c.patch_imm(jump_pc, end_pc)
+                return .Ok(result_reg)
+            }
+            let lhs_reg = compile_expr(mut c, ast, lhs)?
+            let rhs_reg = compile_expr(mut c, ast, rhs)?
+            let dst = c.alloc_reg()
+            let opcode: Op = match op {
+                BinOp.Add => .Add
+                BinOp.Sub => .Sub
+                BinOp.Mul => .Mul
+                BinOp.Div => .Div
+                BinOp.Mod => .Mod
+                BinOp.Eq => .Eq
+                BinOp.Ne => .Ne
+                BinOp.Lt => .Lt
+                BinOp.Le => .Le
+                BinOp.Gt => .Gt
+                BinOp.Ge => .Ge
+                BinOp.And => .Add
+                BinOp.Or => .Add
+            }
+            let _ = c.emit(Inst { op: opcode, a: dst, b: lhs_reg, c: rhs_reg, imm: 0 })
+            .Ok(dst)
+        }
+    }
+}
+
+priv fn compile_block(
+    mut c: Compiler,
+    ast: ProgramAst,
+    start: u32,
+    len: u32,
+) -> Result<(), Diagnostic> {
+    let mark = c.locals.len()
+    let start_i = start.to_u64()
+    let end_i = start_i + len.to_u64()
+    let i = start_i
+    while i < end_i {
+        compile_stmt(mut c, ast, i.to_u32())?
+        i += 1
+    }
+    c.locals.truncate(mark)
+    .Ok(())
+}
+
+priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), Diagnostic> {
+    let stmt = match ast.stmts.get_cloned(idx.to_u64()) {
+        .Some(s) => s
+        .None => {
+            return .Err(diag(
+                .InvalidProgram,
+                "missing statement node",
+                "statement index is out of bounds",
+                zero_span(),
+            ))
+        }
+    }
+    match stmt.kind {
+        .ConstDecl { name_idx, expr } => {
+            let r = compile_expr(mut c, ast, expr)?
+            c.locals.push(Binding { name_idx, reg: r, mutable: false })
+            .Ok(())
+        }
+        .LetDecl { name_idx, expr } => {
+            let r = compile_expr(mut c, ast, expr)?
+            c.locals.push(Binding { name_idx, reg: r, mutable: true })
+            .Ok(())
+        }
+        .Assign { name_idx, expr } => {
+            let binding = match find_binding(c, name_idx) {
+                .Some(b) => b
+                .None => {
+                    let name = ast_string(ast, name_idx)
+                    return .Err(diag(
+                        .Syntax,
+                        "undefined local: $name",
+                        "declare it with const or let before assigning",
+                        stmt.span,
+                    ))
+                }
+            }
+            if !binding.mutable {
+                let name = ast_string(ast, name_idx)
+                return .Err(diag(
+                    .UnsupportedSyntax,
+                    "cannot reassign const: $name",
+                    "declare the local with let to reassign it",
+                    stmt.span,
+                ))
+            }
+            let r = compile_expr(mut c, ast, expr)?
+            let _ = c.emit(Inst { op: .Move, a: binding.reg, b: r, c: 0, imm: 0 })
+            .Ok(())
+        }
+        .Return { expr, has_value } => {
+            let r: u16 = if has_value {
+                compile_expr(mut c, ast, expr)?
+            } else {
+                c.load_const(Value.Unit)
+            }
+            let _ = c.emit(Inst { op: .Succeed, a: r, b: 0, c: 0, imm: 0 })
+            .Ok(())
+        }
+        .If { cond, then_start, then_len, else_start, else_len } => {
+            let cond_reg = compile_expr(mut c, ast, cond)?
+            let false_jump = c.emit(Inst { op: .JmpIfFalse, a: cond_reg, b: 0, c: 0, imm: 0 })
+            compile_block(mut c, ast, then_start, then_len)?
+            if else_len > 0 {
+                let end_jump = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 0 })
+                let else_pc = c.code.len().to_u32()
+                c.patch_imm(false_jump, else_pc)
+                compile_block(mut c, ast, else_start, else_len)?
+                let end_pc = c.code.len().to_u32()
+                c.patch_imm(end_jump, end_pc)
+            } else {
+                let end_pc = c.code.len().to_u32()
+                c.patch_imm(false_jump, end_pc)
+            }
+            .Ok(())
+        }
+        .Yield { effect } => {
+            let e = match ast.effects.get_cloned(effect.to_u64()) {
+                .Some(e) => e
+                .None => {
+                    return .Err(diag(
+                        .InvalidProgram,
+                        "missing effect node",
+                        "effect index is out of bounds",
+                        stmt.span,
+                    ))
+                }
+            }
+            match e.kind {
+                .Gen => compile_block(mut c, ast, e.start, e.len),
+                .Succeed => {
+                    let _ = compile_expr(mut c, ast, e.expr)?
+                    .Ok(())
+                }
+                .Fail => {
+                    let r = compile_expr(mut c, ast, e.expr)?
+                    let _ = c.emit(Inst { op: .Fail, a: r, b: 0, c: 0, imm: 0 })
+                    .Ok(())
+                }
+                .ConsoleLog => {
+                    let svc_id = find_service(ast, "Console.log", e.span)?
+                    let argc = e.len.to_u16()
+                    let base = c.alloc_regs(argc)
+                    let start_i = e.start.to_u64()
+                    let mut_i: u64 = 0
+                    while mut_i < argc.to_u64() {
+                        let arg_idx = match ast.list_items.get_cloned(start_i + mut_i) {
+                            .Some(a) => a
+                            .None => {
+                                return .Err(diag(
+                                    .InvalidProgram,
+                                    "missing argument node",
+                                    "argument index is out of bounds",
+                                    e.span,
+                                ))
+                            }
+                        }
+                        let r = compile_expr(mut c, ast, arg_idx)?
+                        let _ = c.emit(Inst {
+                            op: .Move
+                            a: base + mut_i.to_u16()
+                            b: r
+                            c: 0
+                            imm: 0
+                        })
+                        mut_i += 1
+                    }
+                    let dst = c.alloc_reg()
+                    let _ = c.emit(Inst {
+                        op: .CallSvc
+                        a: dst
+                        b: base
+                        c: argc
+                        imm: svc_id
+                    })
+                    .Ok(())
+                }
+                .ClockNow => {
+                    let svc_id = find_service(ast, "Clock.now", e.span)?
+                    let dst = c.alloc_reg()
+                    let _ = c.emit(Inst {
+                        op: .CallSvc
+                        a: dst
+                        b: 0
+                        c: 0
+                        imm: svc_id
+                    })
+                    .Ok(())
+                }
+                .ToolCall => {
+                    if e.len > 1 {
+                        return .Err(diag(
+                            .Syntax,
+                            "tool calls accept at most one argument",
+                            "pass one expression",
+                            e.span,
+                        ))
+                    }
+                    if e.tool_idx.to_u64() >= ast.tools.len() {
+                        return .Err(diag(
+                            .InvalidProgram,
+                            "tool id out of bounds",
+                            "tool index must refer to a registered tool",
+                            e.span,
+                        ))
+                    }
+                    let base: u16 = if e.len == 1 {
+                        let arg_idx = match ast.list_items.get_cloned(e.start.to_u64()) {
+                            .Some(a) => a
+                            .None => {
+                                return .Err(diag(
+                                    .InvalidProgram,
+                                    "missing argument node",
+                                    "argument index is out of bounds",
+                                    e.span,
+                                ))
+                            }
+                        }
+                        let arg_reg = c.alloc_reg()
+                        let r = compile_expr(mut c, ast, arg_idx)?
+                        let _ = c.emit(Inst { op: .Move, a: arg_reg, b: r, c: 0, imm: 0 })
+                        arg_reg
+                    } else {
+                        0
+                    }
+                    let dst = c.alloc_reg()
+                    let _ = c.emit(Inst {
+                        op: .CallTool
+                        a: dst
+                        b: base
+                        c: e.len.to_u16()
+                        imm: e.tool_idx
+                    })
+                    .Ok(())
+                }
+            }
+        }
+    }
+}
+
+/// Lowers a validated M1 AST to verified register bytecode.
+pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
+    let c = Compiler {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        code: Vec.new()
+        locals: Vec.new()
+        next_reg: 0
+        max_reg: 1
+    }
+    let entry = ast.entry_effect
+    match entry.kind {
+        .Gen => {
+            compile_block(mut c, ast, entry.start, entry.len)?
+            let unit_reg = c.load_const(Value.Unit)
+            let _ = c.emit(Inst { op: .Succeed, a: unit_reg, b: 0, c: 0, imm: 0 })
+        }
+        .Succeed => {
+            let r = compile_expr(mut c, ast, entry.expr)?
+            let _ = c.emit(Inst { op: .Succeed, a: r, b: 0, c: 0, imm: 0 })
+        }
+        .Fail => {
+            let r = compile_expr(mut c, ast, entry.expr)?
+            let _ = c.emit(Inst { op: .Fail, a: r, b: 0, c: 0, imm: 0 })
+        }
+        _ => {
+            return .Err(diag(
+                .UnsupportedApi,
+                "entry must be an Effect expression",
+                "use Effect.gen, Effect.succeed, or Effect.fail",
+                entry.span,
+            ))
+        }
+    }
+
+    let bytes: Vec<u8> = Vec.new()
+    let spans: Vec<StrSpan> = Vec.new()
+    for s in c.strings {
+        let off = bytes.len().to_u32()
+        let len = s.len().to_u32()
+        std.Vec.push_str(mut bytes, s)
+        spans.push(StrSpan { off, len })
+    }
+    let services: Vec<str> = Vec.new()
+    for s in ast.services {
+        services.push(s.clone())
+    }
+    let tools: Vec<str> = Vec.new()
+    for t in ast.tools {
+        tools.push(t.clone())
+    }
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta {
+        entry_pc: 0
+        reg_count: c.max_reg
+        param_count: 0
+        max_handler_depth: 0
+    })
+    let p = Program {
+        const_pool: std.mem.take(mut c.const_pool)
+        strings: bytes
+        string_spans: spans
+        services
+        tools
+        functions: funcs
+        code: std.mem.take(mut c.code)
+    }
+    match verify_program(p) {
+        .Ok(_) => .Ok(p)
+        .Err(d) => .Err(d)
+    }
+}
+
+/// Parses, allow-list-validates, compiles, and verifies one M1 program.
+pub fn compile_source_m1(source: str, registry: Registry) -> Result<Program, Diagnostic> {
+    let ast = parse_m1(source, registry)?
+    compile_m1(ast)
+}
+
+test "compile_source_m1 lowers precedence, templates and utf-8 strings" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const who = "世界"
+    return `héllo ${who} — ${1 + 2 * 3}`
+})"#
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let has_concat = false
+            for inst in p.code {
+                if inst.op == Op.StrConcat {
+                    has_concat = true
+                }
+            }
+            assert has_concat
+            assert p.strings.len() > 0
+            assert p.functions.len() == 1
+            assert p.functions[0].param_count == 0
+            match verify_program(p) {
+                .Ok(_) => {}
+                .Err(_) => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "compile_m1 rejects an unbound local identifier with E_SYNTAX" {
+    let strings: Vec<str> = Vec.new()
+    strings.push("missing")
+    let exprs: Vec<Expr> = Vec.new()
+    exprs.push(Expr {
+        kind: ExprKind.Local { name_idx: 0 }
+        span: zero_span()
+    })
+    let effects: Vec<EffectExpr> = Vec.new()
+    effects.push(EffectExpr {
+        kind: .Succeed
+        span: zero_span()
+        expr: 0
+        start: 0
+        len: 0
+        name_idx: 0
+        tool_idx: std.u32.MAX
+    })
+    let entry = match effects.get_cloned(0) {
+        .Some(e) => e
+        .None => EffectExpr {
+            kind: .Succeed
+            span: zero_span()
+            expr: 0
+            start: 0
+            len: 0
+            name_idx: 0
+            tool_idx: std.u32.MAX
+        }
+    }
+    let ast = ProgramAst {
+        services: Vec.new()
+        tools: Vec.new()
+        imported_console: false
+        imported_clock: false
+        imported_tools: Vec.new()
+        has_export_default: false
+        entry_effect: entry
+        exprs
+        stmts: Vec.new()
+        effects
+        list_items: Vec.new()
+        template_parts: Vec.new()
+        strings
+        local_names: Vec.new()
+    }
+    match compile_m1(ast) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("undefined identifier")
+        }
+        .Ok(_) => assert false
+    }
+}
