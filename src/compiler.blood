@@ -253,6 +253,180 @@ priv fn ast_string(ast: ProgramAst, idx: u32) -> str {
     }
 }
 
+priv fn push_json_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            let hi = b / 16
+            let lo = b % 16
+            let hch: u8 = if hi < 10 { 48 + hi } else { 55 + hi }
+            let lch: u8 = if lo < 10 { 48 + lo } else { 55 + lo }
+            out.push_byte(hch)
+            out.push_byte(lch)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+priv fn schema_primitive_str(kind: SchemaKind) -> Option<str> {
+    match kind {
+        .Str => .Some("string")
+        .Number => .Some("number")
+        .Int => .Some("int")
+        .Boolean => .Some("boolean")
+        _ => .None
+    }
+}
+
+priv fn schema_field_type(ast: ProgramAst, node_idx: u32) -> Result<(str, bool), Diagnostic> {
+    let node = match ast.schemas.get_cloned(node_idx.to_u64()) {
+        .Some(n) => n
+        .None => {
+            return .Err(diag(
+                .InvalidProgram,
+                "missing schema node",
+                "schema node index is out of bounds",
+                zero_span(),
+            ))
+        }
+    }
+    match node.kind {
+        .Optional { inner } => {
+            let inner_node = match ast.schemas.get_cloned(inner.to_u64()) {
+                .Some(n) => n
+                .None => {
+                    return .Err(diag(
+                        .InvalidProgram,
+                        "missing schema node",
+                        "schema node index is out of bounds",
+                        zero_span(),
+                    ))
+                }
+            }
+            match schema_primitive_str(inner_node.kind) {
+                .Some(name) => .Ok((name, true))
+                .None => .Err(diag(
+                    .UnsupportedApi,
+                    "Schema.optional requires a primitive schema",
+                    "use Schema.String, Schema.Number, Schema.Int, or Schema.Boolean",
+                    zero_span(),
+                ))
+            }
+        }
+        .Object { .. } => .Err(diag(
+            .UnsupportedApi,
+            "nested schemas are not supported",
+            "use primitive or Schema.optional(primitive) fields",
+            zero_span(),
+        )),
+        kind => match schema_primitive_str(kind) {
+            .Some(name) => .Ok((name, false))
+            .None => .Err(diag(
+                .UnsupportedApi,
+                "unsupported schema node",
+                "use Schema.Struct with primitive fields",
+                zero_span(),
+            ))
+        }
+    }
+}
+
+priv fn schema_descriptor(ast: ProgramAst, node_idx: u32) -> Result<str, Diagnostic> {
+    let node = match ast.schemas.get_cloned(node_idx.to_u64()) {
+        .Some(n) => n
+        .None => {
+            return .Err(diag(
+                .InvalidProgram,
+                "missing schema node",
+                "schema node index is out of bounds",
+                zero_span(),
+            ))
+        }
+    }
+    match node.kind {
+        .Object { start, len } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"type\":\"object\",\"fields\":{")
+            let i: u64 = 0
+            while i < len.to_u64() {
+                let field = match ast.schema_fields.get_cloned(start.to_u64() + i) {
+                    .Some(f) => f
+                    .None => {
+                        return .Err(diag(
+                            .InvalidProgram,
+                            "missing schema field",
+                            "schema field index is out of bounds",
+                            zero_span(),
+                        ))
+                    }
+                }
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                let key = ast_string(ast, field.key_idx)
+                push_json_escaped_str(mut out, key)
+                let typed = schema_field_type(ast, field.schema)?
+                out.push_str(":{\"type\":\"")
+                out.push_str(typed.0)
+                out.push_str("\",\"optional\":")
+                if typed.1 {
+                    out.push_str("true")
+                } else {
+                    out.push_str("false")
+                }
+                out.push_byte('}')
+                i += 1
+            }
+            out.push_str("}}")
+            .Ok(std.text.from_utf8_lossy(out.view_of()))
+        }
+        .Optional { .. } => {
+            let typed = schema_field_type(ast, node_idx)?
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"type\":\"")
+            out.push_str(typed.0)
+            out.push_str("\",\"optional\":true}")
+            .Ok(std.text.from_utf8_lossy(out.view_of()))
+        }
+        kind => match schema_primitive_str(kind) {
+            .Some(name) => {
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"type\":\"")
+                out.push_str(name)
+                out.push_str("\"}")
+                .Ok(std.text.from_utf8_lossy(out.view_of()))
+            }
+            .None => .Err(diag(
+                .UnsupportedApi,
+                "unsupported schema node",
+                "use Schema.Struct with primitive fields",
+                zero_span(),
+            ))
+        }
+    }
+}
+
 priv fn find_service(ast: ProgramAst, name: str, span: Span) -> Result<u32, Diagnostic> {
     let i: u32 = 0
     for s in ast.services {
@@ -413,6 +587,10 @@ priv fn scan_expr_refs(
             if cap != std.u32.MAX {
                 scan_expr_refs(ast, cap, mut used, mut declared, depth + 1)?
             }
+        }
+        .Schema { .. } => {}
+        .SchemaDecode { input, .. } => {
+            scan_expr_refs(ast, input, mut used, mut declared, depth + 1)?
         }
     }
     .Ok(())
@@ -1117,6 +1295,29 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
                 b: base_reg
                 c: cap_reg
                 imm: 0
+            })
+            .Ok(dst)
+        }
+        .Schema { .. } => {
+            .Err(diag(
+                .UnsupportedApi,
+                "schema cannot be used as a runtime value",
+                "pass the schema as the first argument to Schema.decode",
+                expr.span,
+            ))
+        }
+        .SchemaDecode { schema_idx, input } => {
+            let desc = schema_descriptor(ast, schema_idx)?
+            let sidx = c.intern_string(desc)
+            let cidx = c.intern_const(Value.Str { idx: sidx })
+            let input_reg = compile_expr(mut c, ast, input)?
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst {
+                op: .SchemaDecode
+                a: dst
+                b: input_reg
+                c: 0
+                imm: cidx
             })
             .Ok(dst)
         }
@@ -2069,6 +2270,16 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
     }
     match stmt.kind {
         .ConstDecl { name_idx, expr } => {
+            let is_schema = match ast.exprs.get_cloned(expr.to_u64()) {
+                .Some(e) => match e.kind {
+                    .Schema { .. } => true
+                    _ => false
+                }
+                .None => false
+            }
+            if is_schema {
+                return .Ok(())
+            }
             let r = compile_expr(mut c, ast, expr)?
             let dst = c.alloc_reg()?
             let _ = c.emit(Inst { op: .Move, a: dst, b: r, c: 0, imm: 0 })
@@ -2785,6 +2996,7 @@ test "compile_m1 rejects an unbound local identifier with E_SYNTAX" {
         imported_ref: false
         imported_fiber: false
         imported_schedule: false
+        imported_schema: false
         imported_tools: Vec.new()
         has_export_default: false
         entry_effect: entry
@@ -2795,6 +3007,8 @@ test "compile_m1 rejects an unbound local identifier with E_SYNTAX" {
         list_items: Vec.new()
         obj_entries: Vec.new()
         template_parts: Vec.new()
+        schemas: Vec.new()
+        schema_fields: Vec.new()
         strings
         local_names: Vec.new()
     }
@@ -2866,6 +3080,7 @@ test "compile_m1 rejects programs exceeding maximum register count" {
         imported_ref: false
         imported_fiber: false
         imported_schedule: false
+        imported_schema: false
         imported_tools: Vec.new()
         has_export_default: false
         entry_effect: entry
@@ -2876,6 +3091,8 @@ test "compile_m1 rejects programs exceeding maximum register count" {
         list_items: Vec.new()
         obj_entries: Vec.new()
         template_parts: Vec.new()
+        schemas: Vec.new()
+        schema_fields: Vec.new()
         strings
         local_names: Vec.new()
     }

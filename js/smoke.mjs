@@ -1104,4 +1104,207 @@ if (eagerBadScheduleRun.status === "failed") {
   );
 }
 
+// ---------------------------------------------------------------------------
+// M3 Schema.decode over std.json.Cursor.
+// ---------------------------------------------------------------------------
+const schemaToolOutput = JSON.stringify({
+  name: "Ada",
+  age: 37,
+  score: 9.5,
+  active: true,
+  tag: "beta",
+});
+const schemaToolRun = await client.run(
+  `import { Effect, Schema } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    const User = Schema.Struct({
+        name: Schema.String,
+        age: Schema.Int,
+        score: Schema.Number,
+        active: Schema.Boolean,
+        tag: Schema.optional(Schema.String),
+    })
+    const raw = yield* search("user")
+    return Schema.decode(User, raw)
+})`,
+  {
+    tools: ["search"],
+    handlers: { search: async () => schemaToolOutput },
+  },
+);
+assertEqual(schemaToolRun.status, "done", "M3 Schema.decode on tool output completes");
+if (schemaToolRun.status === "done") {
+  assertDeepEqual(
+    schemaToolRun.value,
+    { name: "Ada", age: 37, score: 9.5, active: true, tag: "beta" },
+    "M3 Schema.decode returns decoded object with optional field",
+  );
+}
+
+const schemaFailRaw = JSON.stringify('{"age":1.5}');
+const schemaFailRun = await client.run(`import { Effect, Schema } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const S = Schema.Struct({ age: Schema.Int })
+    return Schema.decode(S, ${schemaFailRaw})
+}), (e) => Effect.succeed("caught:" + e))`);
+assertEqual(schemaFailRun.status, "done", "M3 Schema.decode fractional int is catchable");
+if (schemaFailRun.status === "done") {
+  assert(
+    typeof schemaFailRun.value === "string" &&
+      schemaFailRun.value.startsWith("caught:DecodeError") &&
+      schemaFailRun.value.includes("age") &&
+      schemaFailRun.value.includes("expected int"),
+    "M3 Schema.decode failure names field and expected type",
+  );
+}
+
+const schemaExtraRaw = JSON.stringify('{"name":"Ada","age":1,"extra":2}');
+const schemaExtraRun = await client.run(`import { Effect, Schema } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const S = Schema.Struct({ name: Schema.String, age: Schema.Int })
+    return Schema.decode(S, ${schemaExtraRaw})
+}), (e) => Effect.succeed("caught:" + e))`);
+assertEqual(schemaExtraRun.status, "done", "M3 Schema.decode extra field is catchable");
+if (schemaExtraRun.status === "done") {
+  assert(
+    typeof schemaExtraRun.value === "string" &&
+      schemaExtraRun.value.includes("unexpected field 'extra'"),
+    "M3 Schema.decode rejects unexpected field",
+  );
+}
+
+const schemaDupRaw = JSON.stringify('{"name":"Ada","age":1,"age":2}');
+const schemaDupRun = await client.run(`import { Effect, Schema } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const S = Schema.Struct({ name: Schema.String, age: Schema.Int })
+    return Schema.decode(S, ${schemaDupRaw})
+}), (e) => Effect.succeed("caught:" + e))`);
+assertEqual(schemaDupRun.status, "done", "M3 Schema.decode duplicate field is catchable");
+if (schemaDupRun.status === "done") {
+  assert(
+    typeof schemaDupRun.value === "string" &&
+      schemaDupRun.value.includes("duplicate field 'age'"),
+    "M3 Schema.decode rejects duplicate field",
+  );
+}
+
+const schemaAbsentRaw = JSON.stringify('{"name":"Ada","age":1}');
+const schemaAbsentRun = await client.run(`import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ name: Schema.String, age: Schema.Int, tag: Schema.optional(Schema.String) })
+    return Schema.decode(S, ${schemaAbsentRaw})
+})`);
+assertEqual(schemaAbsentRun.status, "done", "M3 Schema.decode absent optional completes");
+if (schemaAbsentRun.status === "done") {
+  assertDeepEqual(
+    schemaAbsentRun.value,
+    { name: "Ada", age: 1 },
+    "M3 Schema.decode omits absent optional field",
+  );
+}
+
+const schemaRuntimeValue = client.compile(`import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ a: Schema.Int })
+    return S
+})`);
+assertEqual(schemaRuntimeValue.ok, false, "M3 Schema const cannot be used as a runtime value");
+if (schemaRuntimeValue.ok === false) {
+  assertEqual(
+    schemaRuntimeValue.error.code,
+    "E_UNSUPPORTED_API",
+    "M3 Schema runtime value reports E_UNSUPPORTED_API",
+  );
+  assert(
+    schemaRuntimeValue.error.message.includes("schema cannot be used as a runtime value"),
+    "M3 Schema runtime value diagnostic message",
+  );
+}
+
+const schemaNumberOverflowRaw = JSON.stringify('{"v":1e309}');
+const schemaNumberOverflowRun = await client.run(`import { Effect, Schema } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const S = Schema.Struct({ v: Schema.Number })
+    return Schema.decode(S, ${schemaNumberOverflowRaw})
+}), (e) => Effect.succeed("caught:" + e))`);
+assertEqual(schemaNumberOverflowRun.status, "done", "M3 Schema.Number overflow is catchable");
+if (schemaNumberOverflowRun.status === "done") {
+  assert(
+    typeof schemaNumberOverflowRun.value === "string" &&
+      schemaNumberOverflowRun.value.includes("field 'v'") &&
+      schemaNumberOverflowRun.value.includes("non-finite number"),
+    "M3 Schema.Number overflow names field and non-finite number",
+  );
+}
+
+const schemaIntRangeRaw = JSON.stringify('{"v":-9223372036854775809}');
+const schemaIntRangeRun = await client.run(`import { Effect, Schema } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const S = Schema.Struct({ v: Schema.Int })
+    return Schema.decode(S, ${schemaIntRangeRaw})
+}), (e) => Effect.succeed("caught:" + e))`);
+assertEqual(schemaIntRangeRun.status, "done", "M3 Schema.Int range overflow is catchable");
+if (schemaIntRangeRun.status === "done") {
+  assert(
+    typeof schemaIntRangeRun.value === "string" &&
+      schemaIntRangeRun.value.includes("field 'v'") &&
+      schemaIntRangeRun.value.includes("out-of-range number"),
+    "M3 Schema.Int range overflow names field and out-of-range number",
+  );
+}
+
+const schemaRoundTripRaw = JSON.stringify(
+  '{"__proto__":"proto","content-type":"json","café 🚀":"rocket","max":9223372036854775807,"min":-9223372036854775808}',
+);
+const schemaRoundTripRun = await client.run(`import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({
+        "__proto__": Schema.String,
+        "content-type": Schema.String,
+        "café 🚀": Schema.String,
+        "max": Schema.Int,
+        "min": Schema.Int,
+    })
+    return Schema.decode(S, ${schemaRoundTripRaw})
+})`);
+assertEqual(schemaRoundTripRun.status, "done", "M3 Schema.decode round-trip completes");
+if (schemaRoundTripRun.status === "done") {
+  const value = schemaRoundTripRun.value;
+  assert(
+    value !== null && typeof value === "object",
+    "M3 Schema.decode round-trip returns an object",
+  );
+  assert(
+    Object.prototype.hasOwnProperty.call(value, "__proto__") &&
+      value["__proto__"] === "proto",
+    "M3 Schema.decode round-trips __proto__ as an own field",
+  );
+  assert(
+    value["content-type"] === "json",
+    "M3 Schema.decode round-trips hyphenated keys",
+  );
+  assert(
+    value["café 🚀"] === "rocket",
+    "M3 Schema.decode round-trips unicode keys and values",
+  );
+  assert(value.max === 9223372036854775807n, "M3 Schema.decode round-trips i64 max");
+  assert(value.min === -9223372036854775808n, "M3 Schema.decode round-trips i64 min");
+}
+
+const schemaDollarIntRaw = JSON.stringify('{"$int":42}');
+const schemaDollarIntRun = await client.run(`import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ "$int": Schema.Int })
+    return Schema.decode(S, ${schemaDollarIntRaw})
+})`);
+assertEqual(schemaDollarIntRun.status, "done", "M3 Schema.decode single $int key completes");
+if (schemaDollarIntRun.status === "done") {
+  assertDeepEqual(
+    schemaDollarIntRun.value,
+    { $int: 42 },
+    "M3 Schema.decode preserves single-key $int object",
+  );
+}
+
 console.log(`ok: ${assertions} assertions passed`);

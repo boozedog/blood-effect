@@ -5441,3 +5441,767 @@ Effect.gen(function* () {
         .None => assert false
     }
 }
+
+priv fn schema_guest_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn run_schema_pair(raw_json: str) -> M1Outcome {
+    let src = "import { Effect, Schema } from \"effect\"\nEffect.gen(function* () {\n    const S = Schema.Struct({ name: Schema.String, age: Schema.Int })\n    const raw = ${schema_guest_quote(raw_json)}\n    return Schema.decode(S, raw)\n})"
+    run_m1_source(src, [], [], Limits.default_limits())
+}
+
+priv fn schema_failed_message(outcome: M1Outcome) -> Option<str> {
+    match outcome {
+        M1Outcome { vm: .Some(vm), status: .Failed { error, .. } } => {
+            let inner = match error {
+                .Error { idx } => match vm.get_error(idx) {
+                    .Some(v) => v
+                    .None => error
+                }
+                other => other
+            }
+            match inner {
+                .Str { idx } => vm.get_str(idx)
+                .Error { idx } => match vm.get_error(idx) {
+                    .Some(.Str { idx: sidx }) => vm.get_str(sidx)
+                    _ => .None
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn run_schema_named_field(kind: str, field: str, raw_json: str) -> M1Outcome {
+    let src = "import { Effect, Schema } from \"effect\"\nEffect.gen(function* () {\n    const S = Schema.Struct({ ${schema_guest_quote(field)}: Schema.${kind} })\n    const raw = ${schema_guest_quote(raw_json)}\n    return Schema.decode(S, raw)\n})"
+    run_m1_source(src, [], [], Limits.default_limits())
+}
+
+priv fn run_crafted_schema_descriptor(desc: str, input: str) -> Result<(), str> {
+    let spans: Vec<StrSpan> = Vec.new()
+    spans.push(StrSpan { off: 0, len: input.len().to_u32() })
+    spans.push(StrSpan { off: input.len().to_u32(), len: desc.len().to_u32() })
+    let bytes: Vec<u8> = Vec.new()
+    std.Vec.push_str(mut bytes, input)
+    std.Vec.push_str(mut bytes, desc)
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Str { idx: 0 })
+    pool.push(Value.Str { idx: 1 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .SchemaDecode, a: 1, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 1, b: 0, c: 0, imm: 0 })
+    let prog = Program {
+        const_pool: pool
+        strings: bytes
+        string_spans: spans
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(prog)
+    match vm.step(Limits.default_limits()) {
+        .Done { .. } => .Ok(())
+        .Failed { error: .Error { idx }, .. } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(msg) => .Err(msg)
+                    .None => .Err("missing error")
+                }
+                _ => .Err("missing error")
+            }
+        }
+        _ => .Err("unexpected outcome")
+    }
+}
+
+test "M3 Schema.decode primitives optional and inline struct" {
+    let src = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const raw = "{\"name\":\"Ada\",\"age\":37,\"score\":1.5,\"active\":true,\"tag\":\"x\"}"
+    return Schema.decode(Schema.Struct({
+        name: Schema.String,
+        age: Schema.Int,
+        score: Schema.Number,
+        active: Schema.Boolean,
+        tag: Schema.optional(Schema.String),
+        missing: Schema.optional(Schema.Int),
+    }), raw)
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Object { idx }, .. } } => {
+            assert vm.object_len(idx) == .Some(5)
+            match obj_field(vm, idx, "name") {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("Ada")
+                _ => assert false
+            }
+            match obj_field(vm, idx, "age") {
+                .Some(.Int { value }) => assert value == 37
+                _ => assert false
+            }
+            match obj_field(vm, idx, "score") {
+                .Some(.Float { value }) => assert value == 1.5
+                _ => assert false
+            }
+            match obj_field(vm, idx, "active") {
+                .Some(.Bool { value }) => assert value
+                _ => assert false
+            }
+            match obj_field(vm, idx, "tag") {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("x")
+                _ => assert false
+            }
+            match obj_field(vm, idx, "missing") {
+                .None => {}
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Schema.decode const binding scopes callbacks and catchAll" {
+    let src = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const User = Schema.Struct({
+        name: Schema.String,
+        "content-type": Schema.String,
+        "café": Schema.Int,
+    })
+    const raws = ["{\"name\":\"A\",\"content-type\":\"json\",\"café\":1}", "{\"name\":\"B\",\"content-type\":\"text\",\"café\":2}"]
+    const decoded = raws.map((s) => Schema.decode(User, s))
+    let picked = 0
+    if (true) {
+        const first = Schema.decode(User, raws[0])
+        picked = first.name === "A"
+    } else {
+        const other = Schema.decode(User, raws[1])
+        picked = other.name === "B"
+    }
+    return { decoded, picked }
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Object { idx }, .. } } => {
+            match obj_field(vm, idx, "decoded") {
+                .Some(.Array { idx: arr }) => {
+                    assert vm.array_len(arr) == .Some(2)
+                    match vm.array_get(arr, 0) {
+                        .Some(.Object { idx: o0 }) => {
+                            match obj_field(vm, o0, "content-type") {
+                                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("json")
+                                _ => assert false
+                            }
+                            match obj_field(vm, o0, "café") {
+                                .Some(.Int { value }) => assert value == 1
+                                _ => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+            match obj_field(vm, idx, "picked") {
+                .Some(.Bool { value }) => assert value
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    let catch_src = r#"import { Effect, Schema } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const S = Schema.Struct({ age: Schema.Int })
+    return Schema.decode(S, "{\"age\":1.5}")
+}), (e) => Effect.succeed("caught:" + e))"#
+    match run_m1_source(catch_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            match vm.get_str(idx) {
+                .Some(msg) => {
+                    assert std.text.starts_with(msg, "caught:DecodeError")
+                    assert msg.contains("age")
+                    assert msg.contains("int")
+                }
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Schema.decode escaped keys empty schema and deep nesting" {
+    let src = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({
+        "content-type": Schema.String,
+        "café": Schema.Int,
+        "q\"uote\\slash": Schema.String,
+    })
+    const raw = "{\"content-type\":\"json\",\"café\":3,\"q\\\"uote\\\\slash\":\"ok\"}"
+    return Schema.decode(S, raw)
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Object { idx }, .. } } => {
+            match obj_field(vm, idx, "content-type") {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("json")
+                _ => assert false
+            }
+            match obj_field(vm, idx, "café") {
+                .Some(.Int { value }) => assert value == 3
+                _ => assert false
+            }
+            match obj_field(vm, idx, "q\"uote\\slash") {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("ok")
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    let empty_src = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({})
+    return Schema.decode(S, "{}")
+})"#
+    match run_m1_source(empty_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Object { idx }, .. } } => {
+            assert vm.object_len(idx) == .Some(0)
+        }
+        _ => assert false
+    }
+    let extra = run_schema_pair("{\"name\":\"Ada\",\"age\":1,\"extra\":2}")
+    match schema_failed_message(extra) {
+        .Some(msg) => {
+            assert msg.contains("DecodeError")
+            assert msg.contains("unexpected field 'extra'")
+        }
+        .None => assert false
+    }
+    let deep_bytes = std.bytes.Bytes.new()
+    deep_bytes.push_str("{\"name\":")
+    let d: u64 = 0
+    while d < 100 {
+        deep_bytes.push_byte('[')
+        d += 1
+    }
+    let d2: u64 = 0
+    while d2 < 100 {
+        deep_bytes.push_byte(']')
+        d2 += 1
+    }
+    deep_bytes.push_byte('}')
+    let deep_raw = std.text.from_utf8_lossy(deep_bytes.view_of())
+    match schema_failed_message(run_schema_pair(deep_raw)) {
+        .Some(msg) => {
+            assert msg.contains("field 'name'")
+            assert msg.contains("expected string")
+            assert msg.contains("got array")
+        }
+        .None => assert false
+    }
+}
+
+test "M3 Schema.decode diagnostics name field and expected type" {
+    let missing = run_schema_pair("{\"name\":\"Ada\"}")
+    match schema_failed_message(missing) {
+        .Some(msg) => assert msg.contains("missing required field 'age'")
+        .None => assert false
+    }
+    let unexpected = run_schema_pair("{\"name\":\"Ada\",\"age\":1,\"nope\":true}")
+    match schema_failed_message(unexpected) {
+        .Some(msg) => assert msg.contains("unexpected field 'nope'")
+        .None => assert false
+    }
+    let duplicate = run_schema_pair("{\"name\":\"Ada\",\"age\":1,\"age\":2}")
+    match schema_failed_message(duplicate) {
+        .Some(msg) => assert msg.contains("duplicate field 'age'")
+        .None => assert false
+    }
+    let wrong_string = run_schema_pair("{\"name\":1,\"age\":1}")
+    match schema_failed_message(wrong_string) {
+        .Some(msg) => {
+            assert msg.contains("field 'name'")
+            assert msg.contains("expected string, got number")
+        }
+        .None => assert false
+    }
+    let wrong_int = run_schema_pair("{\"name\":\"Ada\",\"age\":true}")
+    match schema_failed_message(wrong_int) {
+        .Some(msg) => {
+            assert msg.contains("field 'age'")
+            assert msg.contains("expected int, got boolean")
+        }
+        .None => assert false
+    }
+    let fractional = run_schema_pair("{\"name\":\"Ada\",\"age\":1.5}")
+    match schema_failed_message(fractional) {
+        .Some(msg) => {
+            assert msg.contains("field 'age'")
+            assert msg.contains("expected int, got fractional number")
+        }
+        .None => assert false
+    }
+    let overflow = run_schema_pair("{\"name\":\"Ada\",\"age\":9223372036854775808}")
+    match schema_failed_message(overflow) {
+        .Some(msg) => {
+            assert msg.contains("field 'age'")
+            assert msg.contains("expected int")
+            assert msg.contains("out-of-range")
+        }
+        .None => assert false
+    }
+    let optional_null_src = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ name: Schema.String, opt: Schema.optional(Schema.String) })
+    return Schema.decode(S, "{\"name\":\"Ada\",\"opt\":null}")
+})"#
+    match run_m1_source(optional_null_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(msg) => {
+                        assert msg.contains("field 'opt'")
+                        assert msg.contains("expected string, got null")
+                    }
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    let number_bool_src = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ n: Schema.Number, b: Schema.Boolean })
+    return Schema.decode(S, "{\"n\":\"1\",\"b\":1}")
+})"#
+    match run_m1_source(number_bool_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(msg) => {
+                        assert msg.contains("field 'n'")
+                        assert msg.contains("expected number, got string")
+                    }
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    let bool_src = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ b: Schema.Boolean })
+    return Schema.decode(S, "{\"b\":1}")
+})"#
+    match run_m1_source(bool_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(msg) => assert msg.contains("field 'b'") && msg.contains("expected boolean, got number")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Schema.decode rejects malformed inputs without trapping" {
+    let malformed = run_schema_pair("{\"name\":\"Ada\",")
+    match schema_failed_message(malformed) {
+        .Some(msg) => assert msg.contains("DecodeError")
+        .None => assert false
+    }
+    let trailing = run_schema_pair("{\"name\":\"Ada\",\"age\":1} extra")
+    match schema_failed_message(trailing) {
+        .Some(msg) => assert msg.contains("trailing")
+        .None => assert false
+    }
+    let empty = run_schema_pair("")
+    match schema_failed_message(empty) {
+        .Some(msg) => assert msg.contains("DecodeError")
+        .None => assert false
+    }
+    let array_root = run_schema_pair("[1,2]")
+    match schema_failed_message(array_root) {
+        .Some(msg) => assert msg.contains("expected JSON object")
+        .None => assert false
+    }
+    let scalar_root = run_schema_pair("42")
+    match schema_failed_message(scalar_root) {
+        .Some(msg) => assert msg.contains("expected JSON object")
+        .None => assert false
+    }
+    let non_string_src = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ name: Schema.String })
+    return Schema.decode(S, 123)
+})"#
+    match run_m1_source(non_string_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(msg) => assert msg.contains("expected JSON string")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Schema.decode memory limit is uncatchable" {
+    let src = r#"import { Effect, Schema } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    const S = Schema.Struct({ name: Schema.String })
+    return Schema.decode(S, "{\"name\":\"Ada\"}")
+}), (e) => Effect.succeed("caught"))"#
+    assert src.contains("Schema.decode")
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let handler_cap = p.functions[0].max_handler_depth.to_u64() * 64
+            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * mem_size_of_value() + handler_cap * 12
+            let d = Limits.default_limits()
+            d.max_memory_bytes = base + 4
+            let vm = Vm.new(p)
+            match vm.step(d) {
+                .LimitExceeded { limit: .Memory, .. } => {}
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M3 Schema.decode malformed crafted descriptor is a clean runtime error" {
+    let spans: Vec<StrSpan> = Vec.new()
+    spans.push(StrSpan { off: 0, len: 2 })
+    spans.push(StrSpan { off: 2, len: 7 })
+    let bytes: Vec<u8> = Vec.new()
+    bytes.push('{')
+    bytes.push('}')
+    bytes.push('n')
+    bytes.push('o')
+    bytes.push('t')
+    bytes.push('j')
+    bytes.push('s')
+    bytes.push('o')
+    bytes.push('n')
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Str { idx: 0 })
+    pool.push(Value.Str { idx: 1 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .SchemaDecode, a: 1, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 1, b: 0, c: 0, imm: 0 })
+    let prog = Program {
+        const_pool: pool
+        strings: bytes
+        string_spans: spans
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(prog)
+    match vm.step(Limits.default_limits()) {
+        .Failed { error: .Error { idx }, .. } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(msg) => {
+                        assert msg.contains("DecodeError")
+                        assert msg.contains("invalid schema descriptor")
+                    }
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Schema.Int and Schema.Number numeric boundaries" {
+    let int_ok_raw: Vec<str> = Vec.new()
+    let int_ok_val: Vec<i64> = Vec.new()
+    int_ok_raw.push(r#"{"v":0}"#)
+    int_ok_val.push(0)
+    int_ok_raw.push(r#"{"v":-0}"#)
+    int_ok_val.push(0)
+    int_ok_raw.push(r#"{"v":9223372036854775807}"#)
+    int_ok_val.push(9223372036854775807)
+    int_ok_raw.push(r#"{"v":-9223372036854775808}"#)
+    int_ok_val.push(-9223372036854775807 - 1)
+    assert int_ok_raw.len() == 4
+    let i: u64 = 0
+    while i < int_ok_raw.len() {
+        let raw = match int_ok_raw.get_cloned(i) {
+            .Some(s) => s
+            .None => ""
+        }
+        let expected = match int_ok_val.get_cloned(i) {
+            .Some(v) => v
+            .None => 0
+        }
+        match run_schema_named_field("Int", "v", raw) {
+            M1Outcome { vm: .Some(vm), status: .Done { value: .Object { idx }, .. } } => {
+                match obj_field(vm, idx, "v") {
+                    .Some(.Int { value }) => assert value == expected
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        i += 1
+    }
+    let int_bad_raw: Vec<str> = Vec.new()
+    let int_bad_detail: Vec<str> = Vec.new()
+    int_bad_raw.push(r#"{"v":1.0}"#)
+    int_bad_detail.push("non-integer number")
+    int_bad_raw.push(r#"{"v":1e2}"#)
+    int_bad_detail.push("non-integer number")
+    int_bad_raw.push(r#"{"v":1e-2}"#)
+    int_bad_detail.push("fractional number")
+    int_bad_raw.push(r#"{"v":1e309}"#)
+    int_bad_detail.push("non-finite number")
+    int_bad_raw.push(r#"{"v":-1e309}"#)
+    int_bad_detail.push("non-finite number")
+    int_bad_raw.push(r#"{"v":9223372036854775808}"#)
+    int_bad_detail.push("out-of-range number")
+    int_bad_raw.push(r#"{"v":-9223372036854775809}"#)
+    int_bad_detail.push("out-of-range number")
+    int_bad_raw.push(r#"{"v":1e20}"#)
+    int_bad_detail.push("out-of-range number")
+    assert int_bad_raw.len() == 8
+    let bi: u64 = 0
+    while bi < int_bad_raw.len() {
+        let raw = match int_bad_raw.get_cloned(bi) {
+            .Some(s) => s
+            .None => ""
+        }
+        let detail = match int_bad_detail.get_cloned(bi) {
+            .Some(s) => s
+            .None => ""
+        }
+        match schema_failed_message(run_schema_named_field("Int", "v", raw)) {
+            .Some(msg) => {
+                assert msg.contains("field 'v'")
+                assert msg.contains("expected int, got ${detail}")
+            }
+            .None => assert false
+        }
+        bi += 1
+    }
+    let num_ok_raw: Vec<str> = Vec.new()
+    num_ok_raw.push(r#"{"v":0}"#)
+    num_ok_raw.push(r#"{"v":-0}"#)
+    num_ok_raw.push(r#"{"v":1.0}"#)
+    num_ok_raw.push(r#"{"v":1e2}"#)
+    num_ok_raw.push(r#"{"v":1e-2}"#)
+    num_ok_raw.push(r#"{"v":9223372036854775807}"#)
+    num_ok_raw.push(r#"{"v":-9223372036854775808}"#)
+    num_ok_raw.push(r#"{"v":9223372036854775808}"#)
+    num_ok_raw.push(r#"{"v":-9223372036854775809}"#)
+    num_ok_raw.push(r#"{"v":1e20}"#)
+    assert num_ok_raw.len() == 10
+    let ni: u64 = 0
+    while ni < num_ok_raw.len() {
+        let raw = match num_ok_raw.get_cloned(ni) {
+            .Some(s) => s
+            .None => ""
+        }
+        match run_schema_named_field("Number", "v", raw) {
+            M1Outcome { vm: .Some(vm), status: .Done { value: .Object { idx }, .. } } => {
+                match obj_field(vm, idx, "v") {
+                    .Some(.Int { .. }) | .Some(.Float { .. }) => {}
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        ni += 1
+    }
+    let num_bad_raw: Vec<str> = Vec.new()
+    num_bad_raw.push(r#"{"v":1e309}"#)
+    num_bad_raw.push(r#"{"v":-1e309}"#)
+    assert num_bad_raw.len() == 2
+    let nbi: u64 = 0
+    while nbi < num_bad_raw.len() {
+        let raw = match num_bad_raw.get_cloned(nbi) {
+            .Some(s) => s
+            .None => ""
+        }
+        match schema_failed_message(run_schema_named_field("Number", "v", raw)) {
+            .Some(msg) => {
+                assert msg.contains("field 'v'")
+                assert msg.contains("expected number, got non-finite number")
+            }
+            .None => assert false
+        }
+        nbi += 1
+    }
+}
+
+test "M3 Schema.decode JSON key escapes duplicates and unicode" {
+    match run_schema_named_field("Int", "a", r#"{"\u0061":1}"#) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Object { idx }, .. } } => {
+            match obj_field(vm, idx, "a") {
+                .Some(.Int { value }) => assert value == 1
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    match schema_failed_message(run_schema_named_field("Int", "a", r#"{"a":1,"\u0061":2}"#)) {
+        .Some(msg) => assert msg.contains("duplicate field 'a'")
+        .None => assert false
+    }
+    match schema_failed_message(run_schema_named_field(
+        "optional(Schema.String)",
+        "opt",
+        r#"{"opt":"a","opt":"b"}"#,
+    )) {
+        .Some(msg) => assert msg.contains("duplicate field 'opt'")
+        .None => assert false
+    }
+    match run_schema_named_field("String", "v", r#"{"v":"\uD83D\uDE80"}"#) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Object { idx }, .. } } => {
+            match obj_field(vm, idx, "v") {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("🚀")
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    match run_schema_named_field("String", "🚀", r#"{"\uD83D\uDE80":"ok"}"#) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Object { idx }, .. } } => {
+            match obj_field(vm, idx, "🚀") {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("ok")
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    match run_schema_named_field("String", "a\tb", r#"{"a\tb":"ok"}"#) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Object { idx }, .. } } => {
+            match obj_field(vm, idx, "a\tb") {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("ok")
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "M3 Schema.decode rejects crafted descriptor unknown and duplicate keys" {
+    let cases: Vec<str> = Vec.new()
+    cases.push(r#"{"type":"object","fields":{},"extra":1}"#)
+    cases.push(r#"{"type":"object","type":"object","fields":{}}"#)
+    cases.push(r#"{"type":"object","fields":{},"fields":{}}"#)
+    cases.push(r#"{"type":"object","fields":{"a":{"type":"int","optional":false,"extra":1}}}"#)
+    cases.push(r#"{"type":"object","fields":{"a":{"type":"int","type":"int","optional":false}}}"#)
+    cases.push(r#"{"type":"object","fields":{"a":{"type":"int","optional":false,"optional":true}}}"#)
+    assert cases.len() == 6
+    let i: u64 = 0
+    while i < cases.len() {
+        let desc = match cases.get_cloned(i) {
+            .Some(s) => s
+            .None => ""
+        }
+        match run_crafted_schema_descriptor(desc, "{}") {
+            .Err(msg) => assert msg.contains("invalid schema descriptor")
+            .Ok(_) => assert false
+        }
+        i += 1
+    }
+}
+
+test "M3 Schema.decode shadowing and combinator scopes" {
+    let src = r#"import { Effect, Ref, Schedule, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ v: Schema.Int })
+    const raw = "{\"v\":7}"
+    const r = yield* Ref.make(0)
+    const updated = yield* Ref.update(r, (old) => old + Schema.decode(S, raw).v)
+    const retried = yield* Effect.retry(Effect.gen(function* () {
+        return Schema.decode(S, raw).v
+    }), Schedule.recurs(1))
+    const all = yield* Effect.all([
+        Effect.succeed(Schema.decode(S, raw).v),
+        Effect.succeed(Schema.decode(S, raw).v + 1),
+    ])
+    const each = yield* Effect.forEach([1, 2], (x) => Effect.succeed(Schema.decode(S, raw).v + x))
+    let shadow = 0
+    if (true) {
+        let S = 5
+        shadow = S + 1
+    }
+    const mapped = [1].map((S) => S + 2)
+    return { updated, retried, all, each, shadow, mapped }
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Object { idx }, .. } } => {
+            match obj_field(vm, idx, "updated") {
+                .Some(.Int { value }) => assert value == 7
+                _ => assert false
+            }
+            match obj_field(vm, idx, "retried") {
+                .Some(.Int { value }) => assert value == 7
+                _ => assert false
+            }
+            match obj_field(vm, idx, "all") {
+                .Some(.Array { idx: arr }) => {
+                    assert arr_int(vm, arr, 0) == .Some(7)
+                    assert arr_int(vm, arr, 1) == .Some(8)
+                }
+                _ => assert false
+            }
+            match obj_field(vm, idx, "each") {
+                .Some(.Array { idx: arr }) => {
+                    assert arr_int(vm, arr, 0) == .Some(8)
+                    assert arr_int(vm, arr, 1) == .Some(9)
+                }
+                _ => assert false
+            }
+            match obj_field(vm, idx, "shadow") {
+                .Some(.Int { value }) => assert value == 6
+                _ => assert false
+            }
+            match obj_field(vm, idx, "mapped") {
+                .Some(.Array { idx: arr }) => assert arr_int(vm, arr, 0) == .Some(3)
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}

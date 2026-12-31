@@ -297,6 +297,35 @@ priv enum OpFail {
     Limit { kind: LimitKind }
 }
 
+@repr(u8)
+@derive(Copy, Eq)
+priv enum SchemaFieldKind {
+    Str
+    Number
+    Int
+    Boolean
+}
+
+priv struct SchemaFieldSpec {
+    name: str
+    kind: SchemaFieldKind
+    optional: bool
+}
+
+priv struct DecodedField {
+    schema_index: u32
+    kind: u8
+    b: bool
+    i: i64
+    f: f64
+    s: str
+}
+
+priv struct SchemaDecodeInput {
+    slots: Vec<u32>
+    decoded: Vec<DecodedField>
+}
+
 @derive(Copy)
 priv enum FailRoute {
     Handler { target: u32 }
@@ -1370,6 +1399,562 @@ priv fn eval_binary(mut vm: Vm, op: Op, lhs: Value, rhs: Value) -> Result<Value,
         .Lt | .Le | .Gt | .Ge => eval_compare(mut vm, op, lhs, rhs),
         _ => .Err(OpFail.Type { message: "TypeError: invalid binary operator" })
     }
+}
+
+priv fn json_kind_label(k: std.json.Kind) -> str {
+    match k {
+        .Null => "null"
+        .Bool => "boolean"
+        .Number => "number"
+        .Str => "string"
+        .Array => "array"
+        .Object => "object"
+    }
+}
+
+priv fn schema_type_label(kind: SchemaFieldKind) -> str {
+    match kind {
+        .Str => "string"
+        .Number => "number"
+        .Int => "int"
+        .Boolean => "boolean"
+    }
+}
+
+priv fn parse_schema_descriptor(vm: Vm, desc_idx: u32) -> Result<Vec<SchemaFieldSpec>, str> {
+    let sp = match vm.strings.spans.get_cloned(desc_idx.to_u64()) {
+        .Some(sp) => sp
+        .None => return .Err("DecodeError: invalid schema descriptor")
+    }
+    let off = sp.off.to_u64()
+    let end = match try { off.checked_add(sp.len.to_u64())? } {
+        .Ok(v) => v
+        .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+    }
+    if end > vm.strings.bytes.len() {
+        return .Err("DecodeError: invalid schema descriptor")
+    }
+    let bytes = std.Vec.view_range(vm.strings.bytes, off, end)
+    match try { std.bytes.validate_utf8(bytes)? } {
+        .Ok(_) => {}
+        .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+    }
+    let stream = std.json.Cursor.new(bytes)
+    let root_opt = match try { stream.next_doc()? } {
+        .Ok(v) => v
+        .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+    }
+    let root = match root_opt {
+        .Some(r) => r
+        .None => return .Err("DecodeError: invalid schema descriptor")
+    }
+    if !stream.at_end() {
+        return .Err("DecodeError: invalid schema descriptor")
+    }
+    let has_type = false
+    let has_fields = false
+    let fields_c = root
+    let root_it = root
+    let root_running = true
+    while root_running {
+        let next = match try { root_it.next_field()? } {
+            .Ok(v) => v
+            .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+        }
+        match next {
+            .None => root_running = false,
+            .Some(field) => {
+                let key = match try { field.key_str()? } {
+                    .Ok(s) => s
+                    .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+                }
+                if key == "type" {
+                    if has_type {
+                        return .Err("DecodeError: invalid schema descriptor")
+                    }
+                    has_type = true
+                    let type_kind = match try { field.value.kind()? } {
+                        .Ok(k) => k
+                        .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+                    }
+                    if type_kind != .Str {
+                        return .Err("DecodeError: invalid schema descriptor")
+                    }
+                    let type_text = match try { field.value.as_str()? } {
+                        .Ok(s) => s
+                        .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+                    }
+                    if type_text != "object" {
+                        return .Err("DecodeError: invalid schema descriptor")
+                    }
+                } else if key == "fields" {
+                    if has_fields {
+                        return .Err("DecodeError: invalid schema descriptor")
+                    }
+                    has_fields = true
+                    let fields_kind = match try { field.value.kind()? } {
+                        .Ok(k) => k
+                        .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+                    }
+                    if fields_kind != .Object {
+                        return .Err("DecodeError: invalid schema descriptor")
+                    }
+                    fields_c = field.value
+                } else {
+                    return .Err("DecodeError: invalid schema descriptor")
+                }
+            }
+        }
+    }
+    if !has_type || !has_fields {
+        return .Err("DecodeError: invalid schema descriptor")
+    }
+    let specs: Vec<SchemaFieldSpec> = Vec.new()
+    let it = fields_c
+    let running = true
+    while running {
+        let next = match try { it.next_field()? } {
+            .Ok(v) => v
+            .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+        }
+        match next {
+            .None => running = false,
+            .Some(field) => {
+                if specs.len() >= 65535 {
+                    return .Err("DecodeError: schema has too many fields")
+                }
+                let name = match try { field.key_str()? } {
+                    .Ok(s) => s
+                    .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+                }
+                let di: u64 = 0
+                while di < specs.len() {
+                    match specs.get_view(di) {
+                        .Some(existing) => {
+                            if existing.name == name {
+                                return .Err("DecodeError: invalid schema descriptor")
+                            }
+                        }
+                        .None => {}
+                    }
+                    di += 1
+                }
+                let vk = match try { field.value.kind()? } {
+                    .Ok(k) => k
+                    .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+                }
+                if vk != .Object {
+                    return .Err("DecodeError: invalid schema descriptor")
+                }
+                let has_entry_type = false
+                let has_entry_optional = false
+                let kind: SchemaFieldKind = .Str
+                let ob = false
+                let entry_it = field.value
+                let entry_running = true
+                while entry_running {
+                    let enext = match try { entry_it.next_field()? } {
+                        .Ok(v) => v
+                        .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+                    }
+                    match enext {
+                        .None => entry_running = false,
+                        .Some(entry) => {
+                            let ekey = match try { entry.key_str()? } {
+                                .Ok(s) => s
+                                .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+                            }
+                            if ekey == "type" {
+                                if has_entry_type {
+                                    return .Err("DecodeError: invalid schema descriptor")
+                                }
+                                has_entry_type = true
+                                let tk = match try { entry.value.kind()? } {
+                                    .Ok(k) => k
+                                    .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+                                }
+                                if tk != .Str {
+                                    return .Err("DecodeError: invalid schema descriptor")
+                                }
+                                let ts = match try { entry.value.as_str()? } {
+                                    .Ok(s) => s
+                                    .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+                                }
+                                if ts == "string" {
+                                    kind = .Str
+                                } else if ts == "number" {
+                                    kind = .Number
+                                } else if ts == "int" {
+                                    kind = .Int
+                                } else if ts == "boolean" {
+                                    kind = .Boolean
+                                } else {
+                                    return .Err("DecodeError: invalid schema descriptor")
+                                }
+                            } else if ekey == "optional" {
+                                if has_entry_optional {
+                                    return .Err("DecodeError: invalid schema descriptor")
+                                }
+                                has_entry_optional = true
+                                let okind = match try { entry.value.kind()? } {
+                                    .Ok(k) => k
+                                    .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+                                }
+                                if okind != .Bool {
+                                    return .Err("DecodeError: invalid schema descriptor")
+                                }
+                                ob = match try { entry.value.as_bool()? } {
+                                    .Ok(v) => v
+                                    .Err(_) => return .Err("DecodeError: invalid schema descriptor")
+                                }
+                            } else {
+                                return .Err("DecodeError: invalid schema descriptor")
+                            }
+                        }
+                    }
+                }
+                if !has_entry_type || !has_entry_optional {
+                    return .Err("DecodeError: invalid schema descriptor")
+                }
+                specs.push(SchemaFieldSpec { name, kind, optional: ob })
+            }
+        }
+    }
+    .Ok(specs)
+}
+
+priv fn decode_schema_input(
+    vm: Vm,
+    input_idx: u32,
+    specs: Vec<SchemaFieldSpec>,
+) -> Result<SchemaDecodeInput, str> {
+    let sp = match vm.strings.spans.get_cloned(input_idx.to_u64()) {
+        .Some(sp) => sp
+        .None => return .Err("DecodeError: expected JSON string")
+    }
+    let off = sp.off.to_u64()
+    let end = match try { off.checked_add(sp.len.to_u64())? } {
+        .Ok(v) => v
+        .Err(_) => return .Err("DecodeError: expected JSON string")
+    }
+    if end > vm.strings.bytes.len() {
+        return .Err("DecodeError: expected JSON string")
+    }
+    let bytes = std.Vec.view_range(vm.strings.bytes, off, end)
+    match try { std.bytes.validate_utf8(bytes)? } {
+        .Ok(_) => {}
+        .Err(_) => return .Err("DecodeError: invalid UTF-8")
+    }
+    let stream = std.json.Cursor.new(bytes)
+    let root_opt = match try { stream.next_doc()? } {
+        .Ok(v) => v
+        .Err(_) => return .Err("DecodeError: malformed JSON")
+    }
+    let root = match root_opt {
+        .Some(r) => r
+        .None => return .Err("DecodeError: expected JSON object")
+    }
+    if !stream.at_end() {
+        return .Err("DecodeError: trailing data after JSON value")
+    }
+    let root_kind = match try { root.kind()? } {
+        .Ok(k) => k
+        .Err(_) => return .Err("DecodeError: malformed JSON")
+    }
+    if root_kind != .Object {
+        return .Err("DecodeError: expected JSON object")
+    }
+    let slots: Vec<u32> = Vec.with_capacity(specs.len())
+    let si_init: u64 = 0
+    while si_init < specs.len() {
+        slots.push(std.u32.MAX)
+        si_init += 1
+    }
+    let decoded: Vec<DecodedField> = Vec.new()
+    let it = root
+    let running = true
+    while running {
+        let next = match try { it.next_field()? } {
+            .Ok(v) => v
+            .Err(_) => return .Err("DecodeError: malformed JSON")
+        }
+        match next {
+            .None => running = false,
+            .Some(field) => {
+                let key = match try { field.key_str()? } {
+                    .Ok(s) => s
+                    .Err(_) => return .Err("DecodeError: malformed JSON")
+                }
+                let spec_idx: u32 = std.u32.MAX
+                let si: u64 = 0
+                while si < specs.len() && spec_idx == std.u32.MAX {
+                    match specs.get_view(si) {
+                        .Some(spec) => {
+                            if spec.name == key {
+                                spec_idx = si.to_u32()
+                            }
+                        }
+                        .None => {}
+                    }
+                    si += 1
+                }
+                if spec_idx == std.u32.MAX {
+                    return .Err("DecodeError: unexpected field '${key}'")
+                }
+                let spec = match specs.get_cloned(spec_idx.to_u64()) {
+                    .Some(s) => s
+                    .None => return .Err("DecodeError: invalid schema descriptor")
+                }
+                let existing_slot = match slots.get_cloned(spec_idx.to_u64()) {
+                    .Some(v) => v
+                    .None => std.u32.MAX
+                }
+                if existing_slot != std.u32.MAX {
+                    return .Err("DecodeError: duplicate field '${spec.name}'")
+                }
+                let vk = match try { field.value.kind()? } {
+                    .Ok(k) => k
+                    .Err(_) => return .Err("DecodeError: malformed JSON")
+                }
+                let expected = schema_type_label(spec.kind)
+                let mut_decoded_kind: u8 = 0
+                let mut_b = false
+                let mut_i: i64 = 0
+                let mut_f: f64 = 0.0
+                let mut_s: str = ""
+                match spec.kind {
+                    .Str => {
+                        if vk != .Str {
+                            return .Err("DecodeError: field '${spec.name}' expected ${expected}, got ${json_kind_label(vk)}")
+                        }
+                        mut_s = match try { field.value.as_str()? } {
+                            .Ok(s) => s
+                            .Err(_) => return .Err("DecodeError: malformed JSON")
+                        }
+                        mut_decoded_kind = 4
+                    }
+                    .Boolean => {
+                        if vk != .Bool {
+                            return .Err("DecodeError: field '${spec.name}' expected ${expected}, got ${json_kind_label(vk)}")
+                        }
+                        mut_b = match try { field.value.as_bool()? } {
+                            .Ok(v) => v
+                            .Err(_) => return .Err("DecodeError: malformed JSON")
+                        }
+                        mut_decoded_kind = 1
+                    }
+                    .Number => {
+                        if vk != .Number {
+                            return .Err("DecodeError: field '${spec.name}' expected ${expected}, got ${json_kind_label(vk)}")
+                        }
+                        let i_res = try { field.value.as_i64()? }
+                        match i_res {
+                            .Ok(n) => {
+                                mut_i = n
+                                mut_decoded_kind = 2
+                            }
+                            .Err(_) => {
+                                let f_res = try { field.value.as_f64()? }
+                                match f_res {
+                                    .Ok(x) => {
+                                        if !std.f64.is_finite(x) {
+                                            return .Err("DecodeError: field '${spec.name}' expected number, got non-finite number")
+                                        }
+                                        mut_f = x
+                                        mut_decoded_kind = 3
+                                    }
+                                    .Err(_) => return .Err("DecodeError: field '${spec.name}' expected number, got non-finite number")
+                                }
+                            }
+                        }
+                    }
+                    .Int => {
+                        if vk != .Number {
+                            return .Err("DecodeError: field '${spec.name}' expected ${expected}, got ${json_kind_label(vk)}")
+                        }
+                        let i_res = try { field.value.as_i64()? }
+                        match i_res {
+                            .Ok(n) => {
+                                mut_i = n
+                                mut_decoded_kind = 2
+                            }
+                            .Err(_) => {
+                                let f_res = try { field.value.as_f64()? }
+                                let detail: str = match f_res {
+                                    .Ok(x) => {
+                                        if !std.f64.is_finite(x) {
+                                            "non-finite number"
+                                        } else if x <= -9223372036854775808.0 || x >= 9223372036854775808.0 {
+                                            "out-of-range number"
+                                        } else if std.f64.trunc(x) != x {
+                                            "fractional number"
+                                        } else {
+                                            "non-integer number"
+                                        }
+                                    }
+                                    .Err(_) => "non-finite number"
+                                }
+                                return .Err("DecodeError: field '${spec.name}' expected ${expected}, got ${detail}")
+                            }
+                        }
+                    }
+                }
+                let dpos = decoded.len().to_u32()
+                decoded.push(DecodedField {
+                    schema_index: spec_idx
+                    kind: mut_decoded_kind
+                    b: mut_b
+                    i: mut_i
+                    f: mut_f
+                    s: mut_s
+                })
+                let sview = std.Vec.view_of_mut(mut slots)
+                sview[spec_idx.to_u64()] = dpos
+            }
+        }
+    }
+    let mi: u64 = 0
+    while mi < specs.len() {
+        let spec = match specs.get_cloned(mi) {
+            .Some(s) => s
+            .None => return .Err("DecodeError: invalid schema descriptor")
+        }
+        let slot = match slots.get_cloned(mi) {
+            .Some(v) => v
+            .None => std.u32.MAX
+        }
+        if slot == std.u32.MAX && !spec.optional {
+            return .Err("DecodeError: missing required field '${spec.name}'")
+        }
+        mi += 1
+    }
+    .Ok(SchemaDecodeInput { slots, decoded })
+}
+
+priv fn eval_schema_decode(
+    mut vm: Vm,
+    input_val: Value,
+    desc_const_idx: u32,
+) -> Result<Value, OpFail> {
+    let desc_val = match vm.program.const_pool.get_cloned(desc_const_idx.to_u64()) {
+        .Some(v) => v
+        .None => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
+    }
+    let desc_idx = match desc_val {
+        .Str { idx } => idx
+        _ => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
+    }
+    let specs = match parse_schema_descriptor(vm, desc_idx) {
+        .Ok(s) => s
+        .Err(msg) => return .Err(OpFail.Type { message: msg })
+    }
+    let input_idx = match input_val {
+        .Str { idx } => idx
+        _ => return .Err(OpFail.Type { message: "DecodeError: expected JSON string" })
+    }
+    let parsed = match decode_schema_input(vm, input_idx, specs) {
+        .Ok(p) => p
+        .Err(msg) => return .Err(OpFail.Type { message: msg })
+    }
+    let total: u64 = 8
+    let n: u64 = 0
+    let j: u64 = 0
+    while j < parsed.slots.len() {
+        let slot = match parsed.slots.get_cloned(j) {
+            .Some(v) => v
+            .None => std.u32.MAX
+        }
+        if slot != std.u32.MAX {
+            let spec = match specs.get_cloned(j) {
+                .Some(s) => s
+                .None => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
+            }
+            let df = match parsed.decoded.get_cloned(slot.to_u64()) {
+                .Some(d) => d
+                .None => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
+            }
+            let key_cost = match try { spec.name.len().checked_add(8u64)? } {
+                .Ok(v) => v
+                .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+            }
+            let val_cost: u64 = if df.kind == 4 {
+                match try { df.s.len().checked_add(8u64)? } {
+                    .Ok(v) => v
+                    .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+                }
+            } else {
+                0
+            }
+            let entry_cost = match try { key_cost.checked_add(val_cost)? } {
+                .Ok(v) => v
+                .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+            }
+            let entry_cost = match try { entry_cost.checked_add(20u64)? } {
+                .Ok(v) => v
+                .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+            }
+            total = match try { total.checked_add(entry_cost)? } {
+                .Ok(v) => v
+                .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+            }
+            n += 1
+        }
+        j += 1
+    }
+    let _ = n
+    let next_mem = match try { vm.memory_bytes.checked_add(total)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
+    }
+    if next_mem > vm.limits.max_memory_bytes {
+        return .Err(OpFail.Limit { kind: .Memory })
+    }
+    let obj_idx = match vm.object_new() {
+        .Ok(i) => i
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    let build_i: u64 = 0
+    while build_i < parsed.slots.len() {
+        let slot = match parsed.slots.get_cloned(build_i) {
+            .Some(v) => v
+            .None => std.u32.MAX
+        }
+        if slot != std.u32.MAX {
+            let spec = match specs.get_cloned(build_i) {
+                .Some(s) => s
+                .None => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
+            }
+            let df = match parsed.decoded.get_cloned(slot.to_u64()) {
+                .Some(d) => d
+                .None => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
+            }
+            let key_idx = match vm.intern_str(spec.name) {
+                .Ok(i) => i
+                .Err(kind) => return .Err(OpFail.Limit { kind })
+            }
+            let value: Value = if df.kind == 1 {
+                Value.Bool { value: df.b }
+            } else if df.kind == 2 {
+                Value.Int { value: df.i }
+            } else if df.kind == 3 {
+                Value.Float { value: df.f }
+            } else if df.kind == 4 {
+                let sidx = match vm.intern_str(df.s) {
+                    .Ok(i) => i
+                    .Err(kind) => return .Err(OpFail.Limit { kind })
+                }
+                Value.Str { idx: sidx }
+            } else {
+                Value.Unit
+            }
+            match vm.object_set_checked(obj_idx, key_idx, value) {
+                .Ok(_) => {}
+                .Err(kind) => return .Err(OpFail.Limit { kind })
+            }
+        }
+        build_i += 1
+    }
+    .Ok(Value.Object { idx: obj_idx })
 }
 
 priv fn make_runtime_error(mut vm: Vm, message: str) -> Result<Value, LimitKind> {
@@ -5330,6 +5915,19 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         .Continue { target } => continue(target)
                         .Stop { status } => return status
                     },
+                }
+            }
+            .SchemaDecode => {
+                let input_val = read_reg(vm, base, inst.b)
+                match eval_schema_decode(mut vm, input_val, inst.imm) {
+                    .Ok(result) => {
+                        write_reg(mut vm, base, inst.a, result)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target)
+                        .Stop { status } => return status
+                    }
                 }
             }
             .Halt => {
