@@ -27,4 +27,4 @@ blood-gate
 blood build --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect.wasm
 ```
 
-The library exports `blood_effect_abi_version`, plus the standard `blood_alloc` and `blood_free` host helpers.
+The library exports `blood_effect_abi_version` and the parser-gate diagnostic entry `blood_effect_check_m1_json`, plus the standard `blood_alloc` and `blood_free` host helpers.

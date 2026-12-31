@@ -1,0 +1,2609 @@
+namespace blood_effect
+
+@derive(Copy)
+priv struct Local {
+    name_idx: u32
+    mutable: bool
+    depth: u32
+}
+
+@derive(Copy)
+priv struct StmtRange {
+    start: u32
+    len: u32
+}
+
+priv struct ImportSpec {
+    name: str
+    span: Span
+}
+
+priv struct Parser {
+    tokens: Vec<Token>
+    strings: Vec<str>
+    pos: u64
+    services: Vec<str>
+    tools: Vec<str>
+    imported_effect: bool
+    imported_console: bool
+    imported_clock: bool
+    imported_tools: Vec<u32>
+    exprs: Vec<Expr>
+    stmts: Vec<Stmt>
+    effects: Vec<EffectExpr>
+    template_parts: Vec<TemplatePart>
+    list_items: Vec<u32>
+    local_names: Vec<u32>
+    locals: Vec<Local>
+    depth: u32
+    in_gen: bool
+}
+
+priv fn valid_tool_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 {
+        return false
+    }
+    let b0 = name.byte(0)
+    if !((b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || b0 == '_') {
+        return false
+    }
+    let ok = true
+    let i: u64 = 1
+    while i < n && ok {
+        let b = name.byte(i)
+        if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
+            ok = false
+        }
+        i += 1
+    }
+    ok
+}
+
+priv fn list_has_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_registry(registry: Registry) -> Result<(), Diagnostic> {
+    let seen_services: Vec<str> = Vec.new()
+    for s in registry.services {
+        if s != "Console.log" && s != "Clock.now" {
+            return .Err(diag(
+                .Registry,
+                "unknown service: ${s}",
+                "allowed services: Console.log, Clock.now",
+                zero_span(),
+            ))
+        }
+        if list_has_str(seen_services, s) {
+            return .Err(diag(
+                .Registry,
+                "duplicate service: ${s}",
+                "each service may appear in the registry only once",
+                zero_span(),
+            ))
+        }
+        seen_services.push(s.clone())
+    }
+    let seen_tools: Vec<str> = Vec.new()
+    for t in registry.tools {
+        if !valid_tool_name(t) {
+            return .Err(diag(
+                .Registry,
+                "invalid tool name: ${t}",
+                "tool names must match [A-Za-z_][A-Za-z0-9_]*",
+                zero_span(),
+            ))
+        }
+        if list_has_str(seen_tools, t) {
+            return .Err(diag(
+                .Registry,
+                "duplicate tool: ${t}",
+                "each tool may appear in the registry only once",
+                zero_span(),
+            ))
+        }
+        seen_tools.push(t.clone())
+    }
+    .Ok(())
+}
+
+priv fn missing_token() -> Token {
+    Token { kind: TokenKind.Eof, span: zero_span(), text: std.u32.MAX }
+}
+
+priv fn Parser.at(p: Parser, offset: u64) -> Token {
+    let idx = p.pos + offset
+    let n = p.tokens.len()
+    if idx < n {
+        match p.tokens.get_cloned(idx) {
+            .Some(t) => t,
+            .None => missing_token(),
+        }
+    } else if n > 0 {
+        match p.tokens.get_cloned(n - 1) {
+            .Some(t) => t,
+            .None => missing_token(),
+        }
+    } else {
+        missing_token()
+    }
+}
+
+priv fn Parser.previous(p: Parser) -> Token {
+    if p.pos == 0 {
+        missing_token()
+    } else {
+        match p.tokens.get_cloned(p.pos - 1) {
+            .Some(t) => t,
+            .None => missing_token(),
+        }
+    }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let t = p.at(0)
+    if p.pos < p.tokens.len() && t.kind != TokenKind.Eof {
+        p.pos += 1
+    }
+    t
+}
+
+priv fn Parser.text_of(p: Parser, tok: Token) -> str {
+    let idx = tok.text.to_u64()
+    if idx < p.strings.len() {
+        match p.strings.get_cloned(idx) {
+            .Some(s) => s,
+            .None => "",
+        }
+    } else {
+        ""
+    }
+}
+
+priv fn Parser.text_idx_is(p: Parser, idx: u32, word: str) -> bool {
+    let i = idx.to_u64()
+    if i < p.strings.len() {
+        match p.strings.get_view(i) {
+            .Some(s) => s == word,
+            .None => false,
+        }
+    } else {
+        false
+    }
+}
+
+priv fn Parser.word_at(p: Parser, offset: u64, word: str) -> bool {
+    let t = p.at(offset)
+    if t.kind == TokenKind.Ident || t.kind == TokenKind.Keyword || t.kind == TokenKind.RejectedKeyword {
+        p.text_idx_is(t.text, word)
+    } else {
+        false
+    }
+}
+
+priv fn Parser.is_keyword(p: Parser, word: str) -> bool {
+    p.at(0).kind == TokenKind.Keyword && p.word_at(0, word)
+}
+
+priv fn Parser.expect_kind(mut p: Parser, kind: TokenKind, what: str) -> Result<Token, Diagnostic> {
+    let t = p.at(0)
+    if t.kind == kind {
+        p.advance()
+        .Ok(t)
+    } else {
+        .Err(diag(
+            .Syntax,
+            "expected $what",
+            "check the M1 grammar",
+            t.span,
+        ))
+    }
+}
+
+priv fn Parser.expect_keyword(mut p: Parser, word: str) -> Result<Token, Diagnostic> {
+    let t = p.at(0)
+    if t.kind == TokenKind.Keyword && p.word_at(0, word) {
+        p.advance()
+        .Ok(t)
+    } else {
+        .Err(diag(
+            .Syntax,
+            "expected '$word'",
+            "check the M1 grammar",
+            t.span,
+        ))
+    }
+}
+
+priv fn Parser.expect_ident(mut p: Parser, what: str) -> Result<Token, Diagnostic> {
+    let t = p.at(0)
+    if t.kind == TokenKind.Ident {
+        p.advance()
+        .Ok(t)
+    } else if t.kind == TokenKind.RejectedKeyword {
+        .Err(p.unsupported_token(t))
+    } else {
+        .Err(diag(
+            .Syntax,
+            "expected $what",
+            "expected an identifier",
+            t.span,
+        ))
+    }
+}
+
+priv fn Parser.unsupported_token(p: Parser, tok: Token) -> Diagnostic {
+    if tok.kind == TokenKind.RejectedKeyword || tok.kind == TokenKind.Keyword {
+        let word = p.text_of(tok)
+        if word == "while" {
+            diag(.UnsupportedSyntax, "unsupported: while", "use for..of or Effect.forEach", tok.span)
+        } else if word == "do" {
+            diag(.UnsupportedSyntax, "unsupported: do..while", "use for..of or Effect.forEach", tok.span)
+        } else if word == "for" {
+            diag(.UnsupportedSyntax, "unsupported: for", "for..of is available in M2; use Effect.forEach (M2)", tok.span)
+        } else if word == "switch" || word == "case" {
+            diag(.UnsupportedSyntax, "unsupported: switch", "use if/else", tok.span)
+        } else if word == "try" || word == "catch" {
+            diag(.UnsupportedSyntax, "unsupported: try/catch", "use Effect.catchAll or Effect.orElse (M2)", tok.span)
+        } else if word == "finally" {
+            diag(.UnsupportedSyntax, "unsupported: finally", "use Effect.catchAll or Effect.orElse (M2)", tok.span)
+        } else if word == "throw" {
+            diag(.UnsupportedSyntax, "unsupported: throw", "use Effect.fail(expr)", tok.span)
+        } else if word == "var" {
+            diag(.UnsupportedSyntax, "unsupported: var", "use const or let", tok.span)
+        } else if word == "class" || word == "extends" || word == "static" || word == "implements" || word == "interface" || word == "private" || word == "protected" || word == "public" || word == "enum" {
+            diag(.UnsupportedSyntax, "unsupported: class", "classes are not supported; program bodies live in Effect.gen", tok.span)
+        } else if word == "new" {
+            diag(.UnsupportedSyntax, "unsupported: new", "classes and constructors are not supported", tok.span)
+        } else if word == "async" || word == "await" {
+            diag(.UnsupportedSyntax, "unsupported: async/await", "use Effect.gen and yield*", tok.span)
+        } else if word == "this" || word == "super" {
+            diag(.UnsupportedSyntax, "unsupported: ${word}", "only local variables and allow-listed APIs are supported", tok.span)
+        } else if word == "typeof" || word == "instanceof" || word == "in" || word == "delete" || word == "void" {
+            diag(.UnsupportedSyntax, "unsupported: ${word}", "M1 supports only numeric, comparison, and boolean operators", tok.span)
+        } else if word == "break" || word == "continue" {
+            diag(.UnsupportedSyntax, "unsupported: ${word}", "loops and break/continue are available in M2", tok.span)
+        } else {
+            diag(.UnsupportedSyntax, "unsupported: ${word}", "supported M1 subset: Effect.gen, Effect.succeed, Effect.fail", tok.span)
+        }
+    } else if tok.kind == TokenKind.RejectedOp {
+        let op = p.text_of(tok)
+        if op == "==" {
+            diag(.UnsupportedSyntax, "unsupported: ==", "use ===", tok.span)
+        } else if op == "!=" {
+            diag(.UnsupportedSyntax, "unsupported: !=", "use !==", tok.span)
+        } else if op == "++" {
+            diag(.UnsupportedSyntax, "unsupported: ++", "use x = x + 1", tok.span)
+        } else if op == "--" {
+            diag(.UnsupportedSyntax, "unsupported: --", "use x = x - 1", tok.span)
+        } else if op == "+=" || op == "-=" || op == "*=" || op == "/=" {
+            diag(.UnsupportedSyntax, "unsupported: ${op}", "rewrite as a plain assignment", tok.span)
+        } else if op == "=>" {
+            diag(.UnsupportedSyntax, "unsupported: arrow function", "arrow callbacks are available in M2", tok.span)
+        } else if op == "?." {
+            diag(.UnsupportedSyntax, "unsupported: optional chaining", "use explicit if/else checks", tok.span)
+        } else if op == "??" {
+            diag(.UnsupportedSyntax, "unsupported: nullish coalescing", "use explicit if/else checks", tok.span)
+        } else if op == "?" {
+            diag(.UnsupportedSyntax, "unsupported: ternary", "use if/else", tok.span)
+        } else {
+            diag(.UnsupportedSyntax, "unsupported operator: ${op}", "M1 supports only arithmetic, comparison, equality, &&, ||, and unary - or !", tok.span)
+        }
+    } else {
+        let word = p.text_of(tok)
+        diag(.UnsupportedSyntax, "unsupported: ${word}", "check the M1 grammar", tok.span)
+    }
+}
+
+priv fn Parser.banned_global(p: Parser, name: str, span: Span) -> Option<Diagnostic> {
+    let _ = p
+    if name == "eval" {
+        .Some(diag(.UnsupportedApi, "unsupported: eval", "dynamic code generation is not available", span))
+    } else if name == "Function" {
+        .Some(diag(.UnsupportedApi, "unsupported: Function", "dynamic code generation is not available", span))
+    } else if name == "require" {
+        .Some(diag(.UnsupportedApi, "unsupported: require", "use named imports from \"effect\" or \"tools\"", span))
+    } else if name == "Reflect" || name == "Proxy" {
+        .Some(diag(.UnsupportedApi, "unsupported: ${name}", "metaprogramming is not available", span))
+    } else if name == "Object" {
+        .Some(diag(.UnsupportedApi, "unsupported: Object", "object literals are available in M2", span))
+    } else if name == "Array" {
+        .Some(diag(.UnsupportedApi, "unsupported: Array", "array literals are available in M2", span))
+    } else if name == "console" {
+        .Some(diag(.UnsupportedApi, "unsupported: console", "import { Console } from \"effect\" and yield* Console.log(...)", span))
+    } else if name == "globalThis" || name == "window" || name == "process" || name == "global" {
+        .Some(diag(.UnsupportedApi, "unsupported global: ${name}", "no ambient host globals are available", span))
+    } else if name == "fetch" {
+        .Some(diag(.UnsupportedApi, "unsupported: fetch", "register a host tool and import it from \"tools\"", span))
+    } else if name == "setTimeout" || name == "setInterval" {
+        .Some(diag(.UnsupportedApi, "unsupported: ${name}", "timers are available in M3 through Effect combinators", span))
+    } else if name == "Math" {
+        .Some(diag(.UnsupportedApi, "unsupported: Math", "use numeric operators", span))
+    } else if name == "JSON" {
+        .Some(diag(.UnsupportedApi, "unsupported: JSON", "JSON crossing is handled by the host protocol", span))
+    } else if name == "Date" {
+        .Some(diag(.UnsupportedApi, "unsupported: Date", "use Clock.now for virtual time", span))
+    } else if name == "Promise" {
+        .Some(diag(.UnsupportedApi, "unsupported: Promise", "use Effect combinators", span))
+    } else if name == "Ref" || name == "Fiber" || name == "Schedule" || name == "Schema" {
+        .Some(diag(.UnsupportedApi, "unsupported: ${name}", "${name} is available in M3", span))
+    } else if name == "__proto__" || name == "constructor" || name == "prototype" {
+        .Some(diag(.UnsupportedApi, "unsupported: ${name}", "prototype access is not allowed", span))
+    } else if name == "String" || name == "Number" || name == "Boolean" || name == "Symbol" || name == "BigInt" {
+        .Some(diag(.UnsupportedApi, "unsupported: ${name}", "built-in constructors are not part of the M1 subset", span))
+    } else {
+        .None
+    }
+}
+
+priv fn Parser.find_local(p: Parser, name: str) -> Option<Local> {
+    let found = Option<Local>.None
+    for entry in p.locals {
+        if p.text_idx_is(entry.name_idx, name) {
+            found = .Some(entry)
+        }
+    }
+    found
+}
+
+priv fn Parser.find_local_at_depth(p: Parser, name: str, depth: u32) -> Option<Local> {
+    let found = Option<Local>.None
+    for entry in p.locals {
+        if entry.depth == depth && p.text_idx_is(entry.name_idx, name) {
+            found = .Some(entry)
+        }
+    }
+    found
+}
+
+priv fn Parser.find_tool(p: Parser, name: str) -> Option<u32> {
+    let i: u32 = 0
+    for t in p.tools {
+        if t == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn Parser.find_imported_tool(p: Parser, name: str) -> Option<u32> {
+    for id in p.imported_tools {
+        let idx = id.to_u64()
+        if idx < p.tools.len() {
+            match p.tools.get_view(idx) {
+                .Some(t) => {
+                    if t == name {
+                        return .Some(id)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+priv fn Parser.has_service(p: Parser, name: str) -> bool {
+    for s in p.services {
+        if s == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Parser.tools_hint(p: Parser) -> str {
+    if p.tools.is_empty() {
+        "registered tools: (none)"
+    } else {
+        let names: Vec<str> = Vec.new()
+        for t in p.tools {
+            names.push(t.clone())
+        }
+        "registered tools: ${std.text.join(names, ", ")}"
+    }
+}
+
+priv fn Parser.declare_local(mut p: Parser, tok: Token, mutable: bool) -> Result<u32, Diagnostic> {
+    let name = p.text_of(tok)
+    let reserved = name == "Effect"
+        || name == "Console"
+        || name == "Clock"
+        || name == "Ref"
+        || name == "Fiber"
+        || name == "Schedule"
+        || name == "Schema"
+    if reserved || p.banned_global(name, tok.span).is_some() {
+        return .Err(diag(
+            .UnsupportedApi,
+            "cannot declare reserved name: ${name}",
+            "choose another local variable name",
+            tok.span,
+        ))
+    }
+    match p.find_local_at_depth(name, p.depth) {
+        .Some(_) => {
+            return .Err(diag(
+                .Syntax,
+                "duplicate declaration: ${name}",
+                "use a different local name in this block",
+                tok.span,
+            ))
+        }
+        .None => {}
+    }
+    let name_idx = tok.text
+    p.locals.push(Local { name_idx, mutable, depth: p.depth })
+    p.local_names.push(name_idx)
+    .Ok(name_idx)
+}
+
+priv fn Parser.push_expr(mut p: Parser, kind: ExprKind, span: Span) -> u32 {
+    let idx = p.exprs.len().to_u32()
+    p.exprs.push(Expr { kind, span })
+    idx
+}
+
+priv fn Parser.expr_span(p: Parser, idx: u32) -> Span {
+    match p.exprs.get_cloned(idx.to_u64()) {
+        .Some(e) => e.span,
+        .None => zero_span(),
+    }
+}
+
+priv fn Parser.push_effect(mut p: Parser, move effect: EffectExpr) -> u32 {
+    let idx = p.effects.len().to_u32()
+    p.effects.push(effect)
+    idx
+}
+
+priv fn Parser.effect_span(p: Parser, idx: u32) -> Span {
+    match p.effects.get_view(idx.to_u64()) {
+        .Some(e) => e.span
+        .None => zero_span()
+    }
+}
+
+priv fn Parser.finish_statement(mut p: Parser, end_span: Span) -> Result<(), Diagnostic> {
+    let cur = p.at(0)
+    if cur.kind == TokenKind.Semi {
+        p.advance()
+        return .Ok(())
+    }
+    if cur.kind == TokenKind.RBrace || cur.kind == TokenKind.Eof {
+        return .Ok(())
+    }
+    if cur.span.start_line > end_span.end_line {
+        return .Ok(())
+    }
+    .Err(diag(
+        .Syntax,
+        "expected ';' or newline after statement",
+        "separate statements with a newline or ';'",
+        cur.span,
+    ))
+}
+
+priv fn Parser.namespace_misuse(p: Parser, base: Token, name: str) -> Diagnostic {
+    let has_member = p.at(1).kind == TokenKind.Dot && p.at(2).kind == TokenKind.Ident
+    let member = if has_member { p.text_of(p.at(2)) } else { "" }
+    let span = if has_member { base.span.merge(p.at(2).span) } else { base.span }
+    if name == "Effect" {
+        if has_member {
+            diag(
+                .UnsupportedApi,
+                "unsupported API: Effect.${member}",
+                "Effect expressions must be the program entry or yielded with yield*",
+                span,
+            )
+        } else {
+            diag(
+                .UnsupportedApi,
+                "unsupported API: Effect",
+                "use Effect.gen, Effect.succeed, or Effect.fail as the program entry",
+                span,
+            )
+        }
+    } else if name == "Console" {
+        let api = if has_member { "Console.${member}" } else { "Console" }
+        diag(
+            .UnsupportedApi,
+            "unsupported API: ${api}",
+            "use yield* Console.log(...) inside Effect.gen",
+            span,
+        )
+    } else if name == "Clock" {
+        let api = if has_member { "Clock.${member}" } else { "Clock" }
+        diag(
+            .UnsupportedApi,
+            "unsupported API: ${api}",
+            "use yield* Clock.now inside Effect.gen",
+            span,
+        )
+    } else {
+        diag(
+            .UnsupportedApi,
+            "unsupported API: ${name}",
+            "${name} is available in M3",
+            span,
+        )
+    }
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
+    let t = p.at(0)
+    if t.kind == TokenKind.Int {
+        p.advance()
+        let idx = p.push_expr(ExprKind.Number { lexeme: t.text, number_kind: NumberKind.Int }, t.span)
+        return .Ok(idx)
+    } else if t.kind == TokenKind.Float {
+        p.advance()
+        let idx = p.push_expr(ExprKind.Number { lexeme: t.text, number_kind: NumberKind.Float }, t.span)
+        return .Ok(idx)
+    } else if t.kind == TokenKind.Str {
+        p.advance()
+        let idx = p.push_expr(ExprKind.String { idx: t.text }, t.span)
+        return .Ok(idx)
+    } else if t.kind == TokenKind.Keyword {
+        let word = p.text_of(t)
+        if word == "true" {
+            p.advance()
+            return .Ok(p.push_expr(ExprKind.Bool { value: true }, t.span))
+        } else if word == "false" {
+            p.advance()
+            return .Ok(p.push_expr(ExprKind.Bool { value: false }, t.span))
+        } else if word == "null" {
+            p.advance()
+            return .Ok(p.push_expr(ExprKind.Null, t.span))
+        } else if word == "undefined" {
+            p.advance()
+            return .Ok(p.push_expr(ExprKind.Undefined, t.span))
+        } else if word == "function" {
+            return .Err(diag(
+                .UnsupportedSyntax,
+                "unsupported: function expression",
+                "only Effect.gen(function* () { ... }) is allowed",
+                t.span,
+            ))
+        } else if word == "import" {
+            if p.at(1).kind == TokenKind.LParen {
+                return .Err(diag(
+                    .UnsupportedApi,
+                    "unsupported: dynamic import()",
+                    "use static named imports from \"effect\" or \"tools\"",
+                    t.span.merge(p.at(1).span),
+                ))
+            }
+            return .Err(diag(
+                .UnsupportedApi,
+                "unsupported: import expression",
+                "use static named imports from \"effect\" or \"tools\"",
+                t.span,
+            ))
+        } else if word == "yield" {
+            return .Err(diag(
+                .UnsupportedSyntax,
+                "unsupported: yield expression",
+                "use yield* effectExpr as a statement",
+                t.span,
+            ))
+        } else {
+            return .Err(p.unsupported_token(t))
+        }
+    } else if t.kind == TokenKind.RejectedKeyword || t.kind == TokenKind.RejectedOp {
+        return .Err(p.unsupported_token(t))
+    } else if t.kind == TokenKind.Ident {
+        let name = p.text_of(t)
+        if name == "Effect" || name == "Console" || name == "Clock" || name == "Ref" || name == "Fiber" || name == "Schedule" || name == "Schema" {
+            return .Err(p.namespace_misuse(t, name))
+        }
+        match p.banned_global(name, t.span) {
+            .Some(d) => return .Err(d),
+            .None => {}
+        }
+        match p.find_local(name) {
+            .Some(binding) => {
+                p.advance()
+                let idx = p.push_expr(ExprKind.Local { name_idx: binding.name_idx }, t.span)
+                return .Ok(idx)
+            }
+            .None => {
+                return .Err(diag(
+                    .Syntax,
+                    "undefined identifier: ${name}",
+                    "declare it with const or let before use",
+                    t.span,
+                ))
+            }
+        }
+    } else if t.kind == TokenKind.LParen {
+        p.advance()
+        let inner = parse_expr(mut p)?
+        let _ = p.expect_kind(TokenKind.RParen, "')' after grouped expression")?
+        return .Ok(inner)
+    } else if t.kind == TokenKind.LBracket {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: array literal",
+            "array literals are available in M2",
+            t.span,
+        ))
+    } else if t.kind == TokenKind.LBrace {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: object literal",
+            "object literals are available in M2",
+            t.span,
+        ))
+    } else if t.kind == TokenKind.TemplateFull {
+        p.advance()
+        let part_start = p.template_parts.len().to_u32()
+        p.template_parts.push(TemplatePart { kind: TemplatePartKind.Text, value: t.text })
+        let idx = p.push_expr(ExprKind.Template { start: part_start, len: 1 }, t.span)
+        return .Ok(idx)
+    } else if t.kind == TokenKind.TemplateHead {
+        p.advance()
+        let parts: Vec<TemplatePart> = Vec.new()
+        parts.push(TemplatePart { kind: TemplatePartKind.Text, value: t.text })
+        let done = false
+        let end_span = t.span
+        while !done {
+            let inner = parse_expr(mut p)?
+            let _ = p.expect_kind(TokenKind.TemplateExprEnd, "'}' closing template expression")?
+            parts.push(TemplatePart { kind: TemplatePartKind.Expr, value: inner })
+            let next = p.at(0)
+            if next.kind == TokenKind.TemplateMiddle {
+                let mid = p.advance()
+                parts.push(TemplatePart { kind: TemplatePartKind.Text, value: mid.text })
+            } else if next.kind == TokenKind.TemplateTail {
+                let tail = p.advance()
+                parts.push(TemplatePart { kind: TemplatePartKind.Text, value: tail.text })
+                end_span = tail.span
+                done = true
+            } else {
+                return .Err(diag(
+                    .Syntax,
+                    "expected template continuation",
+                    "close the template literal with a backtick",
+                    next.span,
+                ))
+            }
+        }
+        let part_start = p.template_parts.len().to_u32()
+        let len = parts.len().to_u32()
+        for part in move parts {
+            p.template_parts.push(part)
+        }
+        let idx = p.push_expr(ExprKind.Template { start: part_start, len }, t.span.merge(end_span))
+        return .Ok(idx)
+    } else if t.kind == TokenKind.Eof {
+        return .Err(diag(
+            .Syntax,
+            "expected expression",
+            "add an expression before the end of input",
+            t.span,
+        ))
+    } else {
+        return .Err(diag(
+            .Syntax,
+            "expected expression",
+            "check the M1 grammar",
+            t.span,
+        ))
+    }
+}
+
+priv fn Parser.parse_postfix(mut p: Parser) -> Result<u32, Diagnostic> {
+    let base = p.parse_primary()?
+    let cur = p.at(0)
+    if cur.kind == TokenKind.Dot {
+        let acc = p.at(1)
+        if acc.kind == TokenKind.Ident || acc.kind == TokenKind.Keyword {
+            let name = p.text_of(acc)
+            let span = p.expr_span(base).merge(acc.span)
+            if p.at(2).kind == TokenKind.LParen {
+                return .Err(diag(
+                    .UnsupportedApi,
+                    "unsupported method: ${name}",
+                    "method calls are supported in M2; M1 allows no method calls",
+                    span,
+                ))
+            }
+            return .Err(diag(
+                .UnsupportedApi,
+                "unsupported: property access .${name}",
+                "field reads are supported in M2",
+                span,
+            ))
+        }
+        return .Err(diag(
+            .UnsupportedApi,
+            "unsupported: property access",
+            "field reads are supported in M2",
+            p.expr_span(base).merge(cur.span),
+        ))
+    } else if cur.kind == TokenKind.LBracket {
+        return .Err(diag(
+            .UnsupportedApi,
+            "unsupported: index access",
+            "array and string indexing are supported in M2",
+            p.expr_span(base).merge(cur.span),
+        ))
+    } else if cur.kind == TokenKind.LParen {
+        return .Err(diag(
+            .UnsupportedApi,
+            "unsupported: function call",
+            "only allow-listed Effect APIs, Console.log, Clock.now, and imported tools may be called",
+            p.expr_span(base).merge(cur.span),
+        ))
+    }
+    .Ok(base)
+}
+
+priv fn Parser.parse_unary(mut p: Parser) -> Result<u32, Diagnostic> {
+    let t = p.at(0)
+    if t.kind == TokenKind.Bang || t.kind == TokenKind.Minus {
+        p.advance()
+        let operand = p.parse_unary()?
+        let op: UnOp = if t.kind == TokenKind.Bang { UnOp.Not } else { UnOp.Neg }
+        let span = t.span.merge(p.expr_span(operand))
+        .Ok(p.push_expr(ExprKind.Unary { op, operand }, span))
+    } else if t.kind == TokenKind.Plus {
+        .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: unary +",
+            "use 0 + expr or a numeric literal",
+            t.span,
+        ))
+    } else if t.kind == TokenKind.RejectedOp || t.kind == TokenKind.RejectedKeyword {
+        .Err(p.unsupported_token(t))
+    } else {
+        p.parse_postfix()
+    }
+}
+
+priv fn Parser.parse_mul(mut p: Parser) -> Result<u32, Diagnostic> {
+    let lhs = p.parse_unary()?
+    let result = lhs
+    while p.at(0).kind == TokenKind.Star || p.at(0).kind == TokenKind.Slash || p.at(0).kind == TokenKind.Percent {
+        let tok = p.advance()
+        let rhs = p.parse_unary()?
+        let op: BinOp = if tok.kind == TokenKind.Star {
+            BinOp.Mul
+        } else if tok.kind == TokenKind.Slash {
+            BinOp.Div
+        } else {
+            BinOp.Mod
+        }
+        let span = p.expr_span(result).merge(p.expr_span(rhs))
+        result = p.push_expr(ExprKind.Binary { op, lhs: result, rhs }, span)
+    }
+    .Ok(result)
+}
+
+priv fn Parser.parse_add(mut p: Parser) -> Result<u32, Diagnostic> {
+    let lhs = p.parse_mul()?
+    let result = lhs
+    while p.at(0).kind == TokenKind.Plus || p.at(0).kind == TokenKind.Minus {
+        let tok = p.advance()
+        let rhs = p.parse_mul()?
+        let op: BinOp = if tok.kind == TokenKind.Plus { BinOp.Add } else { BinOp.Sub }
+        let span = p.expr_span(result).merge(p.expr_span(rhs))
+        result = p.push_expr(ExprKind.Binary { op, lhs: result, rhs }, span)
+    }
+    .Ok(result)
+}
+
+priv fn Parser.parse_relational(mut p: Parser) -> Result<u32, Diagnostic> {
+    let lhs = p.parse_add()?
+    let result = lhs
+    while p.at(0).kind == TokenKind.Lt || p.at(0).kind == TokenKind.Le || p.at(0).kind == TokenKind.Gt || p.at(0).kind == TokenKind.Ge {
+        let tok = p.advance()
+        let rhs = p.parse_add()?
+        let op: BinOp = if tok.kind == TokenKind.Lt {
+            BinOp.Lt
+        } else if tok.kind == TokenKind.Le {
+            BinOp.Le
+        } else if tok.kind == TokenKind.Gt {
+            BinOp.Gt
+        } else {
+            BinOp.Ge
+        }
+        let span = p.expr_span(result).merge(p.expr_span(rhs))
+        result = p.push_expr(ExprKind.Binary { op, lhs: result, rhs }, span)
+    }
+    .Ok(result)
+}
+
+priv fn Parser.parse_equality(mut p: Parser) -> Result<u32, Diagnostic> {
+    let lhs = p.parse_relational()?
+    let result = lhs
+    while p.at(0).kind == TokenKind.EqEqEq || p.at(0).kind == TokenKind.NotEqEq {
+        let tok = p.advance()
+        let rhs = p.parse_relational()?
+        let op: BinOp = if tok.kind == TokenKind.EqEqEq { BinOp.Eq } else { BinOp.Ne }
+        let span = p.expr_span(result).merge(p.expr_span(rhs))
+        result = p.push_expr(ExprKind.Binary { op, lhs: result, rhs }, span)
+    }
+    .Ok(result)
+}
+
+priv fn Parser.parse_and(mut p: Parser) -> Result<u32, Diagnostic> {
+    let lhs = p.parse_equality()?
+    let result = lhs
+    while p.at(0).kind == TokenKind.AmpAmp {
+        p.advance()
+        let rhs = p.parse_equality()?
+        let span = p.expr_span(result).merge(p.expr_span(rhs))
+        result = p.push_expr(ExprKind.Binary { op: BinOp.And, lhs: result, rhs }, span)
+    }
+    .Ok(result)
+}
+
+priv fn Parser.parse_or(mut p: Parser) -> Result<u32, Diagnostic> {
+    let lhs = p.parse_and()?
+    let result = lhs
+    while p.at(0).kind == TokenKind.PipePipe {
+        p.advance()
+        let rhs = p.parse_and()?
+        let span = p.expr_span(result).merge(p.expr_span(rhs))
+        result = p.push_expr(ExprKind.Binary { op: BinOp.Or, lhs: result, rhs }, span)
+    }
+    .Ok(result)
+}
+
+priv fn parse_expr(mut p: Parser) -> Result<u32, Diagnostic> {
+    let idx = p.parse_or()?
+    let t = p.at(0)
+    if t.kind == TokenKind.RejectedOp || t.kind == TokenKind.RejectedKeyword {
+        return .Err(p.unsupported_token(t))
+    }
+    if t.kind == TokenKind.Equal {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: assignment expression",
+            "use a separate assignment statement",
+            t.span,
+        ))
+    }
+    .Ok(idx)
+}
+
+priv fn Parser.parse_args_list(mut p: Parser, callee: str) -> Result<(u32, u32, Token), Diagnostic> {
+    let lp = p.expect_kind(TokenKind.LParen, "'(' after ${callee}")?
+    let _ = lp
+    let start = p.list_items.len().to_u32()
+    if p.at(0).kind != TokenKind.RParen {
+        let more = true
+        while more {
+            let arg = parse_expr(mut p)?
+            p.list_items.push(arg)
+            if p.at(0).kind == TokenKind.Comma {
+                p.advance()
+                if p.at(0).kind == TokenKind.RParen {
+                    more = false
+                }
+            } else {
+                more = false
+            }
+        }
+    }
+    let close = p.at(0)
+    if close.kind != TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "expected ')' after arguments to ${callee}",
+            "add a comma between arguments and close the call with ')'",
+            close.span,
+        ))
+    }
+    p.advance()
+    let len = p.list_items.len().to_u32() - start
+    .Ok((start, len, close))
+}
+
+priv fn Parser.parse_effect(mut p: Parser, allow_tools: bool) -> Result<u32, Diagnostic> {
+    let base = p.at(0)
+    if base.kind == TokenKind.RejectedKeyword || base.kind == TokenKind.RejectedOp {
+        return .Err(p.unsupported_token(base))
+    }
+    if base.kind != TokenKind.Ident {
+        return .Err(diag(
+            .Syntax,
+            "expected an Effect expression",
+            "use Effect.gen, Effect.succeed, Effect.fail, or yield* an allowed effect",
+            base.span,
+        ))
+    }
+    let base_name = p.text_of(base)
+    if base_name == "Ref" || base_name == "Fiber" || base_name == "Schedule" || base_name == "Schema" {
+        let has_member = p.at(1).kind == TokenKind.Dot && p.at(2).kind == TokenKind.Ident
+        let api = if has_member {
+            "${base_name}.${p.text_of(p.at(2))}"
+        } else {
+            base_name
+        }
+        let span = if has_member { base.span.merge(p.at(2).span) } else { base.span }
+        return .Err(diag(
+            .UnsupportedApi,
+            "unsupported API: ${api}",
+            "${base_name} is available in M3",
+            span,
+        ))
+    }
+    let imported_tool: Option<u32> = if allow_tools {
+        p.find_imported_tool(base_name)
+    } else {
+        .None
+    }
+    match imported_tool {
+        .Some(_) => {}
+        .None => {
+            match p.banned_global(base_name, base.span) {
+                .Some(d) => return .Err(d),
+                .None => {}
+            }
+        }
+    }
+    if base_name == "Effect" {
+        p.advance()
+        let dot = p.at(0)
+        if dot.kind != TokenKind.Dot {
+            return .Err(diag(
+                .Syntax,
+                "expected '.' after Effect",
+                "use Effect.gen, Effect.succeed, or Effect.fail",
+                dot.span,
+            ))
+        }
+        p.advance()
+        let mtok = p.expect_ident("Effect member name")?
+        let member = p.text_of(mtok)
+        let api_span = base.span.merge(mtok.span)
+        if !p.imported_effect {
+            return .Err(diag(
+                .UnsupportedApi,
+                "Effect is not imported",
+                "add import { Effect } from \"effect\"",
+                base.span,
+            ))
+        }
+        if member == "gen" {
+            let lp = p.at(0)
+            if lp.kind != TokenKind.LParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected '(' after Effect.gen",
+                    "use Effect.gen(function* () { ... })",
+                    lp.span,
+                ))
+            }
+            p.advance()
+            let fn_tok = p.at(0)
+            if !(fn_tok.kind == TokenKind.Keyword && p.word_at(0, "function")) {
+                return .Err(diag(
+                    .Syntax,
+                    "expected function* () { ... }",
+                    "use Effect.gen(function* () { ... })",
+                    fn_tok.span,
+                ))
+            }
+            p.advance()
+            let star = p.at(0)
+            if star.kind != TokenKind.Star {
+                return .Err(diag(
+                    .UnsupportedSyntax,
+                    "unsupported: generator must be function*",
+                    "use function* () { ... }",
+                    star.span,
+                ))
+            }
+            p.advance()
+            let params_lp = p.at(0)
+            if params_lp.kind != TokenKind.LParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected '(' after function*",
+                    "use function* () { ... }",
+                    params_lp.span,
+                ))
+            }
+            p.advance()
+            if p.at(0).kind != TokenKind.RParen {
+                return .Err(diag(
+                    .UnsupportedSyntax,
+                    "unsupported: generator parameters",
+                    "Effect.gen(function* () { ... }) takes no parameters",
+                    p.at(0).span,
+                ))
+            }
+            p.advance()
+            if p.at(0).kind != TokenKind.LBrace {
+                return .Err(diag(
+                    .Syntax,
+                    "expected '{' before generator body",
+                    "use Effect.gen(function* () { ... })",
+                    p.at(0).span,
+                ))
+            }
+            let old_gen = p.in_gen
+            p.in_gen = true
+            let block = parse_block(mut p)?
+            p.in_gen = old_gen
+            let close = p.at(0)
+            if close.kind != TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected ')' closing Effect.gen(...)",
+                    "close the Effect.gen call after the generator body",
+                    close.span,
+                ))
+            }
+            p.advance()
+            let effect = EffectExpr {
+                kind: EffectKind.Gen
+                span: base.span.merge(close.span)
+                expr: 0
+                start: block.start
+                len: block.len
+                name_idx: 0
+                tool_idx: std.u32.MAX
+            }
+            return .Ok(p.push_effect(effect))
+        } else if member == "succeed" || member == "fail" {
+            let lp_tok = p.at(0)
+            if lp_tok.kind != TokenKind.LParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected '(' after Effect.${member}",
+                    "pass exactly one expression",
+                    lp_tok.span,
+                ))
+            }
+            p.advance()
+            if p.at(0).kind == TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "Effect.${member} requires one argument",
+                    "pass exactly one expression",
+                    p.at(0).span,
+                ))
+            }
+            let value = parse_expr(mut p)?
+            if p.at(0).kind == TokenKind.Comma {
+                return .Err(diag(
+                    .Syntax,
+                    "Effect.${member} takes exactly one argument",
+                    "pass exactly one expression",
+                    p.at(0).span,
+                ))
+            }
+            let close = p.at(0)
+            if close.kind != TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected ')' closing Effect.${member}(...)",
+                    "close the call with ')'",
+                    close.span,
+                ))
+            }
+            p.advance()
+            let kind: EffectKind = if member == "succeed" { EffectKind.Succeed } else { EffectKind.Fail }
+            let effect = EffectExpr {
+                kind
+                span: base.span.merge(close.span)
+                expr: value
+                start: 0
+                len: 0
+                name_idx: 0
+                tool_idx: std.u32.MAX
+            }
+            return .Ok(p.push_effect(effect))
+        } else if member == "map" || member == "flatMap" || member == "andThen" || member == "catchAll" || member == "orElse" || member == "all" || member == "forEach" {
+            return .Err(diag(
+                .UnsupportedApi,
+                "unsupported Effect API: Effect.${member}",
+                "Effect.${member} is available in M2",
+                api_span,
+            ))
+        } else if member == "race" || member == "timeout" || member == "sleep" || member == "retry" || member == "repeat" {
+            return .Err(diag(
+                .UnsupportedApi,
+                "unsupported Effect API: Effect.${member}",
+                "Effect.${member} is available in M3",
+                api_span,
+            ))
+        } else {
+            return .Err(diag(
+                .UnsupportedApi,
+                "unsupported Effect API: Effect.${member}",
+                "allowed Effect APIs in M1: gen, succeed, fail",
+                api_span,
+            ))
+        }
+    } else if base_name == "Console" {
+        if !p.imported_console {
+            return .Err(diag(
+                .UnsupportedApi,
+                "Console is not imported",
+                "add import { Console } from \"effect\"",
+                base.span,
+            ))
+        }
+        p.advance()
+        let dot = p.at(0)
+        if dot.kind != TokenKind.Dot {
+            return .Err(diag(
+                .Syntax,
+                "expected '.' after Console",
+                "use Console.log(...)",
+                dot.span,
+            ))
+        }
+        p.advance()
+        let mtok = p.expect_ident("Console member name")?
+        let member = p.text_of(mtok)
+        let api_span = base.span.merge(mtok.span)
+        if member != "log" {
+            return .Err(diag(
+                .UnsupportedApi,
+                "unsupported Console API: Console.${member}",
+                "allowed Console API in M1: log",
+                api_span,
+            ))
+        }
+        if !allow_tools {
+            return .Err(diag(
+                .UnsupportedApi,
+                "entry must be an Effect expression",
+                "wrap service calls in Effect.gen(function* () { yield* Console.log(...) })",
+                api_span,
+            ))
+        }
+        if !p.has_service("Console.log") {
+            return .Err(diag(
+                .ServiceNotAllowed,
+                "service not allowed: Console.log",
+                "enable \"Console.log\" in the compile registry",
+                api_span,
+            ))
+        }
+        let parsed = p.parse_args_list("Console.log")?
+        let effect = EffectExpr {
+            kind: EffectKind.ConsoleLog
+            span: base.span.merge(parsed.2.span)
+            expr: 0
+            start: parsed.0
+            len: parsed.1
+            name_idx: 0
+            tool_idx: std.u32.MAX
+        }
+        return .Ok(p.push_effect(effect))
+    } else if base_name == "Clock" {
+        if !p.imported_clock {
+            return .Err(diag(
+                .UnsupportedApi,
+                "Clock is not imported",
+                "add import { Clock } from \"effect\"",
+                base.span,
+            ))
+        }
+        p.advance()
+        let dot = p.at(0)
+        if dot.kind != TokenKind.Dot {
+            return .Err(diag(
+                .Syntax,
+                "expected '.' after Clock",
+                "use Clock.now",
+                dot.span,
+            ))
+        }
+        p.advance()
+        let mtok = p.expect_ident("Clock member name")?
+        let member = p.text_of(mtok)
+        let api_span = base.span.merge(mtok.span)
+        if member != "now" {
+            return .Err(diag(
+                .UnsupportedApi,
+                "unsupported Clock API: Clock.${member}",
+                "allowed Clock API in M1: now",
+                api_span,
+            ))
+        }
+        if !allow_tools {
+            return .Err(diag(
+                .UnsupportedApi,
+                "entry must be an Effect expression",
+                "wrap service calls in Effect.gen(function* () { yield* Clock.now })",
+                api_span,
+            ))
+        }
+        if !p.has_service("Clock.now") {
+            return .Err(diag(
+                .ServiceNotAllowed,
+                "service not allowed: Clock.now",
+                "enable \"Clock.now\" in the compile registry",
+                api_span,
+            ))
+        }
+        let call = p.at(0)
+        if call.kind == TokenKind.LParen {
+            return .Err(diag(
+                .Syntax,
+                "Clock.now is a property, not a call",
+                "use yield* Clock.now",
+                call.span,
+            ))
+        }
+        let effect = EffectExpr {
+            kind: EffectKind.ClockNow
+            span: api_span
+            expr: 0
+            start: 0
+            len: 0
+            name_idx: 0
+            tool_idx: std.u32.MAX
+        }
+        return .Ok(p.push_effect(effect))
+    }
+    if !allow_tools {
+        return .Err(diag(
+            .UnsupportedApi,
+            "entry must be an Effect expression",
+            "wrap statements in Effect.gen(function* () { ... }) and use yield* for effects",
+            base.span,
+        ))
+    }
+    let call = p.at(1)
+    if call.kind != TokenKind.LParen {
+        return .Err(diag(
+            .Syntax,
+            "expected '(' after tool name: ${base_name}",
+            "call registered tools as yield* ${base_name}(...)",
+            call.span,
+        ))
+    }
+    let tool_id = match imported_tool {
+        .Some(id) => id,
+        .None => {
+            match p.find_tool(base_name) {
+                .Some(_) => {
+                    return .Err(diag(
+                        .UnsupportedApi,
+                        "tool not imported: ${base_name}",
+                        "add import { ${base_name} } from \"tools\"",
+                        base.span,
+                    ))
+                }
+                .None => {
+                    return .Err(diag(
+                        .UnknownTool,
+                        "unknown tool: ${base_name}",
+                        p.tools_hint(),
+                        base.span,
+                    ))
+                }
+            }
+        }
+    }
+    p.advance()
+    let lp = p.at(0)
+    if lp.kind != TokenKind.LParen {
+        return .Err(diag(
+            .Syntax,
+            "expected '(' after tool name: ${base_name}",
+            "call registered tools as yield* ${base_name}(...)",
+            lp.span,
+        ))
+    }
+    p.advance()
+    let args_start = p.list_items.len().to_u32()
+    if p.at(0).kind != TokenKind.RParen {
+        let arg = parse_expr(mut p)?
+        p.list_items.push(arg)
+        if p.at(0).kind == TokenKind.Comma {
+            return .Err(diag(
+                .Syntax,
+                "tool calls accept at most one argument",
+                "pass one expression",
+                p.at(0).span,
+            ))
+        }
+    }
+    let close = p.at(0)
+    if close.kind != TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "expected ')' closing tool call",
+            "tool calls take zero or one argument",
+            close.span,
+        ))
+    }
+    p.advance()
+    let args_len = p.list_items.len().to_u32() - args_start
+    let effect = EffectExpr {
+        kind: EffectKind.ToolCall
+        span: base.span.merge(close.span)
+        expr: 0
+        start: args_start
+        len: args_len
+        name_idx: base.text
+        tool_idx: tool_id
+    }
+    .Ok(p.push_effect(effect))
+}
+
+priv fn Parser.parse_decl(mut p: Parser, mutable: bool) -> Result<Stmt, Diagnostic> {
+    let kw = p.advance()
+    let next = p.at(0)
+    if next.kind == TokenKind.LBrace || next.kind == TokenKind.LBracket {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: destructuring",
+            "declare one identifier per const or let",
+            next.span,
+        ))
+    }
+    let name_tok = p.expect_ident("variable name")?
+    let eq = p.at(0)
+    if eq.kind == TokenKind.RejectedOp {
+        return .Err(p.unsupported_token(eq))
+    }
+    if eq.kind != TokenKind.Equal {
+        return .Err(diag(
+            .Syntax,
+            "expected '=' after variable name",
+            "const and let declarations require an initializer",
+            eq.span,
+        ))
+    }
+    p.advance()
+    let name_idx = p.declare_local(name_tok, mutable)?
+    let value = parse_expr(mut p)?
+    let span = kw.span.merge(p.expr_span(value))
+    p.finish_statement(span)?
+    let kind: StmtKind = if mutable {
+        StmtKind.LetDecl { name_idx, expr: value }
+    } else {
+        StmtKind.ConstDecl { name_idx, expr: value }
+    }
+    .Ok(Stmt { kind, span })
+}
+
+priv fn Parser.parse_assign(mut p: Parser) -> Result<Stmt, Diagnostic> {
+    let name_tok = p.at(0)
+    let name = p.text_of(name_tok)
+    match p.banned_global(name, name_tok.span) {
+        .Some(d) => return .Err(d),
+        .None => {}
+    }
+    let eq = p.at(1)
+    if eq.kind != TokenKind.Equal {
+        if eq.kind == TokenKind.RejectedOp {
+            return .Err(p.unsupported_token(eq))
+        }
+        return .Err(diag(
+            .Syntax,
+            "expected '=' in assignment",
+            "assign a local with x = expr",
+            eq.span,
+        ))
+    }
+    p.advance()
+    p.advance()
+    let binding = match p.find_local(name) {
+        .Some(b) => b,
+        .None => {
+            return .Err(diag(
+                .Syntax,
+                "undefined local: ${name}",
+                "declare it with const or let before assigning",
+                name_tok.span,
+            ))
+        }
+    }
+    if !binding.mutable {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "cannot reassign const: ${name}",
+            "declare the local with let to reassign it",
+            name_tok.span,
+        ))
+    }
+    let value = parse_expr(mut p)?
+    let span = name_tok.span.merge(p.expr_span(value))
+    p.finish_statement(span)?
+    .Ok(Stmt {
+        kind: StmtKind.Assign { name_idx: binding.name_idx, expr: value }
+        span
+    })
+}
+
+priv fn Parser.parse_return(mut p: Parser) -> Result<Stmt, Diagnostic> {
+    let kw = p.advance()
+    let next = p.at(0)
+    let has_value = !(next.kind == TokenKind.Semi
+        || next.kind == TokenKind.RBrace
+        || next.kind == TokenKind.Eof
+        || next.span.start_line > kw.span.end_line)
+    if has_value {
+        let value = parse_expr(mut p)?
+        let span = kw.span.merge(p.expr_span(value))
+        p.finish_statement(span)?
+        .Ok(Stmt { kind: StmtKind.Return { expr: value, has_value: true }, span })
+    } else {
+        let span = kw.span
+        p.finish_statement(span)?
+        .Ok(Stmt { kind: StmtKind.Return { expr: 0, has_value: false }, span })
+    }
+}
+
+priv fn Parser.parse_yield(mut p: Parser) -> Result<Stmt, Diagnostic> {
+    let kw = p.at(0)
+    if !p.in_gen {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: yield outside Effect.gen",
+            "wrap yields in Effect.gen(function* () { ... })",
+            kw.span,
+        ))
+    }
+    p.advance()
+    let star = p.at(0)
+    if star.kind != TokenKind.Star {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: yield without *",
+            "use yield* effectExpr",
+            star.span,
+        ))
+    }
+    p.advance()
+    let effect_idx = p.parse_effect(true)?
+    let span = kw.span.merge(p.effect_span(effect_idx))
+    p.finish_statement(span)?
+    .Ok(Stmt { kind: StmtKind.Yield { effect: effect_idx }, span })
+}
+
+priv fn Parser.parse_if_stmt(mut p: Parser) -> Result<Stmt, Diagnostic> {
+    let kw = p.advance()
+    let lp = p.at(0)
+    if lp.kind != TokenKind.LParen {
+        return .Err(diag(
+            .Syntax,
+            "expected '(' after if",
+            "use if (cond) { ... } else { ... }",
+            lp.span,
+        ))
+    }
+    p.advance()
+    let cond = parse_expr(mut p)?
+    let rp = p.at(0)
+    if rp.kind != TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "expected ')' after if condition",
+            "close the condition with ')'",
+            rp.span,
+        ))
+    }
+    p.advance()
+    let brace = p.at(0)
+    if brace.kind != TokenKind.LBrace {
+        return .Err(diag(
+            .Syntax,
+            "expected '{' after if condition",
+            "use braced blocks: if (cond) { ... } else { ... }",
+            brace.span,
+        ))
+    }
+    let then_range = parse_block(mut p)?
+    let else_range = StmtRange { start: p.stmts.len().to_u32(), len: 0 }
+    let selected_else = else_range
+    if p.is_keyword("else") {
+        p.advance()
+        if p.is_keyword("if") {
+            let nested = p.parse_if_stmt()?
+            let start = p.stmts.len().to_u32()
+            p.stmts.push(nested)
+            selected_else = StmtRange { start, len: 1 }
+        } else if p.at(0).kind == TokenKind.LBrace {
+            selected_else = parse_block(mut p)?
+        } else {
+            return .Err(diag(
+                .Syntax,
+                "expected '{' or 'if' after else",
+                "use if (cond) { ... } else { ... }",
+                p.at(0).span,
+            ))
+        }
+    }
+    let prev = p.previous()
+    let span = kw.span.merge(prev.span)
+    .Ok(Stmt {
+        kind: StmtKind.If {
+            cond
+            then_start: then_range.start
+            then_len: then_range.len
+            else_start: selected_else.start
+            else_len: selected_else.len
+        }
+        span
+    })
+}
+
+priv fn Parser.parse_statement(mut p: Parser) -> Result<Stmt, Diagnostic> {
+    let t = p.at(0)
+    if t.kind == TokenKind.Keyword {
+        if p.word_at(0, "const") {
+            return p.parse_decl(false)
+        } else if p.word_at(0, "let") {
+            return p.parse_decl(true)
+        } else if p.word_at(0, "return") {
+            return p.parse_return()
+        } else if p.word_at(0, "if") {
+            return p.parse_if_stmt()
+        } else if p.word_at(0, "yield") {
+            return p.parse_yield()
+        } else if p.word_at(0, "function") {
+            return .Err(diag(
+                .UnsupportedSyntax,
+                "unsupported: function declaration",
+                "only Effect.gen(function* () { ... }) is allowed",
+                t.span,
+            ))
+        } else if p.word_at(0, "import") {
+            return .Err(diag(
+                .Syntax,
+                "imports must appear before the program",
+                "move all import statements to the top of the file",
+                t.span,
+            ))
+        } else if p.word_at(0, "export") {
+            return .Err(diag(
+                .UnsupportedSyntax,
+                "unsupported: export inside Effect.gen",
+                "only one export default <effect> at the program entry is allowed",
+                t.span,
+            ))
+        } else {
+            return .Err(p.unsupported_token(t))
+        }
+    }
+    if t.kind == TokenKind.RejectedKeyword || t.kind == TokenKind.RejectedOp {
+        return .Err(p.unsupported_token(t))
+    }
+    if t.kind == TokenKind.Ident {
+        let name = p.text_of(t)
+        let next = p.at(1)
+        if next.kind == TokenKind.Equal {
+            return p.parse_assign()
+        }
+        if next.kind == TokenKind.RejectedOp {
+            return .Err(p.unsupported_token(next))
+        }
+        if next.kind == TokenKind.Dot {
+            match p.banned_global(name, t.span) {
+                .Some(d) => return .Err(d),
+                .None => {}
+            }
+            let prop = p.at(2)
+            if prop.kind == TokenKind.Ident {
+                let prop_name = p.text_of(prop)
+                if p.at(3).kind == TokenKind.LParen {
+                    return .Err(diag(
+                        .UnsupportedApi,
+                        "unsupported method: ${prop_name}",
+                        "method calls are supported in M2; M1 allows no method calls",
+                        t.span.merge(prop.span),
+                    ))
+                }
+                if p.at(3).kind == TokenKind.Equal {
+                    return .Err(diag(
+                        .UnsupportedSyntax,
+                        "unsupported: property assignment",
+                        "assign to a let local instead; field mutation is rejected",
+                        t.span.merge(p.at(3).span),
+                    ))
+                }
+                return .Err(diag(
+                    .UnsupportedApi,
+                    "unsupported: property access .${prop_name}",
+                    "field reads are supported in M2",
+                    t.span.merge(prop.span),
+                ))
+            }
+            return .Err(diag(
+                .UnsupportedApi,
+                "unsupported: property access",
+                "field reads are supported in M2",
+                t.span,
+            ))
+        }
+        if next.kind == TokenKind.LBracket {
+            return .Err(diag(
+                .UnsupportedApi,
+                "unsupported: index access",
+                "array and string indexing are supported in M2; index mutation is rejected",
+                t.span.merge(next.span),
+            ))
+        }
+        match p.banned_global(name, t.span) {
+            .Some(d) => return .Err(d),
+            .None => {}
+        }
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: expression statement",
+            "only declarations, assignments, return, if, and yield* are allowed in Effect.gen",
+            t.span,
+        ))
+    }
+    if t.kind == TokenKind.Semi {
+        p.advance()
+        return .Err(diag(
+            .Syntax,
+            "expected statement",
+            "remove the extra semicolon or add a statement",
+            t.span,
+        ))
+    }
+    .Err(diag(
+        .UnsupportedSyntax,
+        "unsupported: statement",
+        "allowed statements: const, let, assignment, return, if/else, yield*",
+        t.span,
+    ))
+}
+
+priv fn parse_block(mut p: Parser) -> Result<StmtRange, Diagnostic> {
+    let open = p.at(0)
+    if open.kind != TokenKind.LBrace {
+        return .Err(diag(
+            .Syntax,
+            "expected '{'",
+            "use braced blocks for Effect.gen and if/else",
+            open.span,
+        ))
+    }
+    p.advance()
+    p.depth += 1
+    let local_mark = p.locals.len()
+    let direct: Vec<Stmt> = Vec.new()
+    let done = false
+    while !done {
+        let t = p.at(0)
+        if t.kind == TokenKind.RBrace {
+            done = true
+        } else if t.kind == TokenKind.Eof {
+            return .Err(diag(
+                .Syntax,
+                "expected '}' to close block",
+                "add a closing brace",
+                t.span,
+            ))
+        } else if t.kind == TokenKind.Semi {
+            p.advance()
+        } else {
+            let stmt = p.parse_statement()?
+            direct.push(stmt)
+        }
+    }
+    let _ = p.expect_kind(TokenKind.RBrace, "'}' closing block")?
+    p.depth -= 1
+    p.locals.truncate(local_mark)
+    let start = p.stmts.len().to_u32()
+    for stmt in move direct {
+        p.stmts.push(stmt)
+    }
+    let len = p.stmts.len().to_u32() - start
+    .Ok(StmtRange { start, len })
+}
+
+priv fn Parser.parse_import(mut p: Parser) -> Result<(), Diagnostic> {
+    let kw = p.expect_keyword("import")?
+    let cur = p.at(0)
+    if cur.kind == TokenKind.Star {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: import * as",
+            "use named imports: import { Effect } from \"effect\"",
+            kw.span.merge(cur.span),
+        ))
+    }
+    if cur.kind == TokenKind.Str {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: side-effect import",
+            "use named imports: import { Effect } from \"effect\"",
+            kw.span.merge(cur.span),
+        ))
+    }
+    if cur.kind == TokenKind.LParen {
+        return .Err(diag(
+            .UnsupportedApi,
+            "unsupported: dynamic import()",
+            "use static named imports from \"effect\" or \"tools\"",
+            cur.span,
+        ))
+    }
+    if cur.kind == TokenKind.Ident {
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unsupported: default import",
+            "use named imports: import { Effect } from \"effect\"",
+            cur.span,
+        ))
+    }
+    let lbrace = p.at(0)
+    if lbrace.kind != TokenKind.LBrace {
+        return .Err(diag(
+            .Syntax,
+            "expected '{' after import",
+            "use named imports: import { Effect } from \"effect\"",
+            lbrace.span,
+        ))
+    }
+    p.advance()
+    let specs: Vec<ImportSpec> = Vec.new()
+    if p.at(0).kind == TokenKind.RBrace {
+        return .Err(diag(
+            .Syntax,
+            "import list is empty",
+            "name at least one import between the braces",
+            p.at(0).span,
+        ))
+    }
+    let done = false
+    while !done {
+        let name_tok = p.at(0)
+        if name_tok.kind != TokenKind.Ident {
+            if name_tok.kind == TokenKind.RejectedKeyword {
+                return .Err(p.unsupported_token(name_tok))
+            }
+            return .Err(diag(
+                .Syntax,
+                "expected import name",
+                "use named imports such as { Effect, Console, Clock }",
+                name_tok.span,
+            ))
+        }
+        p.advance()
+        let name = p.text_of(name_tok)
+        if p.at(0).kind == TokenKind.Ident && p.word_at(0, "as") {
+            return .Err(diag(
+                .UnsupportedSyntax,
+                "unsupported: import alias",
+                "import names directly without 'as'",
+                p.at(0).span,
+            ))
+        }
+        specs.push(ImportSpec { name, span: name_tok.span })
+        let sep = p.at(0)
+        if sep.kind == TokenKind.Comma {
+            p.advance()
+            if p.at(0).kind == TokenKind.RBrace {
+                done = true
+            }
+        } else if sep.kind == TokenKind.RBrace {
+            done = true
+        } else if sep.kind == TokenKind.RejectedOp {
+            return .Err(p.unsupported_token(sep))
+        } else {
+            return .Err(diag(
+                .Syntax,
+                "expected ',' or '}' in import list",
+                "separate import names with commas",
+                sep.span,
+            ))
+        }
+    }
+    let _ = p.expect_kind(TokenKind.RBrace, "'}' closing import list")?
+    let _ = p.expect_keyword("from")?
+    let module_tok = p.at(0)
+    if module_tok.kind != TokenKind.Str {
+        return .Err(diag(
+            .Syntax,
+            "expected module string after 'from'",
+            "use \"effect\" or \"tools\"",
+            module_tok.span,
+        ))
+    }
+    p.advance()
+    let module = p.text_of(module_tok)
+    if module == "effect" {
+        for spec in specs {
+            if spec.name == "Effect" {
+                p.imported_effect = true
+            } else if spec.name == "Console" {
+                p.imported_console = true
+            } else if spec.name == "Clock" {
+                p.imported_clock = true
+            } else if spec.name == "Ref" || spec.name == "Fiber" || spec.name == "Schedule" || spec.name == "Schema" {
+                return .Err(diag(
+                    .UnsupportedApi,
+                    "unsupported effect import: ${spec.name}",
+                    "${spec.name} is available in M3",
+                    spec.span,
+                ))
+            } else {
+                return .Err(diag(
+                    .UnsupportedApi,
+                    "unsupported effect import: ${spec.name}",
+                    "allowed effect imports in M1: Effect, Console, Clock",
+                    spec.span,
+                ))
+            }
+        }
+    } else if module == "tools" {
+        for spec in specs {
+            match p.find_tool(spec.name) {
+                .Some(id) => {
+                    match p.find_imported_tool(spec.name) {
+                        .Some(_) => {}
+                        .None => p.imported_tools.push(id),
+                    }
+                }
+                .None => {
+                    return .Err(diag(
+                        .UnknownTool,
+                        "unknown tool: ${spec.name}",
+                        p.tools_hint(),
+                        spec.span,
+                    ))
+                }
+            }
+        }
+    } else {
+        return .Err(diag(
+            .UnsupportedApi,
+            "unsupported module: \"${module}\"",
+            "allowed modules: \"effect\", \"tools\"",
+            module_tok.span,
+        ))
+    }
+    if p.at(0).kind == TokenKind.Semi {
+        p.advance()
+    }
+    .Ok(())
+}
+
+priv fn parse_program(mut p: Parser) -> Result<ProgramAst, Diagnostic> {
+    let imports_done = false
+    while !imports_done {
+        if p.is_keyword("import") {
+            p.parse_import()?
+        } else {
+            imports_done = true
+        }
+    }
+    let has_export_default = false
+    if p.is_keyword("export") {
+        let export_tok = p.advance()
+        if p.is_keyword("default") {
+            p.advance()
+            has_export_default = true
+        } else {
+            return .Err(diag(
+                .UnsupportedSyntax,
+                "unsupported: export",
+                "only export default <effect> is allowed",
+                export_tok.span,
+            ))
+        }
+    }
+    let first = p.at(0)
+    if first.kind == TokenKind.Eof {
+        return .Err(diag(
+            .Syntax,
+            "expected an Effect program",
+            "write Effect.gen(function* () { ... }), Effect.succeed(expr), or Effect.fail(expr)",
+            first.span,
+        ))
+    }
+    let entry_idx = p.parse_effect(false)?
+    if p.at(0).kind == TokenKind.Semi {
+        p.advance()
+    }
+    let tail = p.at(0)
+    if tail.kind != TokenKind.Eof {
+        if tail.kind == TokenKind.Keyword && p.word_at(0, "import") {
+            return .Err(diag(
+                .Syntax,
+                "imports must appear before the program",
+                "move all import statements to the top of the file",
+                tail.span,
+            ))
+        } else if tail.kind == TokenKind.RejectedKeyword || tail.kind == TokenKind.RejectedOp {
+            return .Err(p.unsupported_token(tail))
+        }
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "unexpected token after program",
+            "a program contains exactly one Effect expression",
+            tail.span,
+        ))
+    }
+    let entry_effect = match p.effects.get_cloned(entry_idx.to_u64()) {
+        .Some(e) => e
+        .None => {
+            return .Err(diag(
+                .InvalidProgram,
+                "missing entry effect"
+                "internal parser invariant failed",
+                zero_span(),
+            ))
+        }
+    }
+    .Ok(ProgramAst {
+        services: std.mem.take(mut p.services)
+        tools: std.mem.take(mut p.tools)
+        imported_console: p.imported_console
+        imported_clock: p.imported_clock
+        imported_tools: std.mem.take(mut p.imported_tools)
+        has_export_default
+        entry_effect
+        exprs: std.mem.take(mut p.exprs)
+        stmts: std.mem.take(mut p.stmts)
+        effects: std.mem.take(mut p.effects)
+        list_items: std.mem.take(mut p.list_items)
+        template_parts: std.mem.take(mut p.template_parts)
+        strings: std.mem.take(mut p.strings)
+        local_names: std.mem.take(mut p.local_names)
+    })
+}
+
+/// Parses and allow-list-validates one M1 Effect program.
+pub fn parse_m1(source: str, registry: Registry) -> Result<ProgramAst, Diagnostic> {
+    validate_registry(registry)?
+    let lexed = lex(source)?
+    let services: Vec<str> = Vec.new()
+    for s in registry.services {
+        services.push(s.clone())
+    }
+    let tools: Vec<str> = Vec.new()
+    for t in registry.tools {
+        tools.push(t.clone())
+    }
+    let p = Parser {
+        tokens: lexed.tokens
+        strings: lexed.strings
+        pos: 0
+        services
+        tools
+        imported_effect: false
+        imported_console: false
+        imported_clock: false
+        imported_tools: Vec.new()
+        exprs: Vec.new()
+        stmts: Vec.new()
+        effects: Vec.new()
+        template_parts: Vec.new()
+        list_items: Vec.new()
+        local_names: Vec.new()
+        locals: Vec.new()
+        depth: 0
+        in_gen: false
+    }
+    parse_program(mut p)
+}
+
+test "valid m1 program parses with services tools and else-if" {
+    let src = r#"import { Effect, Console, Clock } from "effect"
+import { search } from "tools"
+
+export default Effect.gen(function* () {
+    // line comment
+    /* block comment */
+    const label = "alpha"
+    let count = 0
+    count = count + 1
+    if (count > 0) {
+        yield* Console.log(label, count)
+    } else if (count === 0) {
+        yield* Clock.now
+    } else {
+        yield* search(label)
+    }
+    const msg = `héllo ${label} — ${count + 1}`
+    yield* search(msg)
+    return count
+})"#
+    match check_m1(src, ["Console.log", "Clock.now"], ["search"]) {
+        .Ok(ast) => {
+            assert ast.services.len() == 2
+            assert ast.tools.len() == 1
+            assert ast.has_export_default
+            assert ast.imported_console
+            assert ast.imported_clock
+            assert ast.imported_tools.len() == 1
+            assert ast.local_names.len() == 3
+            assert ast.template_parts.len() == 5
+            let e = ast.entry_effect
+            assert e.kind == EffectKind.Gen
+            assert e.len == 7
+            match ast.stmts.get_cloned(e.start.to_u64()) {
+                .Some(s) => {
+                    match s.kind {
+                        .ConstDecl { .. } => {}
+                        _ => assert false
+                    }
+                }
+                .None => assert false
+            }
+        }
+        .Err(d) => {
+            let _ = d
+            assert false
+        }
+    }
+}
+
+test "valid succeed and fail entry effects" {
+    let ok_src = r#"import { Effect } from "effect"
+Effect.succeed(1 + 2 * 3)"#
+    match check_m1(ok_src, [], []) {
+        .Ok(ast) => {
+            assert !ast.has_export_default
+            let e = ast.entry_effect
+            assert e.kind == EffectKind.Succeed
+            assert e.expr < ast.exprs.len().to_u32()
+        }
+        .Err(_) => assert false
+    }
+    let fail_src = r#"import { Effect } from "effect"
+export default Effect.fail("nope")"#
+    match check_m1(fail_src, [], []) {
+        .Ok(ast) => {
+            assert ast.has_export_default
+            assert ast.entry_effect.kind == EffectKind.Fail
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "operator precedence and unary operators" {
+    let src = r#"import { Effect } from "effect"
+Effect.succeed(1 + 2 * 3 === 7 && !false || false)"#
+    match check_m1(src, [], []) {
+        .Ok(ast) => {
+            let top_idx = ast.entry_effect.expr
+            match ast.exprs.get_cloned(top_idx.to_u64()) {
+                .Some(top) => {
+                    match top.kind {
+                        .Binary { op, lhs, .. } => {
+                            assert op == BinOp.Or
+                            match ast.exprs.get_cloned(lhs.to_u64()) {
+                                .Some(and_expr) => {
+                                    match and_expr.kind {
+                                        .Binary { op: and_op, lhs: and_lhs, .. } => {
+                                            assert and_op == BinOp.And
+                                            match ast.exprs.get_cloned(and_lhs.to_u64()) {
+                                                .Some(eq_expr) => {
+                                                    match eq_expr.kind {
+                                                        .Binary { op: eq_op, .. } => assert eq_op == BinOp.Eq
+                                                        _ => assert false
+                                                    }
+                                                }
+                                                .None => assert false
+                                            }
+                                        }
+                                        _ => assert false
+                                    }
+                                }
+                                .None => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                .None => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "template literal without expressions and with escapes" {
+    let src = r#"import { Effect, Console } from "effect"
+Effect.gen(function* () {
+    const plain = `plain`
+    const esc = "a\n\t\u{1F600}b"
+    yield* Console.log(plain, esc)
+})"#
+    match check_m1(src, ["Console.log"], []) {
+        .Ok(ast) => {
+            assert ast.template_parts.len() == 1
+            match ast.template_parts.get_cloned(0) {
+                .Some(p) => {
+                    assert p.kind == TemplatePartKind.Text
+                    match ast.strings.get_cloned(p.value.to_u64()) {
+                        .Some(text) => {
+                            assert text == "plain"
+                        }
+                        .None => assert false
+                    }
+                }
+                .None => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "utf8 span accuracy after a multibyte scalar" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const v = "é"; while (true) {}
+})"#
+    match check_m1(src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "unsupported: while"
+            assert d.span.start_line == 3
+            assert d.span.start_col == 20
+            assert d.span.end_line == 3
+            assert d.span.end_col == 25
+            assert d.span.byte_start == 78
+            assert d.span.byte_end == 83
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "rejects unsupported statements with actionable diagnostics" {
+    let while_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { while (true) {} })"#
+    match check_m1(while_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "unsupported: while"
+            assert d.hint == "use for..of or Effect.forEach"
+        }
+        .Ok(_) => assert false
+    }
+    let for_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { for (const x of xs) {} })"#
+    match check_m1(for_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "unsupported: for"
+            assert d.hint.contains("M2")
+        }
+        .Ok(_) => assert false
+    }
+    let try_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { try { } catch (e) { } })"#
+    match check_m1(try_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "unsupported: try/catch"
+            assert d.hint.contains("Effect.catchAll")
+        }
+        .Ok(_) => assert false
+    }
+    let async_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { const x = async () => 1 })"#
+    match check_m1(async_src, [], []) {
+        .Err(d) => {
+            assert d.message == "unsupported: async/await"
+            assert d.hint.contains("Effect.gen")
+        }
+        .Ok(_) => assert false
+    }
+    let var_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { var x = 1 })"#
+    match check_m1(var_src, [], []) {
+        .Err(d) => {
+            assert d.message == "unsupported: var"
+            assert d.hint == "use const or let"
+        }
+        .Ok(_) => assert false
+    }
+    let class_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { class Thing {} })"#
+    match check_m1(class_src, [], []) {
+        .Err(d) => {
+            assert d.message == "unsupported: class"
+        }
+        .Ok(_) => assert false
+    }
+    let new_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { const x = new Date() })"#
+    match check_m1(new_src, [], []) {
+        .Err(d) => {
+            assert d.message == "unsupported: new"
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "rejects loose equality and rejected operators" {
+    let eq_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { const x = 1 == 2 })"#
+    match check_m1(eq_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "unsupported: =="
+            assert d.hint == "use ==="
+        }
+        .Ok(_) => assert false
+    }
+    let ne_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { const x = 1 != 2 })"#
+    match check_m1(ne_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "unsupported: !="
+            assert d.hint == "use !=="
+        }
+        .Ok(_) => assert false
+    }
+    let inc_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { let x = 0; x++ })"#
+    match check_m1(inc_src, [], []) {
+        .Err(d) => {
+            assert d.message == "unsupported: ++"
+        }
+        .Ok(_) => assert false
+    }
+    let bit_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { const x = 1 << 2 })"#
+    match check_m1(bit_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message.contains("<<")
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "rejects banned globals and unimported console" {
+    let eval_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { const x = eval("1") })"#
+    match check_m1(eval_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported: eval"
+            assert d.hint.contains("dynamic code")
+        }
+        .Ok(_) => assert false
+    }
+    let console_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { yield* console.log("x") })"#
+    match check_m1(console_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported: console"
+            assert d.hint.contains("Console")
+        }
+        .Ok(_) => assert false
+    }
+    let proc_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { const x = process.env })"#
+    match check_m1(proc_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported global: process"
+        }
+        .Ok(_) => assert false
+    }
+    let math_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { const x = Math.abs(1) })"#
+    match check_m1(math_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported: Math"
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "rejects unknown and duplicate registry entries" {
+    let ok_src = r#"import { Effect } from "effect"
+Effect.succeed(1)"#
+    match check_m1(ok_src, ["Console.log", "Console.log"], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Registry
+            assert d.message == "duplicate service: Console.log"
+            assert d.span.byte_start == 0 && d.span.byte_end == 0
+        }
+        .Ok(_) => assert false
+    }
+    match check_m1(ok_src, ["Nope"], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Registry
+            assert d.message == "unknown service: Nope"
+        }
+        .Ok(_) => assert false
+    }
+    match check_m1(ok_src, [], ["search", "search"]) {
+        .Err(d) => {
+            assert d.code == DiagCode.Registry
+            assert d.message == "duplicate tool: search"
+        }
+        .Ok(_) => assert false
+    }
+    match check_m1(ok_src, [], ["bad-name"]) {
+        .Err(d) => {
+            assert d.code == DiagCode.Registry
+            assert d.message == "invalid tool name: bad-name"
+            assert d.hint.contains("[A-Za-z_]")
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "rejects unknown tools and disabled services" {
+    let unknown_tool_src = r#"import { Effect } from "effect"
+import { weather } from "tools"
+Effect.gen(function* () { yield* weather() })"#
+    match check_m1(unknown_tool_src, [], ["search", "fetch"]) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnknownTool
+            assert d.message == "unknown tool: weather"
+            assert d.hint == "registered tools: search, fetch"
+        }
+        .Ok(_) => assert false
+    }
+    let disabled_src = r#"import { Effect, Console } from "effect"
+Effect.gen(function* () { yield* Console.log("x") })"#
+    match check_m1(disabled_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.ServiceNotAllowed
+            assert d.message == "service not allowed: Console.log"
+            assert d.hint.contains("compile registry")
+        }
+        .Ok(_) => assert false
+    }
+    let clock_src = r#"import { Effect, Clock } from "effect"
+Effect.gen(function* () { yield* Clock.now() })"#
+    match check_m1(clock_src, ["Clock.now"], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("property")
+        }
+        .Ok(_) => assert false
+    }
+    let unimported_console = r#"import { Effect } from "effect"
+Effect.gen(function* () { yield* Console.log("x") })"#
+    match check_m1(unimported_console, ["Console.log"], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "Console is not imported"
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "rejects const reassignment" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const x = 1
+    x = 2
+})"#
+    match check_m1(src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "cannot reassign const: x"
+            assert d.hint.contains("let")
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "rejects unsupported import forms and modules" {
+    let star_src = r#"import * as E from "effect"
+Effect.succeed(1)"#
+    match check_m1(star_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "unsupported: import * as"
+            assert d.hint.contains("named imports")
+        }
+        .Ok(_) => assert false
+    }
+    let default_src = r#"import Effect from "effect"
+Effect.succeed(1)"#
+    match check_m1(default_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "unsupported: default import"
+        }
+        .Ok(_) => assert false
+    }
+    let module_src = r#"import { x } from "fs"
+Effect.succeed(1)"#
+    match check_m1(module_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported module: \"fs\""
+            assert d.hint.contains("\"effect\", \"tools\"")
+        }
+        .Ok(_) => assert false
+    }
+    let effect_import = r#"import { Effect, State } from "effect"
+Effect.succeed(1)"#
+    match check_m1(effect_import, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported effect import: State"
+            assert d.hint.contains("Effect, Console, Clock")
+        }
+        .Ok(_) => assert false
+    }
+    let alias_src = r#"import { Effect as E } from "effect"
+Effect.succeed(1)"#
+    match check_m1(alias_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "unsupported: import alias"
+        }
+        .Ok(_) => assert false
+    }
+    let dynamic_src = r#"import("effect")"#
+    match check_m1(dynamic_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported: dynamic import()"
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "rejects milestone gated Effect and namespace APIs" {
+    let map_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { yield* Effect.map(1, (x) => x) })"#
+    match check_m1(map_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported Effect API: Effect.map"
+            assert d.hint == "Effect.map is available in M2"
+        }
+        .Ok(_) => assert false
+    }
+    let sleep_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { yield* Effect.sleep(1) })"#
+    match check_m1(sleep_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported Effect API: Effect.sleep"
+            assert d.hint == "Effect.sleep is available in M3"
+        }
+        .Ok(_) => assert false
+    }
+    let ref_import = r#"import { Effect, Ref } from "effect"
+Effect.succeed(1)"#
+    match check_m1(ref_import, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported effect import: Ref"
+            assert d.hint == "Ref is available in M3"
+        }
+        .Ok(_) => assert false
+    }
+    let ref_call = r#"import { Effect } from "effect"
+Effect.gen(function* () { yield* Ref.make(0) })"#
+    match check_m1(ref_call, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported API: Ref.make"
+            assert d.hint == "Ref is available in M3"
+        }
+        .Ok(_) => assert false
+    }
+    let sync_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { yield* Effect.sync(() => 1) })"#
+    match check_m1(sync_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported Effect API: Effect.sync"
+            assert d.hint.contains("gen, succeed, fail")
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "rejects unimported registered tool and malformed programs" {
+    let tool_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { yield* search("x") })"#
+    match check_m1(tool_src, [], ["search"]) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "tool not imported: search"
+            assert d.hint.contains("import { search } from \"tools\"")
+        }
+        .Ok(_) => assert false
+    }
+    let empty_src = ""
+    match check_m1(empty_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message == "expected an Effect program"
+        }
+        .Ok(_) => assert false
+    }
+    let unterminated_src = r#"import { Effect } from "effect"
+Effect.gen(function* () { const x = "oops })"#
+    match check_m1(unterminated_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("unterminated")
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "supports zero-arg tools valueless return and imported fetch tool" {
+    let src = r#"import { Effect } from "effect"
+import { fetch, ping } from "tools"
+Effect.gen(function* () {
+    const count = 1
+    yield* ping()
+    yield* fetch(count)
+    return
+})"#
+    match check_m1(src, [], ["fetch", "ping"]) {
+        .Ok(ast) => {
+            assert ast.imported_tools.len() == 2
+            assert ast.local_names.len() == 1
+            assert ast.entry_effect.kind == EffectKind.Gen
+            assert ast.entry_effect.len == 4
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "rejects dynamic import in an expression" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () { const x = import("fs") })"#
+    match check_m1(src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported: dynamic import()"
+            assert d.hint.contains("static named imports")
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "nested template literals keep outer parts contiguous" {
+    let src = r#"import { Effect } from "effect";
+Effect.gen(function* () {
+    const msg = `outer ${`inner ${1}`} end`
+})"#
+    match check_m1(src, [], []) {
+        .Ok(ast) => {
+            assert ast.template_parts.len() == 6
+            let stmt = match ast.stmts.get_cloned(ast.entry_effect.start.to_u64()) {
+                .Some(s) => s
+                .None => {
+                    assert false
+                    Stmt { kind: StmtKind.Return { expr: 0, has_value: false }, span: zero_span() }
+                }
+            }
+            match stmt.kind {
+                .ConstDecl { expr, .. } => {
+                    match ast.exprs.get_cloned(expr.to_u64()) {
+                        .Some(e) => {
+                            match e.kind {
+                                .Template { len, .. } => assert len == 3
+                                _ => assert false
+                            }
+                        }
+                        .None => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}

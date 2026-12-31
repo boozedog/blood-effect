@@ -1,5 +1,5 @@
 Package {
     name: "blood-effect"
     version: "0.1.0"
-    ffi: Ffi { symbols: ["blood_effect_abi_version"] }
+    ffi: Ffi { symbols: ["blood_effect_abi_version", "blood_effect_check_m1_json"] }
 }
