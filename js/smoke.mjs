@@ -336,4 +336,270 @@ const hugeDepthRun = await client.run(catchAllSource, {
 assertEqual(hugeDepthRun.status, "done", "u32 max call depth does not trap Wasm");
 assertEqual(hugeDepthRun.value, "recovered:boom", "u32 max call depth program completes");
 
+// ---------------------------------------------------------------------------
+// M2 data helpers: async tool array-of-objects, filter/map/slice, for..of, and
+// $obj single-key object round-trips across the real Wasm binary.
+// ---------------------------------------------------------------------------
+const dataSource = `import { Effect } from "effect"
+import { query } from "tools"
+Effect.gen(function* () {
+    const result = yield* query({ q: "alpha", limit: 3 })
+    const names = result.filter((item) => { return item.score >= 10 }).map((item) => item.name)
+    let total = 0
+    for (const item of result) {
+        if (item.score < 0) {
+            continue
+        }
+        total = total + item.score
+    }
+    const selected = result.slice(0, 2)
+    return { count: names.length, items: names, total: total, selected: selected, custom: { $custom: 1 } }
+})`;
+const dataRun = await client.run(dataSource, {
+  tools: ["query"],
+  handlers: {
+    query: async (args) => {
+      assertDeepEqual(args, { q: "alpha", limit: 3 }, "tool args object round-trip");
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      return [
+        { name: "alpha-one", score: 5 },
+        { name: "alpha-two", score: 12 },
+        { name: "alpha-three", score: 20 },
+      ];
+    },
+  },
+});
+assertEqual(dataRun.status, "done", "M2 data codemode completes");
+assertDeepEqual(
+  dataRun.value,
+  {
+    count: 2,
+    items: ["alpha-two", "alpha-three"],
+    total: 37,
+    selected: [
+      { name: "alpha-one", score: 5 },
+      { name: "alpha-two", score: 12 },
+    ],
+    custom: { $custom: 1 },
+  },
+  "M2 data result round-trips nested objects arrays and $obj wrapper",
+);
+
+const dollarSource = `import { Effect } from "effect"
+import { echo } from "tools"
+Effect.gen(function* () {
+    const r = yield* echo({ $custom: 1 })
+    return r
+})`;
+const dollarRun = await client.run(dollarSource, {
+  tools: ["echo"],
+  handlers: {
+    echo: async (args) => {
+      assertDeepEqual(args, { $custom: 1 }, "host receives unwrapped $obj tool args");
+      return { $custom: 1 };
+    },
+  },
+});
+assertEqual(dollarRun.status, "done", "$obj single-key round-trip completes");
+assertDeepEqual(dollarRun.value, { $custom: 1 }, "$obj single-key round-trips host/guest");
+
+// ---------------------------------------------------------------------------
+// Long postfix/binary chains are rejected cleanly by the parser (no Wasm trap).
+// ---------------------------------------------------------------------------
+function chainSource(prefix, suffix, count) {
+  const body = `${prefix}${suffix.repeat(count)}`;
+  return `import { Effect } from "effect"
+Effect.gen(function* () {
+    ${body}
+})`;
+}
+const chainCases = [
+  [`const o = { a: 1 }; return o`, ".a", 250, "postfix field chain"],
+  [`const o = { a: 1 }; return o`, ".a", 165, "postfix field chain 165"],
+  [`const o = [1]; return o`, "[0]", 200, "index chain"],
+  [`return 0`, " + 1", 200, "binary add chain"],
+  [`const o = \"x\"; return o`, ".trim()", 200, "trim chain"],
+  [`const o = [1]; return o`, ".slice(0)", 200, "slice chain"],
+];
+for (const [prefix, suffix, count, label] of chainCases) {
+  const res = client.compile(chainSource(prefix, suffix, count));
+  assertEqual(res.ok, false, `long ${label} compiles to diagnostic`);
+  if (res.ok === false) {
+    assertEqual(res.error.code, "E_SYNTAX", `long ${label} diagnostic code`);
+    assert(
+      res.error.message.includes("nesting depth exceeds limit"),
+      `long ${label} reports nesting depth`,
+    );
+  }
+}
+const nearLimitBin = client.compile(chainSource("return 0", " + 1", 50));
+assertEqual(nearLimitBin.ok, true, "50-step binary chain compiles under limit");
+if (nearLimitBin.ok) {
+  const nearBinStatus = client.step(nearLimitBin.handle);
+  assertEqual(nearBinStatus.status, "done", "50-step binary chain executes");
+  if (nearBinStatus.status === "done") {
+    assertEqual(nearBinStatus.value, 50, "50-step binary chain result");
+  }
+  assertEqual(client.drop(nearLimitBin.handle).ok, true, "drop near-limit binary handle");
+}
+const nearLimitTrim = client.compile(chainSource('const o = "x"; return o', ".trim()", 40));
+assertEqual(nearLimitTrim.ok, true, "40-step trim chain compiles under limit");
+if (nearLimitTrim.ok) {
+  const nearTrimStatus = client.step(nearLimitTrim.handle);
+  assertEqual(nearTrimStatus.status, "done", "40-step trim chain executes");
+  if (nearTrimStatus.status === "done") {
+    assertEqual(nearTrimStatus.value, "x", "40-step trim chain result");
+  }
+  assertEqual(client.drop(nearLimitTrim.handle).ok, true, "drop near-limit trim handle");
+}
+
+// ---------------------------------------------------------------------------
+// Large non-contiguous arr.map(x => [x]) fits tight memory without blowup.
+// ---------------------------------------------------------------------------
+const csv = Array(2500).fill("1").join(",");
+const mapSource = `import { Effect } from "effect"
+Effect.succeed(${JSON.stringify(csv)}.split(",").map(x => [x]))`;
+const mapRun = await client.run(mapSource, { limits: { max_memory_bytes: 512 * 1024 } });
+assertEqual(mapRun.status, "done", "2500-item map completes under 512KB memory");
+if (mapRun.status === "done") {
+  assert(Array.isArray(mapRun.value), "2500-item map returns an array");
+  assertEqual(mapRun.value.length, 2500, "2500-item map preserves length");
+  assertDeepEqual(mapRun.value[0], ["1"], "2500-item map callback result");
+  assertDeepEqual(mapRun.value[2499], ["1"], "2500-item map tail callback result");
+}
+
+// ---------------------------------------------------------------------------
+// Depth-20 shared DAG serialization and string conversion fail cleanly.
+// ---------------------------------------------------------------------------
+const dagPrefix = `import { Effect } from "effect"
+Effect.gen(function* () {
+    let a = 1
+    for (const x of [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]) {
+        a = [a, a]
+    }
+    return `;
+const dagReturnRun = await client.run(`${dagPrefix}a\n})`, {
+  limits: { max_memory_bytes: 512 * 1024 },
+});
+assertEqual(dagReturnRun.status, "limit_exceeded", "depth-20 DAG return is limited");
+if (dagReturnRun.status === "limit_exceeded") {
+  assertEqual(dagReturnRun.limit, "memory", "depth-20 DAG return reports memory limit");
+}
+const dagConcatRun = await client.run(`${dagPrefix}"" + a\n})`, {
+  limits: { max_memory_bytes: 512 * 1024 },
+});
+assertEqual(dagConcatRun.status, "limit_exceeded", "depth-20 DAG string concat is limited");
+if (dagConcatRun.status === "limit_exceeded") {
+  assertEqual(dagConcatRun.limit, "memory", "depth-20 DAG concat reports memory limit");
+}
+
+// ---------------------------------------------------------------------------
+// Depth-66 nested return is rejected, never silently truncated to null.
+// ---------------------------------------------------------------------------
+const deep66Source = `import { Effect } from "effect"
+Effect.gen(function* () {
+    let a = 1
+    const chars = "${"a".repeat(66)}".split("")
+    for (const ch of chars) {
+        a = [a]
+    }
+    return a
+})`;
+const deep66Run = await client.run(deep66Source);
+assertEqual(deep66Run.status, "rejected", "depth-66 nested return is rejected");
+if (deep66Run.status === "rejected") {
+  assertEqual(deep66Run.error.code, "E_PROTOCOL", "depth-66 nested return reports E_PROTOCOL");
+}
+
+// ---------------------------------------------------------------------------
+// Circular and non-plain values fail cleanly in dispatch() and resume().
+// ---------------------------------------------------------------------------
+function assertThrowsTypeError(fn, message) {
+  let threw = false;
+  try {
+    fn();
+  } catch (error) {
+    threw = true;
+    assert(error instanceof TypeError, `${message}: throws TypeError`);
+  }
+  assert(threw, `${message}: throws`);
+}
+const circularRequest = {};
+circularRequest.self = circularRequest;
+assertThrowsTypeError(
+  () => client.dispatch({ v: 1, op: "drop", handle: 1, extra: circularRequest }),
+  "circular dispatch request",
+);
+const wireSource = `import { Effect } from "effect"
+import { echo } from "tools"
+Effect.gen(function* () {
+    const r = yield* echo("x")
+    return r
+})`;
+const wireCompiled = client.compile(wireSource, { tools: ["echo"] });
+assertEqual(wireCompiled.ok, true, "wire test compile succeeds");
+const wireHandle = wireCompiled.handle;
+const wireStep = client.step(wireHandle);
+assertEqual(wireStep.status, "need_tools", "wire test suspends");
+if (wireStep.status === "need_tools") {
+  const callId = wireStep.batch[0].call_id;
+  const circularValue = {};
+  circularValue.self = circularValue;
+  assertThrowsTypeError(
+    () => client.resume(wireHandle, [{ call_id: callId, ok: true, value: circularValue }]),
+    "circular resume value",
+  );
+  for (const [label, bad] of [
+    ["Date", new Date()],
+    ["Map", new Map()],
+    ["Set", new Set()],
+  ]) {
+    assertThrowsTypeError(
+      () => client.resume(wireHandle, [{ call_id: callId, ok: true, value: bad }]),
+      `non-plain ${label} resume value`,
+    );
+  }
+  const wireDone = client.resume(wireHandle, [{ call_id: callId, ok: true, value: 1 }]);
+  assertEqual(wireDone.status, "done", "wire handle still usable after rejected resume values");
+}
+assertEqual(client.drop(wireHandle).ok, true, "drop wire handle");
+
+// ---------------------------------------------------------------------------
+// Wire escape round-trips and __proto__ safety.
+// ---------------------------------------------------------------------------
+const escapeSource = `import { Effect } from "effect"
+import { echo } from "tools"
+Effect.gen(function* () {
+    const r = yield* echo(1)
+    return r
+})`;
+for (const [label, value] of [
+  ["$obj wrapper", { $obj: { a: 1 } }],
+  ["$int-looking key", { $int: "123" }],
+  ["$float-looking key", { $float: "NaN" }],
+  ["nested $obj/$int-looking", { $obj: { $int: "456" } }],
+]) {
+  const escapeRun = await client.run(escapeSource, {
+    tools: ["echo"],
+    handlers: { echo: () => value },
+  });
+  assertEqual(escapeRun.status, "done", `${label} round-trip completes`);
+  if (escapeRun.status === "done") {
+    assertDeepEqual(escapeRun.value, value, `${label} round-trips exactly`);
+  }
+}
+const protoValue = JSON.parse('{"__proto__":{"polluted":true},"a":1}');
+const protoRun = await client.run(escapeSource, {
+  tools: ["echo"],
+  handlers: { echo: () => protoValue },
+});
+assertEqual(protoRun.status, "done", "__proto__ key round-trip completes");
+assert(Object.prototype.polluted === undefined, "__proto__ did not pollute Object.prototype");
+if (protoRun.status === "done") {
+  const out = protoRun.value;
+  assert(Object.getPrototypeOf(out) === Object.prototype, "__proto__ result keeps plain prototype");
+  assert(Object.prototype.hasOwnProperty.call(out, "__proto__"), "__proto__ stays an own property");
+  assertDeepEqual(out.a, 1, "__proto__ sibling field preserved");
+}
+
 console.log(`ok: ${assertions} assertions passed`);

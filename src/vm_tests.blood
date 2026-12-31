@@ -1252,3 +1252,978 @@ Effect.map(Effect.succeed(1), (x) => { const x = 2; return x })"#
         .Ok(_) => assert false
     }
 }
+
+priv fn arr_int(vm: Vm, idx: u32, pos: u64) -> Option<i64> {
+    match vm.array_get(idx, pos) {
+        .Some(.Int { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn arr_bool(vm: Vm, idx: u32, pos: u64) -> Option<bool> {
+    match vm.array_get(idx, pos) {
+        .Some(.Bool { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn obj_field(vm: Vm, idx: u32, name: str) -> Option<Value> {
+    let n = match vm.object_len(idx) {
+        .Some(v) => v
+        .None => 0
+    }
+    let i: u32 = 0
+    while i < n {
+        let e = match vm.object_entry(idx, i) {
+            .Some(v) => v
+            .None => ObjEntry { key: std.u32.MAX, value: Value.Unit }
+        }
+        match vm.get_str(e.key) {
+            .Some(k) => {
+                if k == name {
+                    return .Some(e.value)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn compile_error(src: str) -> Option<Diagnostic> {
+    match compile_m1_source(src, [], []) {
+        .Err(d) => .Some(d)
+        .Ok(_) => .None
+    }
+}
+
+test "M2 array and object literals with field and index reads" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const arr = [1, "two", true,]
+    const x = 5
+    const obj = { key: 7, "str": "x", nested: { ok: true }, x, }
+    return { first: arr[0], len: arr.length, missing: obj.nope, inner: obj.str, nested: obj.nested, shorthand: obj.x, arrLen: arr.length, nestedOk: obj.nested.ok }
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Object { idx }, .. } } => {
+            assert vm.object_len(idx) == .Some(8)
+            match obj_field(vm, idx, "first") {
+                .Some(.Int { value }) => assert value == 1
+                _ => assert false
+            }
+            match obj_field(vm, idx, "len") {
+                .Some(.Int { value }) => assert value == 3
+                _ => assert false
+            }
+            match obj_field(vm, idx, "inner") {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("x")
+                _ => assert false
+            }
+            match obj_field(vm, idx, "nested") {
+                .Some(.Object { idx: nidx }) => match obj_field(vm, nidx, "ok") {
+                    .Some(.Bool { value }) => assert value
+                    _ => assert false
+                }
+                _ => assert false
+            }
+            match obj_field(vm, idx, "shorthand") {
+                .Some(.Int { value }) => assert value == 5
+                _ => assert false
+            }
+            match obj_field(vm, idx, "missing") {
+                .Some(.Unit) => {}
+                _ => assert false
+            }
+            match obj_field(vm, idx, "nestedOk") {
+                .Some(.Bool { value }) => assert value
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let oob_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const arr = [1, 2]
+    const obj = { a: 1 }
+    return [arr[9], arr[-1], arr["x"], obj.missing]
+})"#
+    match run_m1_source(oob_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            let i: u32 = 0
+            while i < 4 {
+                match vm.array_get(idx, i.to_u64()) {
+                    .Some(.Unit) => {}
+                    _ => assert false
+                }
+                i += 1
+            }
+        }
+        _ => assert false
+    }
+
+    let field_type = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const v = 1
+    return v.x
+})"#
+    match run_m1_source(field_type, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(msg) => assert msg.contains("TypeError")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let index_type = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const v = 1
+    return v[0]
+})"#
+    match run_m1_source(index_type, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(msg) => assert msg.contains("TypeError")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "M2 for..of with break continue and mutation isolation" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const arr = [1, 2, 3, 4]
+    let sum = 0
+    for (const x of arr) {
+        if (x === 2) {
+            continue
+        }
+        if (x === 4) {
+            break
+        }
+        sum = sum + x
+    }
+    return sum
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value }, .. }, .. } => assert value == 4
+        _ => assert false
+    }
+
+    let iso = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    let last = 0
+    for (let x of arr) {
+        x = x + 10
+        last = last + x
+    }
+    return [arr[0], arr[1], arr[2], last]
+})"#
+    match run_m1_source(iso, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(1)
+            assert arr_int(vm, idx, 1) == .Some(2)
+            assert arr_int(vm, idx, 2) == .Some(3)
+            assert arr_int(vm, idx, 3) == .Some(36)
+        }
+        _ => assert false
+    }
+
+    let break_out = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    break
+})"#
+    match compile_error(break_out) {
+        .Some(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("break outside loop")
+        }
+        .None => assert false
+    }
+    let continue_out = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    continue
+})"#
+    match compile_error(continue_out) {
+        .Some(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("continue outside loop")
+        }
+        .None => assert false
+    }
+    let break_cb = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = [1].map((x) => { break return x })
+})"#
+    match compile_error(break_cb) {
+        .Some(d) => assert d.message.contains("break")
+        .None => assert false
+    }
+}
+
+test "M2 array methods map filter find slice captures and chaining" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const factor = 3
+    const base = [1, 2, 3, 4, 5, 6]
+    const mapped = base.map((x, i) => x * factor + i)
+    const block = base.map((x) => {
+        const y = x + 1
+        return y * 2
+    })
+    const filtered = base.filter(x => x % 2 === 1)
+    const found = base.find(x => x > 3)
+    const miss = base.find(x => x > 99)
+    const slice1 = base.slice(1)
+    const slice2 = base.slice(1, 3)
+    const slice3 = base.slice(-2)
+    const slice4 = base.slice(-10, 2)
+    const slice5 = base.slice(10)
+    const slice6 = base.slice(2, -1)
+    const chained = base.filter(x => x % 2 === 1).map(x => x * x).slice(0, 2)
+    return [mapped[0], mapped[1], block[0], filtered[2], filtered.length, found, miss, slice1[0], slice1.length, slice2[1], slice3[0], slice4[0], slice4.length, slice5.length, slice6[2], chained[0], chained[1], chained.length]
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            let expected: Vec<i64> = Vec.new()
+            expected.push(3)
+            expected.push(7)
+            expected.push(4)
+            expected.push(5)
+            expected.push(3)
+            expected.push(4)
+            expected.push(0)
+            expected.push(2)
+            expected.push(5)
+            expected.push(3)
+            expected.push(5)
+            expected.push(1)
+            expected.push(2)
+            expected.push(0)
+            expected.push(5)
+            expected.push(1)
+            expected.push(9)
+            expected.push(2)
+            assert expected.len() == 18
+            let i: u64 = 0
+            while i < expected.len() {
+                let want = match expected.get_cloned(i) {
+                    .Some(v) => v
+                    .None => 0
+                }
+                match vm.array_get(idx, i) {
+                    .Some(.Int { value }) => assert value == want
+                    .Some(.Unit) => assert want == 0
+                    _ => assert false
+                }
+                i += 1
+            }
+        }
+        _ => assert false
+    }
+
+    let find_miss_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    return [1, 2].find(x => x > 99)
+})"#
+    match run_m1_source(find_miss_src, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Unit, .. }, .. } => {}
+        _ => assert false
+    }
+}
+
+test "M2 captured locals copy by value without aliasing" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = 5
+    let b = a
+    b = 7
+    let c = 2
+    const out = [1, 2].map((v) => {
+        const local = c + 10
+        return v + a + local
+    })
+    const one = [1].map((v, i) => {
+        let x = v + i
+        x = x + a
+        return x
+    })
+    const for_arr = [10, 20]
+    let fsum = 0
+    for (let y of for_arr) {
+        const z = y
+        y = 99
+        fsum = fsum + z
+    }
+    return [a, b, c, out[0], out[1], one[0], for_arr[0], for_arr[1], fsum]
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            let expected: Vec<i64> = Vec.new()
+            expected.push(5)
+            expected.push(7)
+            expected.push(2)
+            expected.push(18)
+            expected.push(19)
+            expected.push(6)
+            expected.push(10)
+            expected.push(20)
+            expected.push(30)
+            assert expected.len() == 9
+            let i: u64 = 0
+            while i < expected.len() {
+                let want = match expected.get_cloned(i) {
+                    .Some(v) => v
+                    .None => 0
+                }
+                match vm.array_get(idx, i) {
+                    .Some(.Int { value }) => assert value == want
+                    _ => assert false
+                }
+                i += 1
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "M2 string methods use unicode scalar semantics" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const s = "café 🚀"
+    const padded = "　café "
+    const split1 = "a,b,,c".split(",")
+    const split2 = "🚀é".split("")
+    const split3 = "a::b::".split("::")
+    const empty_split = "".split("")
+    return [s.length, s.includes("é 🚀"), s.includes("zz"), s.trim(), "  x  ".trim().length, padded.trim(), split1.length, split1[0], split1[2], split2.length, split2[0], split2[1], split3.length, split3[1], split3[2], empty_split.length]
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(6)
+            assert arr_bool(vm, idx, 1) == .Some(true)
+            assert arr_bool(vm, idx, 2) == .Some(false)
+            match vm.array_get(idx, 3) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("café 🚀")
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 4) == .Some(1)
+            match vm.array_get(idx, 5) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("café")
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 6) == .Some(4)
+            match vm.array_get(idx, 7) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("a")
+                _ => assert false
+            }
+            match vm.array_get(idx, 8) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("")
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 9) == .Some(2)
+            match vm.array_get(idx, 10) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("🚀")
+                _ => assert false
+            }
+            match vm.array_get(idx, 11) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("é")
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 12) == .Some(3)
+            match vm.array_get(idx, 13) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("b")
+                _ => assert false
+            }
+            match vm.array_get(idx, 14) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("")
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 15) == .Some(0)
+        }
+        _ => assert false
+    }
+
+    let type_err = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const n = 1
+    return n.includes("x")
+})"#
+    match run_m1_source(type_err, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Failed { error: .Error { .. }, .. }, .. } => {}
+        _ => assert false
+    }
+}
+
+test "M2 rejects unlisted mutating methods prototype access and mutation" {
+    let method_errs = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = [1, 2]
+    a.sort()
+})"#
+    match compile_error(method_errs) {
+        .Some(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported method: sort"
+            assert d.hint.contains("slice")
+            assert d.hint.contains("includes")
+        }
+        .None => assert false
+    }
+    let push_err = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = [1]
+    a.push(2)
+})"#
+    match compile_error(push_err) {
+        .Some(d) => assert d.message == "unsupported method: push"
+        .None => assert false
+    }
+    let proto_key = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    return { __proto__: 1 }
+})"#
+    match compile_error(proto_key) {
+        .Some(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message.contains("__proto__")
+        }
+        .None => assert false
+    }
+    let proto_access = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { a: 1 }
+    return o.constructor
+})"#
+    match compile_error(proto_access) {
+        .Some(d) => assert d.code == DiagCode.UnsupportedApi
+        .None => assert false
+    }
+    let prop_assign = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { a: 1 }
+    o.a = 2
+})"#
+    match compile_error(prop_assign) {
+        .Some(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "unsupported: property assignment"
+        }
+        .None => assert false
+    }
+    let idx_assign = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = [1]
+    a[0] = 2
+})"#
+    match compile_error(idx_assign) {
+        .Some(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "unsupported: index assignment"
+        }
+        .None => assert false
+    }
+    let optional = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { a: 1 }
+    return o?.a
+})"#
+    match compile_error(optional) {
+        .Some(d) => assert d.message.contains("optional chaining")
+        .None => assert false
+    }
+    let spread = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = [1]
+    return [...a]
+})"#
+    match compile_error(spread) {
+        .Some(d) => assert d.message.contains("spread")
+        .None => assert false
+    }
+    let destructuring = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const [x] = [1]
+    return x
+})"#
+    match compile_error(destructuring) {
+        .Some(d) => assert d.message.contains("destructuring")
+        .None => assert false
+    }
+}
+
+test "M2 rejects yield star in array callbacks and checks callback arity" {
+    let yield_cb = r#"import { Effect } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    return [1].map((x) => { yield* search("x") })
+})"#
+    match compile_m1_source(yield_cb, [], ["search"]) {
+        .Err(d) => assert d.message.contains("yield")
+        .Ok(_) => assert false
+    }
+    let zero_param = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    return [1].map(() => 1)
+})"#
+    match compile_error(zero_param) {
+        .Some(d) => assert d.code == DiagCode.Syntax
+        .None => assert false
+    }
+    let three_param = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    return [1].map((a, b, c) => a)
+})"#
+    match compile_error(three_param) {
+        .Some(d) => assert d.code == DiagCode.UnsupportedSyntax
+        .None => assert false
+    }
+}
+
+test "M2 verifier enforces three-parameter array callbacks" {
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrMap, a: 2, b: 0, c: 1, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 2, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 4, reg_count: 1, param_count: 2, max_handler_depth: 0 })
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 1 })
+    let bad = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: code.clone()
+    }
+    match verify_program(bad) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+    let ok_funcs: Vec<FuncMeta> = Vec.new()
+    ok_funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
+    ok_funcs.push(FuncMeta { entry_pc: 4, reg_count: 3, param_count: 3, max_handler_depth: 0 })
+    let ok = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: ok_funcs
+        code: code
+    }
+    match verify_program(ok) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+test "M2 memory and call depth limits fail cleanly in data operations" {
+    let arr_src = "import { Effect } from \"effect\"\nEffect.succeed([1, 2, 3])"
+    match compile_m1_source(arr_src, [], []) {
+        .Ok(p) => {
+            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * 16
+            let d = Limits.default_limits()
+            d.max_memory_bytes = base + 20
+            let vm = Vm.new(p)
+            match vm.step(d) {
+                .LimitExceeded { limit: .Memory, .. } => {}
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+    let obj_src = "import { Effect } from \"effect\"\nEffect.succeed({ a: 1 })"
+    match compile_m1_source(obj_src, [], []) {
+        .Ok(p) => {
+            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * 16
+            let d = Limits.default_limits()
+            d.max_memory_bytes = base + 20
+            let vm = Vm.new(p)
+            match vm.step(d) {
+                .LimitExceeded { limit: .Memory, .. } => {}
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+    let split_src = "import { Effect } from \"effect\"\nEffect.succeed(\"abc\".split(\"\"))"
+    match compile_m1_source(split_src, [], []) {
+        .Ok(p) => {
+            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * 16
+            let d = Limits.default_limits()
+            d.max_memory_bytes = base + 20
+            let vm = Vm.new(p)
+            match vm.step(d) {
+                .LimitExceeded { limit: .Memory, .. } => {}
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+    let nested_map = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    return [1].map(x => [2].map(y => x + y)[0])[0]
+})"#
+    match run_m1_source(nested_map, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value }, .. }, .. } => assert value == 3
+        _ => assert false
+    }
+    match compile_m1_source(nested_map, [], []) {
+        .Ok(p) => {
+            let d = Limits.default_limits()
+            d.max_call_depth = 2
+            let vm = Vm.new(p)
+            match vm.step(d) {
+                .LimitExceeded { limit: .CallDepth, .. } => {}
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 callback type errors route to handlers without corrupting state" {
+    let src = r#"import { Effect } from "effect"
+Effect.catchAll(
+    Effect.gen(function* () {
+        const v = 1
+        return [1].map(x => v.foo + x)
+    }),
+    (e) => Effect.succeed("caught:" + e)
+)"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+            match vm.get_str(idx) {
+                .Some(s) => assert s.contains("caught:") && s.contains("TypeError")
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+    let after_ok = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    return [1, 2].map(x => x + 1)[1]
+})"#
+    match run_m1_source(after_ok, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value }, .. }, .. } => assert value == 3
+        _ => assert false
+    }
+}
+
+test "M2 arena relocation charges full allocation on non-contiguous growth" {
+    match compile_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1)", [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.array_alloc(2) {
+                .Ok(a) => match vm.array_alloc(1) {
+                    .Ok(_b) => {
+                        let base = vm.memory_bytes
+                        vm.limits.max_memory_bytes = base + 47
+                        match vm.array_append_checked(a, Value.Int { value: 1 }) {
+                            .Err(.Memory) => {}
+                            _ => assert false
+                        }
+                        vm.limits.max_memory_bytes = base + 48
+                        match vm.array_append_checked(a, Value.Int { value: 1 }) {
+                            .Ok(_) => assert vm.memory_bytes == base + 48
+                            .Err(_) => assert false
+                        }
+                        vm.limits.max_memory_bytes = 16_777_216
+                    }
+                    .Err(_) => assert false
+                }
+                .Err(_) => assert false
+            }
+            match vm.array_alloc(1) {
+                .Ok(c) => match vm.array_alloc(1) {
+                    .Ok(_d) => {
+                        let base = vm.memory_bytes
+                        vm.limits.max_memory_bytes = base + 31
+                        match vm.array_set_checked(c, 1, Value.Int { value: 1 }) {
+                            .Err(.Memory) => {}
+                            _ => assert false
+                        }
+                        vm.limits.max_memory_bytes = base + 32
+                        match vm.array_set_checked(c, 1, Value.Int { value: 1 }) {
+                            .Ok(_) => assert vm.memory_bytes == base + 32
+                            .Err(_) => assert false
+                        }
+                        vm.limits.max_memory_bytes = 16_777_216
+                    }
+                    .Err(_) => assert false
+                }
+                .Err(_) => assert false
+            }
+            match vm.object_new() {
+                .Ok(o1) => match vm.object_new() {
+                    .Ok(o2) => match vm.intern_str("k") {
+                        .Ok(k1) => match vm.intern_str("k2") {
+                            .Ok(k2) => {
+                                match vm.object_set_checked(o1, k1, Value.Unit) {
+                                    .Ok(_) => {}
+                                    .Err(_) => assert false
+                                }
+                                match vm.object_set_checked(o2, k1, Value.Unit) {
+                                    .Ok(_) => {}
+                                    .Err(_) => assert false
+                                }
+                                let base = vm.memory_bytes
+                                vm.limits.max_memory_bytes = base + 39
+                                match vm.object_set_checked(o1, k2, Value.Unit) {
+                                    .Err(.Memory) => {}
+                                    _ => assert false
+                                }
+                                vm.limits.max_memory_bytes = base + 40
+                                match vm.object_set_checked(o1, k2, Value.Unit) {
+                                    .Ok(_) => assert vm.memory_bytes == base + 40
+                                    .Err(_) => assert false
+                                }
+                            }
+                            .Err(_) => assert false
+                        }
+                        .Err(_) => assert false
+                    }
+                    .Err(_) => assert false
+                }
+                .Err(_) => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 split streams memory and map preallocation fails cleanly under tight memory" {
+    let split_src = "import { Effect } from \"effect\"\nEffect.succeed(\"aaaa,bbbb,cccc,dddd\".split(\",\"))"
+    match compile_m1_source(split_src, [], []) {
+        .Ok(p) => {
+            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * 16
+            let d = Limits.default_limits()
+            d.max_memory_bytes = base + 80
+            let vm = Vm.new(p)
+            match vm.step(d) {
+                .LimitExceeded { limit, .. } => assert limit == LimitKind.Memory
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+    let map_src = "import { Effect } from \"effect\"\nEffect.succeed([1, 2, 3].map(x => [x]))"
+    match compile_m1_source(map_src, [], []) {
+        .Ok(p) => {
+            let base = program_memory(p) + 64 + p.functions[0].reg_count.to_u64() * 16
+            let d = Limits.default_limits()
+            d.max_memory_bytes = base + 130
+            let vm = Vm.new(p)
+            match vm.step(d) {
+                .LimitExceeded { limit, .. } => assert limit == LimitKind.Memory
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 shared DAG values fail cleanly on string conversion" {
+    let dag_concat = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let a = 1
+    for (const x of [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]) {
+        a = [a, a]
+    }
+    return "" + a
+})"#
+    match run_m1_source(dag_concat, [], [], Limits.default_limits()) {
+        M1Outcome { status: .LimitExceeded { limit, .. }, .. } => {
+            assert limit == LimitKind.Memory
+        }
+        _ => assert false
+    }
+    let dag_template = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let a = 1
+    for (const x of [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]) {
+        a = [a, a]
+    }
+    return `v=${a}`
+})"#
+    match run_m1_source(dag_template, [], [], Limits.default_limits()) {
+        M1Outcome { status: .LimitExceeded { limit, .. }, .. } => {
+            assert limit == LimitKind.Memory
+        }
+        _ => assert false
+    }
+    let dag_log = r#"import { Effect, Console } from "effect"
+Effect.gen(function* () {
+    let a = 1
+    for (const x of [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]) {
+        a = [a, a]
+    }
+    yield* Console.log(a)
+    return 1
+})"#
+    match run_m1_source(dag_log, ["Console.log"], [], Limits.default_limits()) {
+        M1Outcome { status: .LimitExceeded { limit, .. }, .. } => {
+            assert limit == LimitKind.Memory
+        }
+        _ => assert false
+    }
+}
+
+test "M2 for..of requires an array" {
+    let cases: Vec<str> = Vec.new()
+    cases.push("\"\"")
+    cases.push("\"abc\"")
+    cases.push("{ length: 0 }")
+    cases.push("{ a: 1 }")
+    assert cases.len() == 4
+    let i: u64 = 0
+    while i < cases.len() {
+        let expr = match cases.get_cloned(i) {
+            .Some(s) => s
+            .None => "\"\""
+        }
+        let src = std.text.with_capacity(256)
+        src.push("import { Effect } from \"effect\"\nEffect.catchAll(Effect.gen(function* () {\n    for (const x of ")
+        src.push(expr)
+        src.push(") {\n        return 1\n    }\n    return 2\n}), (e) => Effect.succeed(\"caught:\" + e))")
+        match run_m1_source(src, [], [], Limits.default_limits()) {
+            M1Outcome { vm: .Some(vm), status: .Done { value: .Str { idx }, .. } } => {
+                match vm.get_str(idx) {
+                    .Some(s) => assert s.contains("TypeError: for..of requires an array")
+                    .None => assert false
+                }
+            }
+            _ => assert false
+        }
+        i += 1
+    }
+}
+
+test "M2 rejects break and continue in nested Effect.gen inside for..of" {
+    let break_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    for (const x of [1]) {
+        yield* Effect.gen(function* () {
+            break
+        })
+    }
+    return 1
+})"#
+    match compile_error(break_src) {
+        .Some(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("break outside loop")
+        }
+        .None => assert false
+    }
+    let continue_src = r#"import { Effect } from "effect"
+Effect.catchAll(Effect.gen(function* () {
+    for (const x of [1]) {
+        yield* Effect.gen(function* () {
+            continue
+        })
+    }
+}), (e) => Effect.succeed(1))"#
+    match compile_error(continue_src) {
+        .Some(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("continue outside loop")
+        }
+        .None => assert false
+    }
+}
+
+test "M2 rejects reassigning outer variable inside array callbacks" {
+    let map_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let total = 0
+    const out = [1].map(x => {
+        total = total + x
+        return total
+    })
+    return out
+})"#
+    let filter_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let total = 0
+    const out = [1].filter(x => {
+        total = total + x
+        return true
+    })
+    return out
+})"#
+    let find_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let total = 0
+    const out = [1].find(x => {
+        total = total + x
+        return true
+    })
+    return out
+})"#
+    let srcs: Vec<str> = Vec.new()
+    srcs.push(map_src)
+    srcs.push(filter_src)
+    srcs.push(find_src)
+    assert srcs.len() == 3
+    let i: u64 = 0
+    while i < srcs.len() {
+        let src = match srcs.get_cloned(i) {
+            .Some(s) => s
+            .None => ""
+        }
+        match compile_error(src) {
+            .Some(d) => {
+                assert d.code == DiagCode.UnsupportedSyntax
+                assert d.message == "cannot reassign outer variable inside array callback"
+                assert d.hint == "use for..of to accumulate state"
+            }
+            .None => assert false
+        }
+        i += 1
+    }
+}
+
+test "M2 object string key bracket read" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { "content-type": "text/plain", n: 1 }
+    return [o["content-type"], o["missing"], o[0]]
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            match vm.array_get(idx, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("text/plain")
+                _ => assert false
+            }
+            match vm.array_get(idx, 1) {
+                .Some(.Unit) => {}
+                _ => assert false
+            }
+            match vm.array_get(idx, 2) {
+                .Some(.Unit) => {}
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}

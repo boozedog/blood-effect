@@ -375,7 +375,7 @@ function parseJsonExact(text: string): unknown {
 
 // Exact JSON serializer: BigInt is emitted as a raw JSON integer token so u64
 // handles reach the Wasm protocol without precision loss.
-function stringifyJson(value: unknown): string {
+function stringifyJson(value: unknown, seen: WeakSet<object> = new WeakSet()): string {
   if (value === null) {
     return "null";
   }
@@ -397,26 +397,68 @@ function stringifyJson(value: unknown): string {
     return Object.is(num, -0) ? "-0" : String(num);
   }
   if (Array.isArray(value)) {
-    return `[${value.map((item) => (item === undefined ? "null" : stringifyJson(item))).join(",")}]`;
+    if (seen.has(value)) {
+      throw new TypeError("blood-effect: circular reference in request object");
+    }
+    seen.add(value);
+    try {
+      const parts: string[] = [];
+      for (let i = 0; i < value.length; i += 1) {
+        const item = value[i];
+        parts.push(item === undefined ? "null" : stringifyJson(item, seen));
+      }
+      return `[${parts.join(",")}]`;
+    } finally {
+      seen.delete(value);
+    }
   }
   if (type === "object") {
     const obj = value as Record<string, unknown>;
-    const parts: string[] = [];
-    for (const key of Object.keys(obj)) {
-      const item = obj[key];
-      if (item === undefined) {
-        continue;
-      }
-      parts.push(`${JSON.stringify(key)}:${stringifyJson(item)}`);
+    if (seen.has(obj)) {
+      throw new TypeError("blood-effect: circular reference in request object");
     }
-    return `{${parts.join(",")}}`;
+    seen.add(obj);
+    try {
+      const parts: string[] = [];
+      for (const key of Object.keys(obj)) {
+        const item = obj[key];
+        if (item === undefined) {
+          continue;
+        }
+        parts.push(`${JSON.stringify(key)}:${stringifyJson(item, seen)}`);
+      }
+      return `{${parts.join(",")}}`;
+    } finally {
+      seen.delete(obj);
+    }
   }
   throw new TypeError(`blood-effect: cannot encode ${type} as JSON`);
 }
 
-function encodeWireValue(value: unknown, path: string): unknown {
+const WIRE_DEPTH_LIMIT = 64;
+
+function assertPlainWireObject(obj: object, path: string): void {
+  const proto = Object.getPrototypeOf(obj);
+  if (proto !== Object.prototype && proto !== null) {
+    const ctor: unknown = proto.constructor;
+    const name = typeof ctor === "function" && typeof ctor.name === "string" ? ctor.name : "object";
+    throw new TypeError(
+      `blood-effect: wire values must be plain objects, got ${name} (${path})`,
+    );
+  }
+}
+
+function encodeWireValue(
+  value: unknown,
+  path: string,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet(),
+): unknown {
   if (value === null || value === undefined) {
     return null;
+  }
+  if (depth > WIRE_DEPTH_LIMIT) {
+    throw new TypeError(`blood-effect: wire value nesting is too deep (${path})`);
   }
   const type = typeof value;
   if (type === "boolean" || type === "string") {
@@ -445,15 +487,64 @@ function encodeWireValue(value: unknown, path: string): unknown {
     }
     return num;
   }
-  const got = Array.isArray(value) ? "array" : type;
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new TypeError(`blood-effect: circular reference in wire value (${path})`);
+    }
+    seen.add(value);
+    try {
+      const out: unknown[] = [];
+      for (let i = 0; i < value.length; i += 1) {
+        const item = value[i];
+        out.push(
+          item === undefined ? null : encodeWireValue(item, `${path}[${i}]`, depth + 1, seen),
+        );
+      }
+      return out;
+    } finally {
+      seen.delete(value);
+    }
+  }
+  if (type === "object") {
+    const obj = value as Record<string, unknown>;
+    assertPlainWireObject(obj, path);
+    if (seen.has(obj)) {
+      throw new TypeError(`blood-effect: circular reference in wire value (${path})`);
+    }
+    seen.add(obj);
+    try {
+      const keys = Object.keys(obj);
+      const out: Record<string, unknown> = {};
+      const present: string[] = [];
+      for (const key of keys) {
+        const item = obj[key];
+        if (item === undefined) {
+          continue;
+        }
+        defineField(out, key, encodeWireValue(item, `${path}.${key}`, depth + 1, seen));
+        present.push(key);
+      }
+      if (present.length === 1 && present[0].startsWith("$")) {
+        const wrapped: Record<string, unknown> = {};
+        defineField(wrapped, "$obj", out);
+        return wrapped;
+      }
+      return out;
+    } finally {
+      seen.delete(obj);
+    }
+  }
   throw new TypeError(
-    `blood-effect: M1 wire values support only null, boolean, number, bigint, and string (${path} got ${got})`,
+    `blood-effect: unsupported wire value type ${type} (${path})`,
   );
 }
 
-function decodeWireValue(value: unknown): unknown {
+function decodeWireValue(value: unknown, depth = 0): unknown {
+  if (depth > WIRE_DEPTH_LIMIT) {
+    throw new TypeError("blood-effect: wire value nesting is too deep");
+  }
   if (Array.isArray(value)) {
-    return value.map(decodeWireValue);
+    return value.map((item) => decodeWireValue(item, depth + 1));
   }
   if (value !== null && typeof value === "object") {
     const obj = value as Record<string, unknown>;
@@ -480,14 +571,14 @@ function decodeWireValue(value: unknown): unknown {
       if (key === "$obj" && obj.$obj !== null && typeof obj.$obj === "object" && !Array.isArray(obj.$obj)) {
         const out: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(obj.$obj as Record<string, unknown>)) {
-          defineField(out, k, decodeWireValue(v));
+          defineField(out, k, decodeWireValue(v, depth + 1));
         }
         return out;
       }
     }
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(obj)) {
-      defineField(out, k, decodeWireValue(v));
+      defineField(out, k, decodeWireValue(v, depth + 1));
     }
     return out;
   }
