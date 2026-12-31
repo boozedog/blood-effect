@@ -512,6 +512,26 @@ priv fn charge_memory(mut vm: Vm, cost: u64) -> Result<(), LimitKind> {
     .Ok(())
 }
 
+/// Validates that charging `extra` bytes to both memory and output budgets
+/// stays within limits, without mutating either counter.
+priv fn check_log_budget(vm: Vm, extra: u64) -> Result<(), LimitKind> {
+    let next_mem = match try { std.u64.checked_add(vm.memory_bytes, extra)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    if next_mem > vm.limits.max_memory_bytes {
+        return .Err(.Memory)
+    }
+    let next_out = match try { std.u64.checked_add(vm.output_bytes, extra)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.OutputBytes)
+    }
+    if next_out > vm.limits.max_output_bytes {
+        return .Err(.OutputBytes)
+    }
+    .Ok(())
+}
+
 /// Allocates a new dense array of `len` Unit slots, charging
 /// `len * 16 + 8` bytes before mutating either arena.
 pub fn Vm.array_alloc(mut vm: Vm, len: u32) -> Result<u32, LimitKind> {
@@ -4402,7 +4422,10 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     let out = std.text.with_capacity(32)
                     let argc = inst.c.to_u64()
                     let i: u64 = 0
-                    let pending_len: u64 = 0
+                    // Charge 16 bytes of per-entry framing for the logs vector
+                    // slot (matching the 16-byte value/slot convention) to both
+                    // memory and output budgets so empty logs cannot bypass them.
+                    let pending_len: u64 = 16
                     while i < argc {
                         let arg = read_reg(vm, base, (inst.b.to_u64() + i).to_u16())
                         let text = match value_to_string(vm, arg) {
@@ -4414,31 +4437,12 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         }
                         let sep: u64 = if i > 0 { 1 } else { 0 }
                         let next_len = pending_len + sep + text.len()
-                        let next_mem = match try {
-                            std.u64.checked_add(vm.memory_bytes, next_len)?
-                        } {
-                            .Ok(v) => v
-                            .Err(_) => {
+                        match check_log_budget(vm, next_len) {
+                            .Ok(_) => {}
+                            .Err(kind) => {
                                 vm.pc = pc
-                                return limit_status(mut vm, .Memory)
+                                return limit_status(mut vm, kind)
                             }
-                        }
-                        if next_mem > vm.limits.max_memory_bytes {
-                            vm.pc = pc
-                            return limit_status(mut vm, .Memory)
-                        }
-                        let next_out = match try {
-                            std.u64.checked_add(vm.output_bytes, next_len)?
-                        } {
-                            .Ok(v) => v
-                            .Err(_) => {
-                                vm.pc = pc
-                                return limit_status(mut vm, .OutputBytes)
-                            }
-                        }
-                        if next_out > vm.limits.max_output_bytes {
-                            vm.pc = pc
-                            return limit_status(mut vm, .OutputBytes)
                         }
                         if i > 0 {
                             out.push(" ")
@@ -4448,10 +4452,15 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         i += 1
                     }
                     let len = pending_len
-                    if len > 0 {
-                        vm.memory_bytes += len
-                        vm.output_bytes += len
+                    match check_log_budget(vm, len) {
+                        .Ok(_) => {}
+                        .Err(kind) => {
+                            vm.pc = pc
+                            return limit_status(mut vm, kind)
+                        }
                     }
+                    vm.memory_bytes += len
+                    vm.output_bytes += len
                     vm.logs.push(out)
                     write_reg(mut vm, base, inst.a, Value.Unit)
                     continue(pc + 1)

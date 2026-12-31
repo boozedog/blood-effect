@@ -571,7 +571,8 @@ Effect.gen(function* () {
     return 1
 })"#
     let d4 = Limits.default_limits()
-    d4.max_output_bytes = 1
+    // 16-byte framing + 2 UTF-8 bytes is rejected; 16 + 1 scalar would pass.
+    d4.max_output_bytes = 17
     match run_m1_source(utf8_log, ["Console.log"], [], d4) {
         M1Outcome { status: .LimitExceeded { limit: .OutputBytes, .. }, .. } => {}
         _ => assert false
@@ -584,7 +585,8 @@ Effect.gen(function* () {
     return 1
 })"#
     let d5 = Limits.default_limits()
-    d5.max_output_bytes = 3
+    // 16-byte framing + "ab" fills the budget; "cd" must exceed it.
+    d5.max_output_bytes = 18
     match run_m1_source(two_logs, ["Console.log"], [], d5) {
         M1Outcome { status: .LimitExceeded { limit: .OutputBytes, logs }, .. } => {
             assert logs.len() == 1
@@ -1237,6 +1239,42 @@ export default Effect.gen(function* () {
             assert vm.limits.max_output_bytes == 65_536
             assert vm.limits.max_fibers == 64
             assert vm.memory_bytes < 65_536
+        }
+        _ => assert false
+    }
+}
+
+test "repeat Console.log empty string hits output framing budget" {
+    let src = r#"import { Effect, Console, Schedule } from "effect"
+export default Effect.repeat(Console.log(""), Schedule.recurs(999999))"#
+    let limits = Limits.default_limits()
+    limits.max_output_bytes = 1024
+    match run_m1_source(src, ["Console.log"], [], limits) {
+        M1Outcome { status: .LimitExceeded { limit: .OutputBytes, logs }, .. } => {
+            assert logs.len() == 64
+            let i: u64 = 0
+            while i < logs.len() {
+                assert logs[i] == ""
+                i += 1
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "repeat zero-argument Console.log hits output framing budget" {
+    let src = r#"import { Effect, Console, Schedule } from "effect"
+export default Effect.repeat(Console.log(), Schedule.recurs(999999))"#
+    let limits = Limits.default_limits()
+    limits.max_output_bytes = 1024
+    match run_m1_source(src, ["Console.log"], [], limits) {
+        M1Outcome { status: .LimitExceeded { limit: .OutputBytes, logs }, .. } => {
+            assert logs.len() == 64
+            let i: u64 = 0
+            while i < logs.len() {
+                assert logs[i] == ""
+                i += 1
+            }
         }
         _ => assert false
     }
@@ -2725,7 +2763,8 @@ Effect.catchAll(
     match compile_m1_source(capped, ["Console.log"], ["search"]) {
         .Ok(p) => {
             let d = Limits.default_limits()
-            d.max_output_bytes = 3
+            // 16-byte framing + "aa" fills the budget; "bb" must exceed it.
+            d.max_output_bytes = 18
             let vm = Vm.new(p)
             match vm.step(d) {
                 .LimitExceeded { limit: .OutputBytes, logs } => {

@@ -791,7 +791,9 @@ export async function loadBloodEffect(source: WasmSource): Promise<BloodEffectCl
       const logs: string[] = [];
       let status: Status = step(handle, options.limits);
       if (Array.isArray(status.logs)) {
-        logs.push(...status.logs);
+        for (const line of status.logs) {
+          logs.push(line);
+        }
       }
       while (status.status === "need_tools") {
         const batch = status.batch;
@@ -819,7 +821,9 @@ export async function loadBloodEffect(source: WasmSource): Promise<BloodEffectCl
         );
         status = resume(handle, results);
         if (Array.isArray(status.logs)) {
-          logs.push(...status.logs);
+          for (const line of status.logs) {
+            logs.push(line);
+          }
         }
       }
       return logs.length > 0 ? { ...status, logs } : status;
