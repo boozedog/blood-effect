@@ -53,6 +53,29 @@ pub struct TemplatePart {
     pub value: u32
 }
 
+/// Compile-time schema node kinds for `Schema.Struct` decoding.
+@repr(C, u8)
+@derive(Copy, Eq)
+pub enum SchemaKind {
+    Str
+    Number
+    Int
+    Boolean
+    Optional { inner: u32 }
+    Object { start: u32, len: u32 }
+}
+
+@derive(Copy)
+pub struct SchemaNode {
+    pub kind: SchemaKind
+}
+
+@derive(Copy)
+pub struct SchemaField {
+    pub key_idx: u32
+    pub schema: u32
+}
+
 /// Expression node kinds. Children are arena indices, never recursive values.
 @repr(C, u8)
 @derive(Copy, Eq)
@@ -82,6 +105,8 @@ pub enum ExprKind {
     ScheduleSpaced { ms: u32 }
     /// `cap == std.u32.MAX` means uncapped.
     ScheduleExponential { base: u32, cap: u32 }
+    Schema { schema_idx: u32 }
+    SchemaDecode { schema_idx: u32, input: u32 }
 }
 
 @derive(Copy)
@@ -225,6 +250,7 @@ pub struct ProgramAst {
     pub imported_ref: bool
     pub imported_fiber: bool
     pub imported_schedule: bool
+    pub imported_schema: bool
     pub imported_tools: Vec<u32>
     pub has_export_default: bool
     pub entry_effect: EffectExpr
@@ -235,6 +261,8 @@ pub struct ProgramAst {
     pub list_items: Vec<u32>
     pub obj_entries: Vec<ObjEntryAst>
     pub template_parts: Vec<TemplatePart>
+    pub schemas: Vec<SchemaNode>
+    pub schema_fields: Vec<SchemaField>
     pub strings: Vec<str>
     pub local_names: Vec<u32>
 }

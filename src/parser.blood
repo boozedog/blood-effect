@@ -5,6 +5,7 @@ priv struct Local {
     name_idx: u32
     mutable: bool
     depth: u32
+    schema_idx: u32
 }
 
 @derive(Copy)
@@ -30,6 +31,7 @@ priv struct Parser {
     imported_ref: bool
     imported_fiber: bool
     imported_schedule: bool
+    imported_schema: bool
     imported_tools: Vec<u32>
     exprs: Vec<Expr>
     stmts: Vec<Stmt>
@@ -38,6 +40,8 @@ priv struct Parser {
     template_parts: Vec<TemplatePart>
     list_items: Vec<u32>
     obj_entries: Vec<ObjEntryAst>
+    schemas: Vec<SchemaNode>
+    schema_fields: Vec<SchemaField>
     local_names: Vec<u32>
     locals: Vec<Local>
     depth: u32
@@ -373,8 +377,6 @@ priv fn Parser.banned_global(p: Parser, name: str, span: Span) -> Option<Diagnos
         .Some(diag(.UnsupportedApi, "unsupported: Promise", "use Effect combinators", span))
     } else if name == "Schedule" {
         .Some(diag(.UnsupportedApi, "unsupported: Schedule", "import { Schedule } from \"effect\" and use Schedule.recurs/spaced/exponential", span))
-    } else if name == "Schema" {
-        .Some(diag(.UnsupportedApi, "unsupported: Schema", "Schema is available in M3", span))
     } else if name == "__proto__" || name == "constructor" || name == "prototype" {
         .Some(diag(.UnsupportedApi, "unsupported: ${name}", "prototype access is not allowed", span))
     } else if name == "String" || name == "Number" || name == "Boolean" || name == "Symbol" || name == "BigInt" {
@@ -453,7 +455,12 @@ priv fn Parser.tools_hint(p: Parser) -> str {
     }
 }
 
-priv fn Parser.declare_local(mut p: Parser, tok: Token, mutable: bool) -> Result<u32, Diagnostic> {
+priv fn Parser.declare_local(
+    mut p: Parser,
+    tok: Token,
+    mutable: bool,
+    schema_idx: u32,
+) -> Result<u32, Diagnostic> {
     let name = p.text_of(tok)
     let reserved = name == "Effect"
         || name == "Console"
@@ -482,7 +489,7 @@ priv fn Parser.declare_local(mut p: Parser, tok: Token, mutable: bool) -> Result
         .None => {}
     }
     let name_idx = tok.text
-    p.locals.push(Local { name_idx, mutable, depth: p.depth })
+    p.locals.push(Local { name_idx, mutable, depth: p.depth, schema_idx })
     p.local_names.push(name_idx)
     .Ok(name_idx)
 }
@@ -703,6 +710,412 @@ priv fn Parser.parse_schedule_expr(mut p: Parser, base: Token) -> Result<u32, Di
     ))
 }
 
+priv fn Parser.push_schema(mut p: Parser, kind: SchemaKind) -> u32 {
+    let idx = p.schemas.len().to_u32()
+    p.schemas.push(SchemaNode { kind })
+    idx
+}
+
+priv fn Parser.schema_is_primitive(p: Parser, idx: u32) -> bool {
+    match p.schemas.get_cloned(idx.to_u64()) {
+        .Some(n) => match n.kind {
+            .Str | .Number | .Int | .Boolean => true
+            _ => false
+        }
+        .None => false
+    }
+}
+
+priv fn Parser.parse_schema_node(mut p: Parser, depth: u32) -> Result<u32, Diagnostic> {
+    let t = p.at(0)
+    if t.kind != TokenKind.Ident || p.text_of(t) != "Schema" {
+        return .Err(diag(
+            .UnsupportedApi,
+            "expected a Schema expression",
+            "use Schema.Struct, Schema.String, Schema.Number, Schema.Int, Schema.Boolean, or Schema.optional",
+            t.span,
+        ))
+    }
+    if !p.imported_schema {
+        return .Err(diag(
+            .UnsupportedApi,
+            "Schema is not imported",
+            "add import { Schema } from \"effect\"",
+            t.span,
+        ))
+    }
+    if depth >= 64 {
+        return .Err(diag(
+            .Syntax,
+            "schema nesting depth exceeds limit",
+            "simplify deeply nested schemas",
+            t.span,
+        ))
+    }
+    p.advance()
+    let dot = p.at(0)
+    if dot.kind != TokenKind.Dot {
+        return .Err(diag(
+            .Syntax,
+            "expected '.' after Schema",
+            "use Schema.Struct, Schema.String, Schema.Number, Schema.Int, Schema.Boolean, or Schema.optional",
+            dot.span,
+        ))
+    }
+    p.advance()
+    let mtok = p.expect_ident("Schema member name")?
+    let member = p.text_of(mtok)
+    if member == "String" {
+        return .Ok(p.push_schema(SchemaKind.Str))
+    }
+    if member == "Number" {
+        return .Ok(p.push_schema(SchemaKind.Number))
+    }
+    if member == "Int" {
+        return .Ok(p.push_schema(SchemaKind.Int))
+    }
+    if member == "Boolean" {
+        return .Ok(p.push_schema(SchemaKind.Boolean))
+    }
+    if member == "optional" {
+        let lp = p.at(0)
+        if lp.kind != TokenKind.LParen {
+            return .Err(diag(
+                .Syntax,
+                "expected '(' after Schema.optional",
+                "use Schema.optional(Schema.String)",
+                lp.span,
+            ))
+        }
+        p.advance()
+        if p.at(0).kind == TokenKind.RParen {
+            return .Err(diag(
+                .Syntax,
+                "Schema.optional requires one argument",
+                "use Schema.optional(Schema.String)",
+                p.at(0).span,
+            ))
+        }
+        let inner_span = p.at(0).span
+        let inner = p.parse_schema_node(depth + 1)?
+        if !p.schema_is_primitive(inner) {
+            let mut_nested = false
+            match p.schemas.get_cloned(inner.to_u64()) {
+                .Some(n) => match n.kind {
+                    .Optional { .. } => {
+                        mut_nested = true
+                    }
+                    _ => {}
+                }
+                .None => {}
+            }
+            if mut_nested {
+                return .Err(diag(
+                    .UnsupportedApi,
+                    "Schema.optional cannot wrap Schema.optional",
+                    "use a single Schema.optional(primitive)",
+                    inner_span,
+                ))
+            }
+            return .Err(diag(
+                .UnsupportedApi,
+                "Schema.optional requires a primitive schema",
+                "use Schema.String, Schema.Number, Schema.Int, or Schema.Boolean",
+                inner_span,
+            ))
+        }
+        if p.at(0).kind == TokenKind.Comma {
+            return .Err(diag(
+                .Syntax,
+                "Schema.optional takes exactly one argument",
+                "use Schema.optional(Schema.String)",
+                p.at(0).span,
+            ))
+        }
+        let _close = p.expect_kind(TokenKind.RParen, "')' closing Schema.optional(...)")?
+        return .Ok(p.push_schema(SchemaKind.Optional { inner }))
+    }
+    if member == "Struct" {
+        let lp = p.at(0)
+        if lp.kind != TokenKind.LParen {
+            return .Err(diag(
+                .Syntax,
+                "expected '(' after Schema.Struct",
+                "use Schema.Struct({ field: Schema.String })",
+                lp.span,
+            ))
+        }
+        p.advance()
+        let ob = p.at(0)
+        if ob.kind != TokenKind.LBrace {
+            return .Err(diag(
+                .Syntax,
+                "expected '{' for Schema.Struct fields",
+                "use Schema.Struct({ field: Schema.String })",
+                ob.span,
+            ))
+        }
+        p.advance()
+        let local_names: Vec<str> = Vec.new()
+        let local_fields: Vec<SchemaField> = Vec.new()
+        if p.at(0).kind != TokenKind.RBrace {
+            let more = true
+            while more {
+                let kt = p.at(0)
+                if local_fields.len() >= 256 {
+                    return .Err(diag(
+                        .Syntax,
+                        "Schema.Struct exceeds maximum field count (256)",
+                        "reduce the number of schema fields",
+                        kt.span,
+                    ))
+                }
+                if kt.kind == TokenKind.LBracket {
+                    return .Err(diag(
+                        .UnsupportedApi,
+                        "unsupported: computed key in Schema.Struct",
+                        "use identifier or string literal keys",
+                        kt.span,
+                    ))
+                }
+                if kt.kind == TokenKind.Dot {
+                    return .Err(diag(
+                        .UnsupportedApi,
+                        "unsupported: spread in Schema.Struct",
+                        "list schema fields explicitly",
+                        kt.span,
+                    ))
+                }
+                if !(kt.kind == TokenKind.Ident || kt.kind == TokenKind.Str) {
+                    return .Err(diag(
+                        .Syntax,
+                        "expected schema field name",
+                        "use identifier or string literal keys such as { name: Schema.String }",
+                        kt.span,
+                    ))
+                }
+                p.advance()
+                let key_idx = kt.text
+                let key_name = p.text_of(kt)
+                for existing in local_names {
+                    if existing == key_name {
+                        return .Err(diag(
+                            .Syntax,
+                            "duplicate schema field: ${key_name}",
+                            "remove or rename the duplicate field",
+                            kt.span,
+                        ))
+                    }
+                }
+                let colon = p.at(0)
+                if colon.kind != TokenKind.Colon {
+                    return .Err(diag(
+                        .Syntax,
+                        "expected ':' after schema field name",
+                        "use field: schema entries",
+                        colon.span,
+                    ))
+                }
+                p.advance()
+                let fspan = p.at(0).span
+                let field_schema = p.parse_schema_node(depth + 1)?
+                let mut_field_ok = p.schema_is_primitive(field_schema)
+                if !mut_field_ok {
+                    match p.schemas.get_cloned(field_schema.to_u64()) {
+                        .Some(node) => match node.kind {
+                            .Optional { inner } => {
+                                mut_field_ok = p.schema_is_primitive(inner)
+                            }
+                            _ => {}
+                        }
+                        .None => {}
+                    }
+                }
+                if !mut_field_ok {
+                    return .Err(diag(
+                        .UnsupportedApi,
+                        "Schema.Struct fields must be primitive or Schema.optional(primitive)",
+                        "use Schema.String, Schema.Number, Schema.Int, Schema.Boolean, or Schema.optional(primitive)",
+                        fspan,
+                    ))
+                }
+                local_names.push(key_name.clone())
+                local_fields.push(SchemaField { key_idx, schema: field_schema })
+                if p.at(0).kind == TokenKind.Comma {
+                    p.advance()
+                    if p.at(0).kind == TokenKind.RBrace {
+                        more = false
+                    }
+                } else {
+                    more = false
+                }
+            }
+        }
+        let _rbrace = p.expect_kind(TokenKind.RBrace, "'}' closing Schema.Struct fields")?
+        let _rparen = p.expect_kind(TokenKind.RParen, "')' closing Schema.Struct(...)")?
+        let start = p.schema_fields.len().to_u32()
+        for field in local_fields {
+            p.schema_fields.push(field)
+        }
+        let len = p.schema_fields.len().to_u32() - start
+        return .Ok(p.push_schema(SchemaKind.Object { start, len }))
+    }
+    .Err(diag(
+        .UnsupportedApi,
+        "unsupported Schema API: Schema.${member}",
+        "allowed Schema APIs: Struct, String, Number, Int, Boolean, optional, decode",
+        t.span.merge(mtok.span),
+    ))
+}
+
+priv fn Parser.parse_schema_arg(mut p: Parser) -> Result<u32, Diagnostic> {
+    let t = p.at(0)
+    if t.kind != TokenKind.Ident {
+        return .Err(diag(
+            .UnsupportedApi,
+            "Schema.decode first argument must be a schema",
+            "pass Schema.Struct(...) or a const schema binding",
+            t.span,
+        ))
+    }
+    let name = p.text_of(t)
+    let schema_idx: u32 = if name == "Schema" {
+        p.parse_schema_node(0)?
+    } else {
+        match p.find_local(name) {
+            .Some(b) => {
+                if b.schema_idx == std.u32.MAX {
+                    return .Err(diag(
+                        .UnsupportedApi,
+                        "Schema.decode first argument must be a schema",
+                        "pass Schema.Struct(...) or a const schema binding",
+                        t.span,
+                    ))
+                }
+                p.advance()
+                b.schema_idx
+            }
+            .None => {
+                return .Err(diag(
+                    .Syntax,
+                    "undefined identifier: ${name}",
+                    "declare it with const or let before use",
+                    t.span,
+                ))
+            }
+        }
+    }
+    let is_obj = match p.schemas.get_cloned(schema_idx.to_u64()) {
+        .Some(n) => match n.kind {
+            .Object { .. } => true
+            _ => false
+        }
+        .None => false
+    }
+    if !is_obj {
+        return .Err(diag(
+            .UnsupportedApi,
+            "Schema.decode requires a Schema.Struct schema",
+            "use Schema.Struct({...}) as the schema",
+            t.span,
+        ))
+    }
+    .Ok(schema_idx)
+}
+
+priv fn Parser.parse_schema_decode(mut p: Parser, base: Token) -> Result<u32, Diagnostic> {
+    p.advance()
+    p.advance()
+    p.advance()
+    let lp = p.at(0)
+    if lp.kind != TokenKind.LParen {
+        return .Err(diag(
+            .Syntax,
+            "expected '(' after Schema.decode",
+            "use Schema.decode(schema, jsonString)",
+            lp.span,
+        ))
+    }
+    p.advance()
+    if p.at(0).kind == TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "Schema.decode requires two arguments",
+            "pass a schema and a JSON string expression",
+            p.at(0).span,
+        ))
+    }
+    let schema_idx = p.parse_schema_arg()?
+    let comma = p.at(0)
+    if comma.kind != TokenKind.Comma {
+        return .Err(diag(
+            .Syntax,
+            "Schema.decode requires two arguments",
+            "pass a schema and a JSON string expression",
+            comma.span,
+        ))
+    }
+    p.advance()
+    if p.at(0).kind == TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "Schema.decode requires a JSON string expression",
+            "pass a schema and a JSON string expression",
+            p.at(0).span,
+        ))
+    }
+    let input = parse_expr(mut p)?
+    let close = p.at(0)
+    if close.kind == TokenKind.Comma {
+        return .Err(diag(
+            .Syntax,
+            "Schema.decode takes exactly two arguments",
+            "pass a schema and a JSON string expression",
+            close.span,
+        ))
+    }
+    if close.kind != TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "expected ')' closing Schema.decode(...)",
+            "close the call with ')'",
+            close.span,
+        ))
+    }
+    p.advance()
+    .Ok(p.push_expr(
+        ExprKind.SchemaDecode { schema_idx, input },
+        base.span.merge(close.span),
+    ))
+}
+
+priv fn schema_runtime_value_diag(span: Span) -> Diagnostic {
+    diag(
+        .UnsupportedApi,
+        "schema cannot be used as a runtime value",
+        "pass the schema as the first argument to Schema.decode",
+        span,
+    )
+}
+
+priv fn Parser.parse_schema_expr(mut p: Parser, base: Token) -> Result<u32, Diagnostic> {
+    if !p.imported_schema {
+        return .Err(diag(
+            .UnsupportedApi,
+            "Schema is not imported",
+            "add import { Schema } from \"effect\"",
+            base.span,
+        ))
+    }
+    if p.at(1).kind == TokenKind.Dot
+        && p.at(2).kind == TokenKind.Ident
+        && p.text_of(p.at(2)) == "decode"
+    {
+        return p.parse_schema_decode(base)
+    }
+    .Err(schema_runtime_value_diag(base.span))
+}
+
 priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
     let t = p.at(0)
     if t.kind == TokenKind.Int {
@@ -770,7 +1183,10 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
         if name == "Schedule" {
             return p.parse_schedule_expr(t)
         }
-        if name == "Effect" || name == "Console" || name == "Clock" || name == "Ref" || name == "Fiber" || name == "Schema" {
+        if name == "Schema" {
+            return p.parse_schema_expr(t)
+        }
+        if name == "Effect" || name == "Console" || name == "Clock" || name == "Ref" || name == "Fiber" {
             return .Err(p.namespace_misuse(t, name))
         }
         match p.banned_global(name, t.span) {
@@ -779,6 +1195,9 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
         }
         match p.find_local(name) {
             .Some(binding) => {
+                if binding.schema_idx != std.u32.MAX {
+                    return .Err(schema_runtime_value_diag(t.span))
+                }
                 p.advance()
                 let idx = p.push_expr(ExprKind.Local { name_idx: binding.name_idx }, t.span)
                 return .Ok(idx)
@@ -878,6 +1297,9 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
                     }
                     match p.find_local(key_name) {
                         .Some(binding) => {
+                            if binding.schema_idx != std.u32.MAX {
+                                return .Err(schema_runtime_value_diag(key_tok.span))
+                            }
                             value_idx = p.push_expr(
                                 ExprKind.Local { name_idx: binding.name_idx },
                                 key_tok.span,
@@ -1440,7 +1862,7 @@ priv fn Parser.starts_effect_expr(p: Parser) -> bool {
         return false
     }
     let name = p.text_of(t)
-    if name == "Effect" || name == "Console" || name == "Clock" || name == "Ref" || name == "Fiber" || name == "Schedule" || name == "Schema" {
+    if name == "Effect" || name == "Console" || name == "Clock" || name == "Ref" || name == "Fiber" || name == "Schedule" {
         return true
     }
     if p.at(1).kind == TokenKind.LParen {
@@ -1485,7 +1907,12 @@ priv fn Parser.bind_callback_param(mut p: Parser, tok: Token) -> Result<u32, Dia
         .None => {}
     }
     let name_idx = tok.text
-    p.locals.push(Local { name_idx, mutable: false, depth: p.depth + 1 })
+    p.locals.push(Local {
+        name_idx
+        mutable: false
+        depth: p.depth + 1
+        schema_idx: std.u32.MAX
+    })
     p.local_names.push(name_idx)
     .Ok(name_idx)
 }
@@ -2138,16 +2565,25 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
     let base_name = p.text_of(base)
     if base_name == "Schema" {
         let has_member = p.at(1).kind == TokenKind.Dot && p.at(2).kind == TokenKind.Ident
+        let member = if has_member { p.text_of(p.at(2)) } else { "" }
         let api = if has_member {
-            "${base_name}.${p.text_of(p.at(2))}"
+            "${base_name}.${member}"
         } else {
             base_name
         }
         let span = if has_member { base.span.merge(p.at(2).span) } else { base.span }
+        if has_member && member == "decode" {
+            return .Err(diag(
+                .UnsupportedApi,
+                "unsupported: yield* Schema.decode",
+                "Schema.decode is synchronous; use it inside a return, const, or expression",
+                span,
+            ))
+        }
         return .Err(diag(
             .UnsupportedApi,
-            "unsupported API: ${api}",
-            "${base_name} is available in M3",
+            "unsupported Schema API: ${api}",
+            "allowed Schema APIs: Struct, String, Number, Int, Boolean, optional, decode",
             span,
         ))
     }
@@ -3322,7 +3758,7 @@ priv fn Parser.parse_decl(mut p: Parser, mutable: bool) -> Result<Stmt, Diagnost
         let effect_idx = parsed.0
         let span = kw.span.merge(parsed.1)
         p.finish_statement(span)?
-        let name_idx = p.declare_local(name_tok, mutable)?
+        let name_idx = p.declare_local(name_tok, mutable, std.u32.MAX)?
         let kind: StmtKind = if mutable {
             StmtKind.LetDeclYield { name_idx, effect: effect_idx }
         } else {
@@ -3330,10 +3766,56 @@ priv fn Parser.parse_decl(mut p: Parser, mutable: bool) -> Result<Stmt, Diagnost
         }
         return .Ok(Stmt { kind, span })
     }
+    let direct_schema = p.at(0).kind == TokenKind.Ident
+        && p.text_of(p.at(0)) == "Schema"
+        && p.at(1).kind == TokenKind.Dot
+        && p.at(2).kind == TokenKind.Ident
+        && p.text_of(p.at(2)) != "decode"
+    if direct_schema {
+        let base_tok = p.at(0)
+        let node = p.parse_schema_node(0)?
+        let end_span = p.previous().span
+        let value_span = base_tok.span.merge(end_span)
+        let after = p.at(0)
+        if after.kind == TokenKind.Dot || after.kind == TokenKind.LBracket {
+            return .Err(schema_runtime_value_diag(value_span.merge(after.span)))
+        }
+        if mutable {
+            return .Err(diag(
+                .UnsupportedApi,
+                "schema bindings must be const",
+                "declare the schema with const",
+                kw.span.merge(value_span),
+            ))
+        }
+        let is_obj = match p.schemas.get_cloned(node.to_u64()) {
+            .Some(n) => match n.kind {
+                .Object { .. } => true
+                _ => false
+            }
+            .None => false
+        }
+        if !is_obj {
+            return .Err(diag(
+                .UnsupportedApi,
+                "schema bindings must use Schema.Struct",
+                "use const Name = Schema.Struct({...})",
+                value_span,
+            ))
+        }
+        let value = p.push_expr(ExprKind.Schema { schema_idx: node }, value_span)
+        let span = kw.span.merge(value_span)
+        p.finish_statement(span)?
+        let name_idx = p.declare_local(name_tok, mutable, node)?
+        return .Ok(Stmt {
+            kind: StmtKind.ConstDecl { name_idx, expr: value }
+            span
+        })
+    }
     let value = parse_expr(mut p)?
     let span = kw.span.merge(p.expr_span(value))
     p.finish_statement(span)?
-    let name_idx = p.declare_local(name_tok, mutable)?
+    let name_idx = p.declare_local(name_tok, mutable, std.u32.MAX)?
     let kind: StmtKind = if mutable {
         StmtKind.LetDecl { name_idx, expr: value }
     } else {
@@ -3642,7 +4124,7 @@ priv fn parse_for_stmt_inner(mut p: Parser) -> Result<Stmt, Diagnostic> {
     }
     p.depth += 1
     let local_mark = p.locals.len()
-    let name_idx = p.declare_local(name_tok, mutable)?
+    let name_idx = p.declare_local(name_tok, mutable, std.u32.MAX)?
     p.loop_depth += 1
     let body_res = parse_block_inner(mut p)
     if p.loop_depth > 0 {
@@ -3957,17 +4439,12 @@ priv fn Parser.parse_import(mut p: Parser) -> Result<(), Diagnostic> {
             } else if spec.name == "Schedule" {
                 p.imported_schedule = true
             } else if spec.name == "Schema" {
-                return .Err(diag(
-                    .UnsupportedApi,
-                    "unsupported effect import: ${spec.name}",
-                    "${spec.name} is available in M3",
-                    spec.span,
-                ))
+                p.imported_schema = true
             } else {
                 return .Err(diag(
                     .UnsupportedApi,
                     "unsupported effect import: ${spec.name}",
-                    "allowed effect imports: Effect, Console, Clock, Ref, Fiber, Schedule",
+                    "allowed effect imports: Effect, Console, Clock, Ref, Fiber, Schedule, Schema",
                     spec.span,
                 ))
             }
@@ -4080,6 +4557,7 @@ priv fn parse_program(mut p: Parser) -> Result<ProgramAst, Diagnostic> {
         imported_ref: p.imported_ref
         imported_fiber: p.imported_fiber
         imported_schedule: p.imported_schedule
+        imported_schema: p.imported_schema
         imported_tools: std.mem.take(mut p.imported_tools)
         has_export_default
         entry_effect
@@ -4090,6 +4568,8 @@ priv fn parse_program(mut p: Parser) -> Result<ProgramAst, Diagnostic> {
         list_items: std.mem.take(mut p.list_items)
         obj_entries: std.mem.take(mut p.obj_entries)
         template_parts: std.mem.take(mut p.template_parts)
+        schemas: std.mem.take(mut p.schemas)
+        schema_fields: std.mem.take(mut p.schema_fields)
         strings: std.mem.take(mut p.strings)
         local_names: std.mem.take(mut p.local_names)
     })
@@ -4119,6 +4599,7 @@ pub fn parse_m1(source: str, registry: Registry) -> Result<ProgramAst, Diagnosti
         imported_ref: false
         imported_fiber: false
         imported_schedule: false
+        imported_schema: false
         imported_tools: Vec.new()
         exprs: Vec.new()
         stmts: Vec.new()
@@ -4127,6 +4608,8 @@ pub fn parse_m1(source: str, registry: Registry) -> Result<ProgramAst, Diagnosti
         template_parts: Vec.new()
         list_items: Vec.new()
         obj_entries: Vec.new()
+        schemas: Vec.new()
+        schema_fields: Vec.new()
         local_names: Vec.new()
         locals: Vec.new()
         depth: 0
@@ -4652,12 +5135,8 @@ Effect.retry(Effect.succeed(1), Schedule.intersect(1))"#
     let schema_import = r#"import { Effect, Schema } from "effect"
 Effect.succeed(1)"#
     match check_m1(schema_import, [], []) {
-        .Err(d) => {
-            assert d.code == DiagCode.UnsupportedApi
-            assert d.message == "unsupported effect import: Schema"
-            assert d.hint == "Schema is available in M3"
-        }
-        .Ok(_) => assert false
+        .Ok(ast) => assert ast.imported_schema
+        .Err(_) => assert false
     }
     let ref_call = r#"import { Effect, Ref } from "effect"
 Effect.gen(function* () { yield* Ref.modify(0, (x) => x) })"#
@@ -4969,5 +5448,239 @@ Effect.gen(function* () {
             }
         }
         .Err(_) => assert false
+    }
+}
+
+test "M3 Schema parser rejects unlisted APIs and invalid schemas" {
+    let unlisted = r#"import { Effect, Schema } from "effect"
+Effect.succeed(Schema.decode(Schema.Struct({ a: Schema.Array(Schema.String) }), "{}"))"#
+    match check_m1(unlisted, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported Schema API: Schema.Array"
+            assert d.hint.contains("allowed Schema APIs")
+        }
+        .Ok(_) => assert false
+    }
+    let nested_opt = r#"import { Effect, Schema } from "effect"
+Effect.succeed(Schema.decode(Schema.Struct({ a: Schema.optional(Schema.optional(Schema.String)) }), "{}"))"#
+    match check_m1(nested_opt, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "Schema.optional cannot wrap Schema.optional"
+        }
+        .Ok(_) => assert false
+    }
+    let opt_struct = r#"import { Effect, Schema } from "effect"
+Effect.succeed(Schema.decode(Schema.Struct({ a: Schema.optional(Schema.Struct({})) }), "{}"))"#
+    match check_m1(opt_struct, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "Schema.optional requires a primitive schema"
+        }
+        .Ok(_) => assert false
+    }
+    let dup_field = r#"import { Effect, Schema } from "effect"
+Effect.succeed(Schema.decode(Schema.Struct({ a: Schema.String, a: Schema.Int }), "{}"))"#
+    match check_m1(dup_field, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message == "duplicate schema field: a"
+        }
+        .Ok(_) => assert false
+    }
+    let non_schema = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const x = 1
+    return Schema.decode(x, "{}")
+})"#
+    match check_m1(non_schema, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "Schema.decode first argument must be a schema"
+        }
+        .Ok(_) => assert false
+    }
+    let let_schema = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    let S = Schema.Struct({})
+    return 1
+})"#
+    match check_m1(let_schema, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "schema bindings must be const"
+        }
+        .Ok(_) => assert false
+    }
+    let no_import = r#"import { Effect } from "effect"
+Effect.succeed(Schema.decode(Schema.Struct({ name: Schema.String }), "{}"))"#
+    match check_m1(no_import, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "Schema is not imported"
+        }
+        .Ok(_) => assert false
+    }
+    let computed = r#"import { Effect, Schema } from "effect"
+Effect.succeed(Schema.decode(Schema.Struct({ [k]: Schema.String }), "{}"))"#
+    match check_m1(computed, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported: computed key in Schema.Struct"
+        }
+        .Ok(_) => assert false
+    }
+    let primitive_root = r#"import { Effect, Schema } from "effect"
+Effect.succeed(Schema.decode(Schema.String, "\"x\""))"#
+    match check_m1(primitive_root, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "Schema.decode requires a Schema.Struct schema"
+        }
+        .Ok(_) => assert false
+    }
+    let reassign_schema = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({})
+    S = Schema.Struct({})
+    return 1
+})"#
+    match check_m1(reassign_schema, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedSyntax
+            assert d.message == "cannot reassign const: S"
+        }
+        .Ok(_) => assert false
+    }
+    let ok = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ name: Schema.String, "kebab-key": Schema.optional(Schema.Int), })
+    return Schema.decode(S, "{}")
+})"#
+    match check_m1(ok, [], []) {
+        .Ok(ast) => {
+            assert ast.imported_schema
+            assert ast.schemas.len() > 0
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M3 Schema compile-time schemas are rejected in runtime value positions" {
+    let sources: Vec<str> = Vec.new()
+    sources.push(r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ a: Schema.Int })
+    return S
+})"#)
+    sources.push(r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ a: Schema.Int })
+    return yield* Effect.succeed(S)
+})"#)
+    sources.push(r#"import { Effect, Schema } from "effect"
+import { echo } from "tools"
+Effect.gen(function* () {
+    const S = Schema.Struct({ a: Schema.Int })
+    yield* echo(S)
+    return 1
+})"#)
+    sources.push(r#"import { Effect, Console, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ a: Schema.Int })
+    yield* Console.log(S)
+    return 1
+})"#)
+    sources.push(r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ a: Schema.Int })
+    const o = { S }
+    return o
+})"#)
+    sources.push(r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ a: Schema.Int })
+    const xs = [S]
+    return xs
+})"#)
+    sources.push(r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ a: Schema.Int })
+    return S + "!"
+})"#)
+    sources.push(r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ a: Schema.Int })
+    return S.length
+})"#)
+    sources.push(r#"import { Effect, Schema } from "effect"
+Effect.succeed(Schema.Struct({}))"#)
+    sources.push(r#"import { Effect, Schema } from "effect"
+Effect.succeed(Schema.String)"#)
+    sources.push(r#"import { Effect, Schema } from "effect"
+Effect.succeed(1 + Schema.Int)"#)
+    sources.push(r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    let x = 1
+    x = Schema.Struct({ a: Schema.Int })
+    return x
+})"#)
+    sources.push(r#"import { Effect, Schema } from "effect"
+Effect.succeed(Schema.Struct({}).foo)"#)
+    sources.push(r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({}).foo
+    return 1
+})"#)
+    let i: u64 = 0
+    while i < sources.len() {
+        let src = match sources.get_cloned(i) {
+            .Some(s) => s
+            .None => ""
+        }
+        match check_m1(src, ["Console.log"], ["echo"]) {
+            .Err(d) => {
+                assert d.code == DiagCode.UnsupportedApi
+                assert d.message == "schema cannot be used as a runtime value"
+                assert d.hint == "pass the schema as the first argument to Schema.decode"
+            }
+            .Ok(_) => assert false
+        }
+        i += 1
+    }
+    let primitive_binding = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const P = Schema.String
+    return 1
+})"#
+    match check_m1(primitive_binding, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "schema bindings must use Schema.Struct"
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "M3 Schema.Struct rejects more than 256 fields" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("import { Effect, Schema } from \"effect\"\nEffect.gen(function* () {\n    const S = Schema.Struct({ ")
+    let i: u64 = 0
+    while i < 257 {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        out.push_str("f${i}: Schema.Int")
+        i += 1
+    }
+    out.push_str(" })\n    return 1\n})")
+    let src = std.text.from_utf8_lossy(out.view_of())
+    match check_m1(src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message == "Schema.Struct exceeds maximum field count (256)"
+        }
+        .Ok(_) => assert false
     }
 }
