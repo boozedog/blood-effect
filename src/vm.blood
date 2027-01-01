@@ -299,6 +299,14 @@ pub struct Vm {
     ref_updates_cap: u64
     arrays_elems_cap: u64
     arrays_spans_cap: u64
+    // Charged expansion capacities for the string/object arenas. Arena
+    // lengths are u32-bounded; a growth target above u32 max fails `.Memory`
+    // before charging, so u32 tracks every representable capacity while
+    // keeping `Vm` inside its compact heap size class.
+    strings_bytes_cap: u32
+    strings_spans_cap: u32
+    objects_entries_cap: u32
+    objects_spans_cap: u32
     ref_env_reuse: Vec<u8>
     pub live_fibers: u32
     active_fiber: u32
@@ -581,25 +589,73 @@ priv fn program_memory(p: Program) -> u64 {
     total
 }
 
-/// Creates a fresh VM handle for a compiled program. Limits are supplied on
-/// the first `step`; string payloads may be interned before that with default
-/// limits.
-priv fn ref_env_fn_end(p: Program, start: u64) -> u64 {
-    let mut_end = p.code.len()
-    let q: u64 = 0
-    while q < p.functions.len() {
-        match p.functions.get_cloned(q) {
-            .Some(other) => {
-                let ep = other.entry_pc.to_u64()
-                if ep > start && ep < mut_end {
-                    mut_end = ep
+/// Sorted unique function entry PCs within the code arena.
+priv fn ref_env_sorted_entries(p: Program) -> Vec<u64> {
+    let raw: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < p.functions.len() {
+        match p.functions.get_cloned(i) {
+            .Some(f) => {
+                if f.entry_pc.to_u64() < p.code.len() {
+                    raw.push(f.entry_pc.to_u64())
                 }
             }
             .None => {}
         }
-        q += 1
+        i += 1
     }
-    mut_end
+    raw.sort_unstable()
+    let w: u64 = 0
+    let r: u64 = 0
+    while r < raw.len() {
+        let v = match raw.get_cloned(r) {
+            .Some(x) => x
+            .None => 0
+        }
+        let unique = if w == 0 {
+            true
+        } else {
+            match raw.get_cloned(w - 1) {
+                .Some(prev) => prev != v
+                .None => true
+            }
+        }
+        if unique {
+            let view = std.Vec.view_of_mut(mut raw)
+            view[w] = v
+            w += 1
+        }
+        r += 1
+    }
+    raw.truncate(w)
+    raw
+}
+
+/// First sorted function entry strictly greater than `start`, capped at
+/// `code_len` (matches the old linear scan over `p.functions`).
+priv fn ref_env_fn_end_sorted(entries: Vec<u64>, start: u64, code_len: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = match entries.get_cloned(mid) {
+            .Some(x) => x
+            .None => code_len
+        }
+        if v > start {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    if lo < entries.len() {
+        match entries.get_cloned(lo) {
+            .Some(v) => v
+            .None => code_len
+        }
+    } else {
+        code_len
+    }
 }
 
 priv fn ref_env_range_has(base: u16, count: u16, reg: u16) -> bool {
@@ -633,7 +689,7 @@ priv fn inst_mentions_reg(inst: Inst, reg: u16) -> bool {
 /// Static proof for a Ref.update callback body (hidden env is parameter 1):
 /// the env handle may only be read as ArrGet's array source and must never be
 /// written, moved, returned, failed, stored, or passed to a call/range.
-priv fn fn_env_non_escaping(p: Program, fn_id: u32) -> bool {
+priv fn fn_env_non_escaping(p: Program, fn_id: u32, entries: Vec<u64>) -> bool {
     let callee = match p.functions.get_cloned(fn_id.to_u64()) {
         .Some(f) => f
         .None => return false
@@ -642,7 +698,7 @@ priv fn fn_env_non_escaping(p: Program, fn_id: u32) -> bool {
         return false
     }
     let start = callee.entry_pc.to_u64()
-    let end = ref_env_fn_end(p, start)
+    let end = ref_env_fn_end_sorted(entries, start, p.code.len())
     let pc = start
     while pc < end {
         let inst = match p.code.get_cloned(pc) {
@@ -662,100 +718,390 @@ priv fn fn_env_non_escaping(p: Program, fn_id: u32) -> bool {
     true
 }
 
-/// Static proof at a Ref.update call site: env_reg must be freshly created by
-/// exactly one ArrNew in this function, may only be touched by ArrPush into
-/// itself (value != env_reg) until this RefUpdate, no jump/handler target may
-/// enter (arr_new_pc .. pc], and env_reg must never be touched anywhere else
-/// in the function (so it is dead after this call and cannot be aliased).
-priv fn caller_ref_env_fresh_dead(
+/// Per-register summary over one function body. `a_*` counts the unique
+/// ArrNew; `p_*` covers ArrPush a==r,b!=r; `u_*` covers the candidate's own
+/// RefUpdate; `other` marks every other mention of the register; `range_diff`
+/// is a difference array for wide CallFn/CallSvc/ArrSlice register ranges.
+priv struct RefEnvSummary {
+    cands: Vec<u16>
+    a_count: Vec<u32>
+    a_pc: Vec<u64>
+    other: Vec<u8>
+    p_any: Vec<u8>
+    p_min: Vec<u64>
+    p_max: Vec<u64>
+    u_count: Vec<u32>
+    u_pc: Vec<u64>
+    range_diff: Vec<i64>
+}
+
+/// First index in sorted `cands` whose value is >= `x`.
+priv fn ref_env_lower_bound(cands: Vec<u16>, x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = cands.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = match cands.get_cloned(mid) {
+            .Some(c) => c.to_u64()
+            .None => 0
+        }
+        if v < x {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn ref_env_mark_mention(
+    mut s: RefEnvSummary,
+    idx: u64,
+    pc: u64,
+    inst: Inst,
+    reg: u16,
+) {
+    if inst.op == .ArrNew && inst.a == reg {
+        let view = std.Vec.view_of_mut(mut s.a_count)
+        view[idx] = view[idx] + 1u32
+        if view[idx] == 1u32 {
+            let pv = std.Vec.view_of_mut(mut s.a_pc)
+            pv[idx] = pc
+        }
+    } else if inst.op == .ArrPush && inst.a == reg && inst.b != reg {
+        let has = {
+            let pany = std.Vec.view_of(s.p_any)
+            pany[idx] != 0u8
+        }
+        if !has {
+            let pany = std.Vec.view_of_mut(mut s.p_any)
+            pany[idx] = 1u8
+            let pmin = std.Vec.view_of_mut(mut s.p_min)
+            pmin[idx] = pc
+            let pmax = std.Vec.view_of_mut(mut s.p_max)
+            pmax[idx] = pc
+        } else {
+            let pmax = std.Vec.view_of_mut(mut s.p_max)
+            if pc > pmax[idx] {
+                pmax[idx] = pc
+            }
+            let pmin = std.Vec.view_of_mut(mut s.p_min)
+            if pc < pmin[idx] {
+                pmin[idx] = pc
+            }
+        }
+    } else if inst.op == .RefUpdate && inst.c == reg && inst.a != reg && inst.b != reg {
+        let view = std.Vec.view_of_mut(mut s.u_count)
+        view[idx] = view[idx] + 1u32
+        if view[idx] == 1u32 {
+            let pv = std.Vec.view_of_mut(mut s.u_pc)
+            pv[idx] = pc
+        }
+    } else {
+        let view = std.Vec.view_of_mut(mut s.other)
+        view[idx] = 1u8
+    }
+}
+
+priv fn ref_env_mark_slot(mut s: RefEnvSummary, pc: u64, inst: Inst, reg: u16) {
+    let idx = ref_env_lower_bound(s.cands, reg.to_u64())
+    if idx < s.cands.len() {
+        let matched = match s.cands.get_cloned(idx) {
+            .Some(c) => c == reg
+            .None => false
+        }
+        if matched {
+            ref_env_mark_mention(mut s, idx, pc, inst, reg)
+        }
+    }
+}
+
+priv fn ref_env_mark_range_other(mut s: RefEnvSummary, base: u16, count: u16) {
+    if count == 0 {
+        return
+    }
+    let lo = base.to_u64()
+    let hi = lo + count.to_u64()
+    let l = ref_env_lower_bound(s.cands, lo)
+    let r = ref_env_lower_bound(s.cands, hi)
+    if l < r {
+        let dview = std.Vec.view_of_mut(mut s.range_diff)
+        dview[l] = dview[l] + 1i64
+        dview[r] = dview[r] - 1i64
+    }
+}
+
+priv fn ref_env_mark_inst(mut s: RefEnvSummary, pc: u64, inst: Inst) {
+    match inst.op {
+        .LdConst => {
+            ref_env_mark_slot(mut s, pc, inst, inst.a)
+        }
+        .Move | .Neg | .Not | .Add | .Sub | .Mul | .Div | .Mod | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .StrConcat => {
+            ref_env_mark_slot(mut s, pc, inst, inst.a)
+            ref_env_mark_slot(mut s, pc, inst, inst.b)
+            ref_env_mark_slot(mut s, pc, inst, inst.c)
+        }
+        .Jmp | .PopHandler | .PushHandler | .Halt => {}
+        .JmpIfFalse | .JmpIfTrue | .Ret | .Succeed | .Fail | .Catch | .ArrNew | .ObjNew | .FiberInterrupt | .Sleep => {
+            ref_env_mark_slot(mut s, pc, inst, inst.a)
+        }
+        .CallFn | .CallSvc => {
+            ref_env_mark_slot(mut s, pc, inst, inst.a)
+            ref_env_mark_range_other(mut s, inst.b, inst.c)
+        }
+        .CallTool => {
+            ref_env_mark_slot(mut s, pc, inst, inst.a)
+            ref_env_mark_slot(mut s, pc, inst, inst.b)
+        }
+        .ForkAll | .ForEach | .ArrMap | .ArrFilter | .ArrFind | .ArrGet | .ArrSet | .ObjGet | .ObjSet | .ObjHas | .StrIncludes | .StrSplit | .RefUpdate | .Race | .Timeout | .ScheduleExponential | .ScheduleNext => {
+            ref_env_mark_slot(mut s, pc, inst, inst.a)
+            ref_env_mark_slot(mut s, pc, inst, inst.b)
+            ref_env_mark_slot(mut s, pc, inst, inst.c)
+        }
+        .AwaitAll | .ArrAlloc | .ArrLen | .StrLen | .StrTrim | .RefNew | .RefGet | .RefSet | .FiberFork | .FiberJoin | .ScheduleRecurs | .ScheduleSpaced | .SchemaDecode => {
+            ref_env_mark_slot(mut s, pc, inst, inst.a)
+            ref_env_mark_slot(mut s, pc, inst, inst.b)
+        }
+        .ArrPush => {
+            ref_env_mark_slot(mut s, pc, inst, inst.a)
+            ref_env_mark_slot(mut s, pc, inst, inst.b)
+        }
+        .ArrSlice => {
+            ref_env_mark_slot(mut s, pc, inst, inst.a)
+            ref_env_mark_range_other(mut s, inst.b, inst.c)
+        }
+    }
+}
+
+/// True when a jump-like target lies strictly after `lo` and at or before
+/// `hi` (`jumps` sorted ascending).
+priv fn ref_env_jump_into(jumps: Vec<u64>, lo: u64, hi: u64) -> bool {
+    let l: u64 = 0
+    let h: u64 = jumps.len()
+    while l < h {
+        let mid = l + (h - l) / 2u64
+        let v = match jumps.get_cloned(mid) {
+            .Some(x) => x
+            .None => 0
+        }
+        if v <= hi {
+            l = mid + 1u64
+        } else {
+            h = mid
+        }
+    }
+    if l == 0 {
+        return false
+    }
+    let last = match jumps.get_cloned(l - 1) {
+        .Some(x) => x
+        .None => 0
+    }
+    last > lo
+}
+
+priv fn ref_env_callback_ok(
+    p: Program,
+    fn_id: u32,
+    entries: Vec<u64>,
+    mut cache: Vec<u8>,
+) -> bool {
+    let idx = fn_id.to_u64()
+    if idx >= p.functions.len() {
+        return false
+    }
+    let cached = match cache.get_cloned(idx) {
+        .Some(v) => v
+        .None => 0u8
+    }
+    if cached != 0u8 {
+        return cached == 2u8
+    }
+    let ok = fn_env_non_escaping(p, fn_id, entries)
+    let view = std.Vec.view_of_mut(mut cache)
+    view[idx] = if ok { 2u8 } else { 1u8 }
+    ok
+}
+
+/// O(L log L) per-function proof: computes the per-register mention summary,
+/// jump-target list and callback cache once, instead of rescanning the whole
+/// function for every RefUpdate site.
+priv fn compute_ref_env_range(
     p: Program,
     start: u64,
     end: u64,
-    pc: u32,
-    env_reg: u16,
-) -> bool {
-    let pc_u = pc.to_u64()
-    if start > pc_u || pc_u >= end {
-        return false
-    }
-    let arr_new_found = false
-    let arr_new_pc: u64 = 0
-    let q = start
-    while q < end {
-        let inst = match p.code.get_cloned(q) {
+    entries: Vec<u64>,
+    mut flags: Vec<u8>,
+    mut fn_cache: Vec<u8>,
+) {
+    let cands: Vec<u16> = Vec.new()
+    let jumps: Vec<u64> = Vec.new()
+    let first = start
+    while first < end {
+        let inst = match p.code.get_cloned(first) {
             .Some(i) => i
-            .None => return false
+            .None => return
         }
-        if inst.op == .ArrNew && inst.a == env_reg {
-            if arr_new_found {
-                return false
-            }
-            arr_new_found = true
-            arr_new_pc = q
-        }
-        q += 1
-    }
-    if !arr_new_found || arr_new_pc >= pc_u {
-        return false
-    }
-    let q2 = start
-    while q2 < end {
-        let inst = match p.code.get_cloned(q2) {
-            .Some(i) => i
-            .None => return false
-        }
-        if q2 == arr_new_pc {
-            if inst.op != .ArrNew || inst.a != env_reg {
-                return false
-            }
-        } else if q2 > arr_new_pc && q2 < pc_u {
-            if inst_mentions_reg(inst, env_reg) {
-                let ok_push = inst.op == .ArrPush && inst.a == env_reg && inst.b != env_reg
-                if !ok_push {
-                    return false
-                }
-            }
-        } else if q2 == pc_u {
-            let ok_update = inst.op == .RefUpdate && inst.c == env_reg && inst.a != env_reg && inst.b != env_reg
-            if !ok_update {
-                return false
-            }
-        } else if inst_mentions_reg(inst, env_reg) {
-            return false
-        }
-        q2 += 1
-    }
-    let q3 = start
-    while q3 < end {
-        let inst = match p.code.get_cloned(q3) {
-            .Some(i) => i
-            .None => return false
+        if inst.op == .RefUpdate {
+            cands.push(inst.c)
         }
         match inst.op {
             .Jmp | .JmpIfFalse | .JmpIfTrue | .PushHandler => {
-                let target = inst.imm.to_u64()
-                if target > arr_new_pc && target <= pc_u {
-                    return false
-                }
+                jumps.push(inst.imm.to_u64())
             }
             _ => {}
         }
-        q3 += 1
+        first += 1
     }
-    true
-}
-
-priv fn ref_update_env_reusable(
-    p: Program,
-    start: u64,
-    end: u64,
-    pc: u32,
-    inst: Inst,
-) -> bool {
-    if !fn_env_non_escaping(p, inst.imm) {
-        return false
+    if cands.len() == 0 {
+        return
     }
-    caller_ref_env_fresh_dead(p, start, end, pc, inst.c)
+    cands.sort_unstable()
+    let w: u64 = 0
+    let r: u64 = 0
+    while r < cands.len() {
+        let v = match cands.get_cloned(r) {
+            .Some(x) => x
+            .None => 0u16
+        }
+        let unique = if w == 0 {
+            true
+        } else {
+            match cands.get_cloned(w - 1) {
+                .Some(prev) => prev != v
+                .None => true
+            }
+        }
+        if unique {
+            let view = std.Vec.view_of_mut(mut cands)
+            view[w] = v
+            w += 1
+        }
+        r += 1
+    }
+    cands.truncate(w)
+    jumps.sort_unstable()
+    let k = cands.len()
+    let a_count: Vec<u32> = Vec.with_capacity(k)
+    let a_pc: Vec<u64> = Vec.with_capacity(k)
+    let other: Vec<u8> = Vec.with_capacity(k)
+    let p_any: Vec<u8> = Vec.with_capacity(k)
+    let p_min: Vec<u64> = Vec.with_capacity(k)
+    let p_max: Vec<u64> = Vec.with_capacity(k)
+    let u_count: Vec<u32> = Vec.with_capacity(k)
+    let u_pc: Vec<u64> = Vec.with_capacity(k)
+    let zi: u64 = 0
+    while zi < k {
+        a_count.push(0u32)
+        a_pc.push(0u64)
+        other.push(0u8)
+        p_any.push(0u8)
+        p_min.push(std.u64.MAX)
+        p_max.push(0u64)
+        u_count.push(0u32)
+        u_pc.push(0u64)
+        zi += 1
+    }
+    let range_diff: Vec<i64> = Vec.with_capacity(k + 1u64)
+    let di: u64 = 0
+    while di < k + 1u64 {
+        range_diff.push(0i64)
+        di += 1
+    }
+    let s = RefEnvSummary {
+        cands
+        a_count
+        a_pc
+        other
+        p_any
+        p_min
+        p_max
+        u_count
+        u_pc
+        range_diff
+    }
+    let scan = start
+    while scan < end {
+        let inst = match p.code.get_cloned(scan) {
+            .Some(i) => i
+            .None => return
+        }
+        ref_env_mark_inst(mut s, scan, inst)
+        scan += 1
+    }
+    let running: i64 = 0
+    let oi: u64 = 0
+    while oi < k {
+        let d = match s.range_diff.get_cloned(oi) {
+            .Some(v) => v
+            .None => 0
+        }
+        running += d
+        if running > 0 {
+            let oview = std.Vec.view_of_mut(mut s.other)
+            oview[oi] = 1u8
+        }
+        oi += 1
+    }
+    let ci: u64 = 0
+    while ci < k {
+        let ac = match s.a_count.get_cloned(ci) {
+            .Some(v) => v.to_u64()
+            .None => 0
+        }
+        let bad = match s.other.get_cloned(ci) {
+            .Some(v) => v
+            .None => 1u8
+        }
+        if ac == 1u64 && bad == 0u8 {
+            let apc = match s.a_pc.get_cloned(ci) {
+                .Some(v) => v
+                .None => 0
+            }
+            let uc = match s.u_count.get_cloned(ci) {
+                .Some(v) => v.to_u64()
+                .None => 0
+            }
+            if uc == 1u64 {
+                let site = match s.u_pc.get_cloned(ci) {
+                    .Some(v) => v
+                    .None => 0
+                }
+                if apc < site {
+                    let has_p = match s.p_any.get_cloned(ci) {
+                        .Some(v) => v != 0u8
+                        .None => false
+                    }
+                    let p_ok = if !has_p {
+                        true
+                    } else {
+                        let pmin = match s.p_min.get_cloned(ci) {
+                            .Some(v) => v
+                            .None => 0
+                        }
+                        let pmax = match s.p_max.get_cloned(ci) {
+                            .Some(v) => v
+                            .None => 0
+                        }
+                        pmin > apc && pmax < site
+                    }
+                    if p_ok && !ref_env_jump_into(jumps, apc, site) {
+                        let site_inst = match p.code.get_cloned(site) {
+                            .Some(x) => x
+                            .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
+                        }
+                        if site_inst.op == .RefUpdate {
+                            if ref_env_callback_ok(p, site_inst.imm, entries, mut fn_cache) {
+                                let fview = std.Vec.view_of_mut(mut flags)
+                                fview[site] = 1u8
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ci += 1
+    }
 }
 
 /// Precomputes, for every instruction PC, whether a RefUpdate there is backed
@@ -768,35 +1114,38 @@ priv fn compute_ref_env_reuse(p: Program) -> Vec<u8> {
         flags.push(0u8)
         i += 1
     }
-    let fn_idx: u64 = 0
-    while fn_idx < p.functions.len() {
-        match p.functions.get_cloned(fn_idx) {
-            .Some(f) => {
-                let start = f.entry_pc.to_u64()
-                let end = ref_env_fn_end(p, start)
-                let pc = start
-                while pc < end {
-                    match p.code.get_cloned(pc) {
-                        .Some(inst) => {
-                            if inst.op == .RefUpdate {
-                                if ref_update_env_reusable(p, start, end, pc.to_u32(), inst) {
-                                    let view = std.Vec.view_of_mut(mut flags)
-                                    view[pc] = 1u8
-                                }
-                            }
-                        }
-                        .None => {}
-                    }
-                    pc += 1
-                }
-            }
-            .None => {}
+    let entries = ref_env_sorted_entries(p)
+    let fn_cache: Vec<u8> = Vec.with_capacity(p.functions.len())
+    let fi: u64 = 0
+    while fi < p.functions.len() {
+        fn_cache.push(0u8)
+        fi += 1
+    }
+    let ei: u64 = 0
+    while ei < entries.len() {
+        let start = match entries.get_cloned(ei) {
+            .Some(v) => v
+            .None => 0
         }
-        fn_idx += 1
+        let end = if ei + 1u64 < entries.len() {
+            match entries.get_cloned(ei + 1u64) {
+                .Some(v) => v
+                .None => p.code.len()
+            }
+        } else {
+            p.code.len()
+        }
+        if start < end {
+            compute_ref_env_range(p, start, end, entries, mut flags, mut fn_cache)
+        }
+        ei += 1
     }
     flags
 }
 
+/// Creates a fresh VM handle for a compiled program. Limits are supplied on
+/// the first `step`; string payloads may be interned before that with default
+/// limits.
 pub fn Vm.new(program: Program) -> Vm {
     let bytes: Vec<u8> = Vec.with_capacity(program.strings.len())
     for b in program.strings {
@@ -836,6 +1185,8 @@ pub fn Vm.new(program: Program) -> Vm {
         }
         service_kinds.push(kind)
     }
+    let strings_bytes_cap = program.strings.len().to_u32()
+    let strings_spans_cap = program.string_spans.len().to_u32()
     Vm {
         program: program.clone()
         strings: StrArena { bytes, spans }
@@ -871,6 +1222,10 @@ pub fn Vm.new(program: Program) -> Vm {
         ref_updates_cap: 0
         arrays_elems_cap: 0
         arrays_spans_cap: 0
+        strings_bytes_cap
+        strings_spans_cap
+        objects_entries_cap: 0
+        objects_spans_cap: 0
         ref_env_reuse: compute_ref_env_reuse(program)
         live_fibers: 0
         active_fiber: std.u32.MAX
@@ -919,26 +1274,35 @@ pub fn Vm.intern_str(mut vm: Vm, s: str) -> Result<u32, LimitKind> {
     }
     let old_spans_len = vm.strings.spans.len()
     let new_spans_len = memory_add_cost(old_spans_len, 1u64)?
-    let bytes_plan = vec_len_growth_plan(
-        off,
+    let old_bytes_cap = vm.strings_bytes_cap.to_u64()
+    let old_spans_cap = vm.strings_spans_cap.to_u64()
+    let bytes_plan = vec_growth_plan(
+        old_bytes_cap,
         end,
-        vm.program.strings.len(),
         std.mem.size_of<u8>(),
+        1u64,
     )?
-    let spans_plan = vec_len_growth_plan(
-        old_spans_len,
+    let spans_plan = vec_growth_plan(
+        old_spans_cap,
         new_spans_len,
-        vm.program.string_spans.len(),
         mem_size_of_str_span(),
+        1u64,
     )?
+    if bytes_plan.target > std.u32.MAX.to_u64()
+        || spans_plan.target > std.u32.MAX.to_u64()
+    {
+        return .Err(.Memory)
+    }
     let cost = memory_add_cost(bytes_plan.cost, spans_plan.cost)?
     charge_memory(mut vm, cost)?
-    if bytes_plan.target > off {
+    if bytes_plan.target > old_bytes_cap {
         std.Vec.reserve(mut vm.strings.bytes, bytes_plan.target - off)
     }
-    if spans_plan.target > old_spans_len {
+    if spans_plan.target > old_spans_cap {
         std.Vec.reserve(mut vm.strings.spans, spans_plan.target - old_spans_len)
     }
+    vm.strings_bytes_cap = bytes_plan.target.to_u32()
+    vm.strings_spans_cap = spans_plan.target.to_u32()
     let idx = old_spans_len.to_u32()
     std.Vec.push_str(mut vm.strings.bytes, s)
     vm.strings.spans.push(StrSpan { off: off.to_u32(), len: len.to_u32() })
@@ -1259,16 +1623,21 @@ pub fn Vm.object_new(mut vm: Vm) -> Result<u32, LimitKind> {
     }
     let old_spans_len = vm.objects.spans.len()
     let new_spans_len = memory_add_cost(old_spans_len, 1u64)?
-    let plan = vec_len_growth_plan(
-        old_spans_len,
+    let old_spans_cap = vm.objects_spans_cap.to_u64()
+    let plan = vec_growth_plan(
+        old_spans_cap,
         new_spans_len,
-        0u64,
         mem_size_of_span_range(),
+        1u64,
     )?
+    if plan.target > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
     charge_memory(mut vm, plan.cost)?
-    if plan.target > old_spans_len {
+    if plan.target > old_spans_cap {
         std.Vec.reserve(mut vm.objects.spans, plan.target - old_spans_len)
     }
+    vm.objects_spans_cap = plan.target.to_u32()
     let idx = old_spans_len.to_u32()
     vm.objects.spans.push(SpanRange { off: off.to_u32(), len: 0 })
     .Ok(idx)
@@ -1376,16 +1745,21 @@ pub fn Vm.object_set_checked(mut vm: Vm, idx: u32, key: u32, value: Value) -> Re
     if new_entries_len > std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
-    let plan = vec_len_growth_plan(
-        old_entries_len,
+    let old_entries_cap = vm.objects_entries_cap.to_u64()
+    let plan = vec_growth_plan(
+        old_entries_cap,
         new_entries_len,
-        0u64,
         mem_size_of_obj_entry(),
+        1u64,
     )?
+    if plan.target > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
     charge_memory(mut vm, plan.cost)?
-    if plan.target > old_entries_len {
+    if plan.target > old_entries_cap {
         std.Vec.reserve(mut vm.objects.entries, plan.target - old_entries_len)
     }
+    vm.objects_entries_cap = plan.target.to_u32()
     if !contig {
         let i: u64 = 0
         while i < sp.len.to_u64() {
@@ -2368,6 +2742,23 @@ priv fn decode_schema_input(
     .Ok(SchemaDecodeInput { slots, decoded })
 }
 
+/// Removes any partially built decode output after a mid-build failure. Arena
+/// lengths are truncated back to their pre-decode snapshot while the tracked
+/// `*_cap` high-water marks keep the already-charged capacity, so a later
+/// allocation within that capacity is charged zero.
+priv fn rollback_schema_decode(
+    mut vm: Vm,
+    strings_bytes: u64,
+    strings_spans: u64,
+    objects_entries: u64,
+    objects_spans: u64,
+) {
+    vm.strings.bytes.truncate(strings_bytes)
+    vm.strings.spans.truncate(strings_spans)
+    vm.objects.entries.truncate(objects_entries)
+    vm.objects.spans.truncate(objects_spans)
+}
+
 priv fn eval_schema_decode(
     mut vm: Vm,
     input_val: Value,
@@ -2393,59 +2784,10 @@ priv fn eval_schema_decode(
         .Ok(p) => p
         .Err(msg) => return .Err(OpFail.Type { message: msg })
     }
-    let total: u64 = 8
-    let n: u64 = 0
-    let j: u64 = 0
-    while j < parsed.slots.len() {
-        let slot = match parsed.slots.get_cloned(j) {
-            .Some(v) => v
-            .None => std.u32.MAX
-        }
-        if slot != std.u32.MAX {
-            let spec = match specs.get_cloned(j) {
-                .Some(s) => s
-                .None => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
-            }
-            let df = match parsed.decoded.get_cloned(slot.to_u64()) {
-                .Some(d) => d
-                .None => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
-            }
-            let key_cost = match try { spec.name.len().checked_add(8u64)? } {
-                .Ok(v) => v
-                .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-            }
-            let val_cost: u64 = if df.kind == 4 {
-                match try { df.s.len().checked_add(8u64)? } {
-                    .Ok(v) => v
-                    .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-                }
-            } else {
-                0
-            }
-            let entry_cost = match try { key_cost.checked_add(val_cost)? } {
-                .Ok(v) => v
-                .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-            }
-            let entry_cost = match try { entry_cost.checked_add(20u64)? } {
-                .Ok(v) => v
-                .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-            }
-            total = match try { total.checked_add(entry_cost)? } {
-                .Ok(v) => v
-                .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-            }
-            n += 1
-        }
-        j += 1
-    }
-    let _ = n
-    let next_mem = match try { vm.memory_bytes.checked_add(total)? } {
-        .Ok(v) => v
-        .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-    }
-    if next_mem > vm.limits.max_memory_bytes {
-        return .Err(OpFail.Limit { kind: .Memory })
-    }
+    let old_strings_bytes = vm.strings.bytes.len()
+    let old_strings_spans = vm.strings.spans.len()
+    let old_objects_entries = vm.objects.entries.len()
+    let old_objects_spans = vm.objects.spans.len()
     let obj_idx = match vm.object_new() {
         .Ok(i) => i
         .Err(kind) => return .Err(OpFail.Limit { kind })
@@ -2459,15 +2801,42 @@ priv fn eval_schema_decode(
         if slot != std.u32.MAX {
             let spec = match specs.get_cloned(build_i) {
                 .Some(s) => s
-                .None => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
+                .None => {
+                    rollback_schema_decode(
+                        mut vm,
+                        old_strings_bytes,
+                        old_strings_spans,
+                        old_objects_entries,
+                        old_objects_spans,
+                    )
+                    return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
+                }
             }
             let df = match parsed.decoded.get_cloned(slot.to_u64()) {
                 .Some(d) => d
-                .None => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
+                .None => {
+                    rollback_schema_decode(
+                        mut vm,
+                        old_strings_bytes,
+                        old_strings_spans,
+                        old_objects_entries,
+                        old_objects_spans,
+                    )
+                    return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
+                }
             }
             let key_idx = match vm.intern_str(spec.name) {
                 .Ok(i) => i
-                .Err(kind) => return .Err(OpFail.Limit { kind })
+                .Err(kind) => {
+                    rollback_schema_decode(
+                        mut vm,
+                        old_strings_bytes,
+                        old_strings_spans,
+                        old_objects_entries,
+                        old_objects_spans,
+                    )
+                    return .Err(OpFail.Limit { kind })
+                }
             }
             let value: Value = if df.kind == 1 {
                 Value.Bool { value: df.b }
@@ -2478,7 +2847,16 @@ priv fn eval_schema_decode(
             } else if df.kind == 4 {
                 let sidx = match vm.intern_str(df.s) {
                     .Ok(i) => i
-                    .Err(kind) => return .Err(OpFail.Limit { kind })
+                    .Err(kind) => {
+                        rollback_schema_decode(
+                            mut vm,
+                            old_strings_bytes,
+                            old_strings_spans,
+                            old_objects_entries,
+                            old_objects_spans,
+                        )
+                        return .Err(OpFail.Limit { kind })
+                    }
                 }
                 Value.Str { idx: sidx }
             } else {
@@ -2486,7 +2864,16 @@ priv fn eval_schema_decode(
             }
             match vm.object_set_checked(obj_idx, key_idx, value) {
                 .Ok(_) => {}
-                .Err(kind) => return .Err(OpFail.Limit { kind })
+                .Err(kind) => {
+                    rollback_schema_decode(
+                        mut vm,
+                        old_strings_bytes,
+                        old_strings_spans,
+                        old_objects_entries,
+                        old_objects_spans,
+                    )
+                    return .Err(OpFail.Limit { kind })
+                }
             }
         }
         build_i += 1
@@ -2516,28 +2903,37 @@ priv fn make_runtime_error(mut vm: Vm, message: str) -> Result<Value, LimitKind>
     let new_spans_len = memory_add_cost(old_spans_len, 1u64)?
     let old_err_len = vm.errors.entries.len()
     let new_err_len = memory_add_cost(old_err_len, 1u64)?
-    let bytes_plan = vec_len_growth_plan(
-        off,
+    let old_bytes_cap = vm.strings_bytes_cap.to_u64()
+    let old_spans_cap = vm.strings_spans_cap.to_u64()
+    let bytes_plan = vec_growth_plan(
+        old_bytes_cap,
         end,
-        vm.program.strings.len(),
         std.mem.size_of<u8>(),
+        1u64,
     )?
-    let spans_plan = vec_len_growth_plan(
-        old_spans_len,
+    let spans_plan = vec_growth_plan(
+        old_spans_cap,
         new_spans_len,
-        vm.program.string_spans.len(),
         mem_size_of_str_span(),
+        1u64,
     )?
+    if bytes_plan.target > std.u32.MAX.to_u64()
+        || spans_plan.target > std.u32.MAX.to_u64()
+    {
+        return .Err(.Memory)
+    }
     let err_plan = vec_len_growth_plan(old_err_len, new_err_len, 0u64, mem_size_of_value())?
     let a = memory_add_cost(bytes_plan.cost, spans_plan.cost)?
     let cost = memory_add_cost(a, err_plan.cost)?
     charge_memory(mut vm, cost)?
-    if bytes_plan.target > off {
+    if bytes_plan.target > old_bytes_cap {
         std.Vec.reserve(mut vm.strings.bytes, bytes_plan.target - off)
     }
-    if spans_plan.target > old_spans_len {
+    if spans_plan.target > old_spans_cap {
         std.Vec.reserve(mut vm.strings.spans, spans_plan.target - old_spans_len)
     }
+    vm.strings_bytes_cap = bytes_plan.target.to_u32()
+    vm.strings_spans_cap = spans_plan.target.to_u32()
     if err_plan.target > old_err_len {
         std.Vec.reserve(mut vm.errors.entries, err_plan.target - old_err_len)
     }
@@ -3834,6 +4230,10 @@ priv fn interrupt_fiber(mut vm: Vm, root_idx: u32) -> Result<(), LimitKind> {
             }
         }
         if idx == vm.active_fiber {
+            // `Vec.clear` keeps the backing block (it truncates to zero), and
+            // the paired `*_cap` fields mirror that charged capacity. Keep the
+            // caps as-is: zeroing them while the block is still retained would
+            // charge the same capacity a second time on the next growth.
             vm.regs.clear()
             vm.frames.clear()
             vm.handlers.clear()
@@ -3852,6 +4252,8 @@ priv fn interrupt_fiber(mut vm: Vm, root_idx: u32) -> Result<(), LimitKind> {
             fview[i].pending_args = Value.Unit
             fview[i].resume_failure = .None
             fview[i].pending_error = .None
+            // The fiber's own cleared stacks also keep their blocks, so its
+            // *_cap fields stay matched to the retained capacity.
             fview[i].regs.clear()
             fview[i].frames.clear()
             fview[i].handlers.clear()
@@ -3998,6 +4400,9 @@ priv fn fiber_load_active(mut vm: Vm, idx: u32) {
 }
 
 priv fn discard_active_state(mut vm: Vm) {
+    // Cleared vectors retain their backing blocks, so their `*_cap` high-water
+    // marks must stay matched to that retained capacity (zeroing them would
+    // double-charge the same block when the stack grows again).
     vm.regs.clear()
     vm.frames.clear()
     vm.handlers.clear()
