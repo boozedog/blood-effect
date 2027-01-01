@@ -66,6 +66,8 @@ jobs:
         run: node js/fuzz.mjs --seed 1 --iters 500
       - name: Run differential fixture suite
         run: node js/diff-effect4.mjs --blood-only
+      - name: Run codemode eval suite
+        run: node js/eval-codemode.mjs --offline
       - name: Install pinned upstream Effect 4.2.2
         run: |
           mkdir -p "$RUNNER_TEMP/effect4-diff"
