@@ -363,7 +363,11 @@ priv fn fuzz_any_op(index: u64) -> Op {
         8u64 => .Fail
         9u64 => .PushHandler
         10u64 => .PopHandler
-        _ => .Halt
+        11u64 => .Halt
+        12u64 => .MoveLdConst
+        13u64 => .LdConstMove
+        14u64 => .MoveMove
+        _ => .ArrPush2
     }
 }
 
@@ -439,12 +443,57 @@ priv fn fuzz_coarse_mutate(mut p: Program, mut rng: std.rand.Rng) {
         _ => {
             if !p.code.is_empty() {
                 let pc = rng.below(p.code.len())
-                let op = fuzz_any_op(rng.below(12u64))
+                let op = fuzz_any_op(rng.below(16u64))
                 let view = std.Vec.view_of_mut(mut p.code)
                 view[pc].op = op
             }
         }
     }
+}
+
+priv fn fused_probe_program() -> Program {
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 7 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .MoveLdConst, a: 0, b: 1, c: 2, imm: 0 })
+    code.push(Inst { op: .LdConstMove, a: 0, b: 1, c: 2, imm: 0 })
+    code.push(Inst { op: .MoveMove, a: 0, b: 1, c: 2, imm: 1 })
+    code.push(Inst { op: .ArrPush2, a: 0, b: 1, c: 2, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code: code
+    }
+}
+
+test "verify_program validates fused superinstruction operands" {
+    match verify_program(fused_probe_program()) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let bad_const = fused_probe_program()
+    set_inst(mut bad_const, 0u64, Inst { op: .MoveLdConst, a: 0, b: 0, c: 0, imm: 1 })
+    assert_invalid_program(bad_const)
+    let bad_const2 = fused_probe_program()
+    set_inst(mut bad_const2, 1u64, Inst { op: .LdConstMove, a: 0, b: 0, c: 0, imm: 1 })
+    assert_invalid_program(bad_const2)
+    let bad_src = fused_probe_program()
+    set_inst(mut bad_src, 2u64, Inst { op: .MoveMove, a: 0, b: 0, c: 0, imm: 3 })
+    assert_invalid_program(bad_src)
+    let bad_src_u16 = fused_probe_program()
+    set_inst(mut bad_src_u16, 2u64, Inst { op: .MoveMove, a: 0, b: 0, c: 0, imm: 65536 })
+    assert_invalid_program(bad_src_u16)
+    let bad_push = fused_probe_program()
+    set_inst(mut bad_push, 3u64, Inst { op: .ArrPush2, a: 0, b: 0, c: 3, imm: 0 })
+    assert_invalid_program(bad_push)
 }
 
 test "verify_program accepts the fuzz base program" {
