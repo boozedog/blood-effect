@@ -1566,37 +1566,44 @@ priv fn execute_compile(mut out: std.bytes.Bytes, move req: CompileRequest) {
     }
 }
 
-priv fn execute_run_need_tools(
-    mut out: std.bytes.Bytes,
-    move vm: Vm,
-    move batch: Vec<ToolRequest>,
-    move logs: Vec<str>,
-) {
-    match std.hot.try_box_new<Vm>(move vm) {
-        .Ok(handle) => {
-            let status = VmStatus.NeedTools { batch, logs }
-            let staged = std.hot.try_with_box_mut<Vm, (Vec<u8>, bool)>(
-                handle,
-                |mut vm: Vm| -> (Vec<u8>, bool) {
-                    let buf = std.bytes.Bytes.new()
-                    let ok = write_status_with_handle(mut buf, mut vm, status, handle)
-                    (buf.into_vec(), ok)
-                },
-            )
-            match staged {
-                .Some(entry) => {
-                    let (bytes, ok) = entry
-                    if !ok {
-                        let _ = std.hot.try_box_drop<Vm>(handle)
-                    }
-                    out.push_bytes(bytes.view_of())
-                }
-                .None => {
-                    let _ = std.hot.try_box_drop<Vm>(handle)
-                    write_rejected(mut out, bad_handle_diagnostic())
-                }
-            }
+priv fn compile_run_vm(move req: CompileRequest) -> Result<Vm, Diagnostic> {
+    match compile_m1_source(req.source, req.services, req.tools) {
+        .Ok(p) => .Ok(Vm.new_verified(move p))
+        .Err(d) => .Err(d)
+    }
+}
+
+priv fn run_boxed_step(
+    mut buf: std.bytes.Bytes,
+    mut vm: Vm,
+    limits: Limits,
+    handle: u64,
+) -> bool {
+    let status = vm.step(limits)
+    match status {
+        .NeedTools { batch, logs } => write_status_with_handle(
+            mut buf,
+            mut vm,
+            VmStatus.NeedTools { batch, logs },
+            handle,
+        )
+        other => {
+            write_status(mut buf, mut vm, other)
+            false
         }
+    }
+}
+
+priv fn execute_run(mut out: std.bytes.Bytes, move req: CompileRequest, limits: Limits) {
+    let vm = match compile_run_vm(move req) {
+        .Ok(v) => v
+        .Err(d) => {
+            write_compile_error(mut out, d)
+            return
+        }
+    }
+    let handle = match std.hot.try_box_new<Vm>(move vm) {
+        .Ok(h) => h,
         .Err(_) => {
             write_compile_error(
                 mut out,
@@ -1607,25 +1614,29 @@ priv fn execute_run_need_tools(
                     zero_span(),
                 ),
             )
-        }
-    }
-}
-
-priv fn execute_run(mut out: std.bytes.Bytes, move req: CompileRequest, limits: Limits) {
-    let program = match compile_m1_source(req.source, req.services, req.tools) {
-        .Ok(p) => p
-        .Err(d) => {
-            write_compile_error(mut out, d)
             return
         }
     }
-    let vm = Vm.new_verified(move program)
-    let status = vm.step(limits)
-    match status {
-        .NeedTools { batch, logs } => {
-            execute_run_need_tools(mut out, move vm, move batch, move logs)
+    let staged = std.hot.try_with_box_mut<Vm, (Vec<u8>, bool)>(
+        handle,
+        |mut vm: Vm| -> (Vec<u8>, bool) {
+            let buf = std.bytes.Bytes.new()
+            let keep = run_boxed_step(mut buf, mut vm, limits, handle)
+            (buf.into_vec(), keep)
+        },
+    )
+    match staged {
+        .Some(entry) => {
+            let (bytes, keep) = entry
+            if !keep {
+                let _ = std.hot.try_box_drop<Vm>(handle)
+            }
+            out.push_bytes(bytes.view_of())
         }
-        other => write_status(mut out, mut vm, other)
+        .None => {
+            let _ = std.hot.try_box_drop<Vm>(handle)
+            write_rejected(mut out, bad_handle_diagnostic())
+        }
     }
 }
 
