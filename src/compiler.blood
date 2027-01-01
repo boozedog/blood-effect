@@ -55,6 +55,53 @@ priv fn Compiler.emit(mut c: Compiler, inst: Inst) -> u32 {
     pc
 }
 
+@inline(never)
+priv fn Compiler.emit_a(mut c: Compiler, op: Op, a: u16) {
+    let _ = c.emit(Inst { op, a, b: 0, c: 0, imm: 0 })
+}
+
+@inline(never)
+priv fn Compiler.emit_abc(mut c: Compiler, op: Op, a: u16, b: u16, third: u16) {
+    let _ = c.emit(Inst { op, a, b, c: third, imm: 0 })
+}
+
+@inline(never)
+priv fn Compiler.emit_abc_imm(
+    mut c: Compiler,
+    op: Op,
+    a: u16,
+    b: u16,
+    third: u16,
+    imm: u32,
+) {
+    let _ = c.emit(Inst { op, a, b, c: third, imm })
+}
+
+@inline(never)
+priv fn Compiler.emit_jmp(mut c: Compiler, target: u32) -> u32 {
+    c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: target })
+}
+
+@inline(never)
+priv fn Compiler.emit_jmp_if_false(mut c: Compiler, reg: u16) -> u32 {
+    c.emit(Inst { op: .JmpIfFalse, a: reg, b: 0, c: 0, imm: 0 })
+}
+
+@inline(never)
+priv fn Compiler.emit_jmp_if_true(mut c: Compiler, reg: u16) -> u32 {
+    c.emit(Inst { op: .JmpIfTrue, a: reg, b: 0, c: 0, imm: 0 })
+}
+
+@inline(never)
+priv fn Compiler.emit_push_handler(mut c: Compiler) -> u32 {
+    c.emit(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 0 })
+}
+
+@inline(never)
+priv fn Compiler.push_binding(mut c: Compiler, name_idx: u32, reg: u16, mutable: bool) {
+    c.locals.push(Binding { name_idx, reg, mutable })
+}
+
 priv fn Compiler.enter_depth(mut c: Compiler) -> Result<(), Diagnostic> {
     if c.depth >= 64 {
         return .Err(diag(
@@ -68,12 +115,14 @@ priv fn Compiler.enter_depth(mut c: Compiler) -> Result<(), Diagnostic> {
     .Ok(())
 }
 
+@inline(never)
 priv fn Compiler.leave_depth(mut c: Compiler) {
     if c.depth > 0 {
         c.depth -= 1
     }
 }
 
+@inline(never)
 priv fn Compiler.alloc_reg(mut c: Compiler) -> Result<u16, Diagnostic> {
     if c.next_reg >= std.u16.MAX {
         return .Err(diag(
@@ -91,6 +140,7 @@ priv fn Compiler.alloc_reg(mut c: Compiler) -> Result<u16, Diagnostic> {
     .Ok(r)
 }
 
+@inline(never)
 priv fn Compiler.alloc_regs(mut c: Compiler, count: u16) -> Result<u16, Diagnostic> {
     let base = c.next_reg
     let i: u16 = 0
@@ -101,6 +151,7 @@ priv fn Compiler.alloc_regs(mut c: Compiler, count: u16) -> Result<u16, Diagnost
     .Ok(base)
 }
 
+@inline(never)
 priv fn Compiler.patch_imm(mut c: Compiler, pc: u32, imm: u32) {
     let idx = pc.to_u64()
     if idx < c.code.len() {
@@ -109,6 +160,7 @@ priv fn Compiler.patch_imm(mut c: Compiler, pc: u32, imm: u32) {
     }
 }
 
+@inline(never)
 priv fn Compiler.push_handler_depth(mut c: Compiler) {
     c.handler_depth += 1
     if c.handler_depth > c.max_handler_depth {
@@ -116,6 +168,7 @@ priv fn Compiler.push_handler_depth(mut c: Compiler) {
     }
 }
 
+@inline(never)
 priv fn Compiler.pop_handler_depth(mut c: Compiler) {
     if c.handler_depth > 0 {
         c.handler_depth -= 1
@@ -159,11 +212,12 @@ priv fn Compiler.finish_return_scope(mut c: Compiler, end_pc: u32) {
     c.return_regs.truncate(n - 1)
 }
 
+@inline(never)
 priv fn Compiler.emit_return(mut c: Compiler, value_reg: u16) -> Result<(), Diagnostic> {
     match c.current_return_reg() {
         .Some(dst) => {
-            let _ = c.emit(Inst { op: .Move, a: dst, b: value_reg, c: 0, imm: 0 })
-            let jpc = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 0 })
+            c.emit_abc(.Move, dst, value_reg, 0)
+            let jpc = c.emit_jmp(0)
             c.return_jumps.push(jpc)
             .Ok(())
         }
@@ -176,6 +230,7 @@ priv fn Compiler.emit_return(mut c: Compiler, value_reg: u16) -> Result<(), Diag
     }
 }
 
+@inline(never)
 priv fn Compiler.intern_string(mut c: Compiler, s: str) -> u32 {
     let i: u64 = 0
     while i < c.strings.len() {
@@ -206,6 +261,7 @@ priv fn const_equal(a: Value, b: Value) -> bool {
     }
 }
 
+@inline(never)
 priv fn Compiler.intern_const(mut c: Compiler, v: Value) -> u32 {
     let i: u64 = 0
     while i < c.const_pool.len() {
@@ -224,6 +280,7 @@ priv fn Compiler.intern_const(mut c: Compiler, v: Value) -> u32 {
     idx
 }
 
+@inline(never)
 priv fn Compiler.load_const(mut c: Compiler, v: Value) -> Result<u16, Diagnostic> {
     let imm = c.intern_const(v)
     let dst = c.alloc_reg()?
@@ -231,11 +288,13 @@ priv fn Compiler.load_const(mut c: Compiler, v: Value) -> Result<u16, Diagnostic
     .Ok(dst)
 }
 
+@inline(never)
 priv fn Compiler.load_string(mut c: Compiler, s: str) -> Result<u16, Diagnostic> {
     let idx = c.intern_string(s)
     c.load_const(Value.Str { idx })
 }
 
+@inline(never)
 priv fn find_binding(c: Compiler, name_idx: u32) -> Option<Binding> {
     let found = Option<Binding>.None
     for b in c.locals {
@@ -246,6 +305,7 @@ priv fn find_binding(c: Compiler, name_idx: u32) -> Option<Binding> {
     found
 }
 
+@inline(never)
 priv fn ast_string(ast: ProgramAst, idx: u32) -> str {
     match ast.strings.get_cloned(idx.to_u64()) {
         .Some(s) => s
@@ -289,6 +349,7 @@ priv fn push_json_escaped_str(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
 }
 
+@inline(never)
 priv fn schema_primitive_str(kind: SchemaKind) -> Option<str> {
     match kind {
         .Str => .Some("string")
@@ -299,6 +360,7 @@ priv fn schema_primitive_str(kind: SchemaKind) -> Option<str> {
     }
 }
 
+@inline(never)
 priv fn schema_field_type(ast: ProgramAst, node_idx: u32) -> Result<(str, bool), Diagnostic> {
     let node = match ast.schemas.get_cloned(node_idx.to_u64()) {
         .Some(n) => n
@@ -427,6 +489,7 @@ priv fn schema_descriptor(ast: ProgramAst, node_idx: u32) -> Result<str, Diagnos
     }
 }
 
+@inline(never)
 priv fn find_service(ast: ProgramAst, name: str, span: Span) -> Result<u32, Diagnostic> {
     let i: u32 = 0
     for s in ast.services {
@@ -443,6 +506,7 @@ priv fn find_service(ast: ProgramAst, name: str, span: Span) -> Result<u32, Diag
     ))
 }
 
+@inline(never)
 priv fn vec_has_u32(xs: Vec<u32>, needle: u32) -> bool {
     let i: u64 = 0
     while i < xs.len() {
@@ -459,12 +523,14 @@ priv fn vec_has_u32(xs: Vec<u32>, needle: u32) -> bool {
     false
 }
 
+@inline(never)
 priv fn add_unique_u32(mut xs: Vec<u32>, v: u32) {
     if !vec_has_u32(xs, v) {
         xs.push(v)
     }
 }
 
+@inline(never)
 priv fn scan_depth_diag() -> Diagnostic {
     diag(
         .Syntax,
@@ -474,6 +540,7 @@ priv fn scan_depth_diag() -> Diagnostic {
     )
 }
 
+@inline(never)
 priv fn scan_expr_refs(
     ast: ProgramAst,
     expr_idx: u32,
@@ -617,11 +684,7 @@ priv fn scan_stmt_refs(
         .None => return .Ok(())
     }
     match stmt.kind {
-        .ConstDecl { name_idx, expr } => {
-            add_unique_u32(mut declared, name_idx)
-            scan_expr_refs(ast, expr, mut used, mut declared, depth + 1)?
-        }
-        .LetDecl { name_idx, expr } => {
+        .ConstDecl { name_idx, expr } | .LetDecl { name_idx, expr } => {
             add_unique_u32(mut declared, name_idx)
             scan_expr_refs(ast, expr, mut used, mut declared, depth + 1)?
         }
@@ -644,11 +707,7 @@ priv fn scan_stmt_refs(
             add_unique_u32(mut declared, name_idx)
             scan_range_refs(ast, body_start, body_len, mut used, mut declared, depth + 1)?
         }
-        .ConstDeclYield { name_idx, effect } => {
-            add_unique_u32(mut declared, name_idx)
-            scan_effect_refs(ast, effect, mut used, mut declared, depth + 1)?
-        }
-        .LetDeclYield { name_idx, effect } => {
+        .ConstDeclYield { name_idx, effect } | .LetDeclYield { name_idx, effect } => {
             add_unique_u32(mut declared, name_idx)
             scan_effect_refs(ast, effect, mut used, mut declared, depth + 1)?
         }
@@ -665,6 +724,7 @@ priv fn scan_stmt_refs(
     .Ok(())
 }
 
+@inline(never)
 priv fn scan_range_refs(
     ast: ProgramAst,
     start: u32,
@@ -681,6 +741,7 @@ priv fn scan_range_refs(
     .Ok(())
 }
 
+@inline(never)
 priv fn scan_callback_refs(
     ast: ProgramAst,
     cb_idx: u32,
@@ -713,6 +774,7 @@ priv fn scan_callback_refs(
     .Ok(())
 }
 
+@inline(never)
 priv fn scan_effect_refs(
     ast: ProgramAst,
     effect_idx: u32,
@@ -804,6 +866,7 @@ priv fn scan_effect_refs(
     .Ok(())
 }
 
+@inline(never)
 priv fn collect_captures_from_used(
     c: Compiler,
     ast: ProgramAst,
@@ -853,6 +916,7 @@ priv fn collect_captures_from_used(
     .Ok(caps)
 }
 
+@inline(never)
 priv fn collect_captures(
     c: Compiler,
     ast: ProgramAst,
@@ -864,6 +928,7 @@ priv fn collect_captures(
     collect_captures_from_used(c, ast, used, declared)
 }
 
+@inline(never)
 priv fn collect_effect_captures(
     c: Compiler,
     ast: ProgramAst,
@@ -875,6 +940,7 @@ priv fn collect_effect_captures(
     collect_captures_from_used(c, ast, used, declared)
 }
 
+@inline(never)
 priv fn parse_int_literal(text: str) -> Option<i64> {
     let acc: i64 = 0
     let i: u64 = 0
@@ -899,6 +965,53 @@ priv fn parse_int_literal(text: str) -> Option<i64> {
         i += 1
     }
     .Some(acc)
+}
+
+@inline(never)
+priv fn compile_unary_op(
+    mut c: Compiler,
+    ast: ProgramAst,
+    operand: u32,
+    opcode: Op,
+) -> Result<u16, Diagnostic> {
+    let src = compile_expr(mut c, ast, operand)?
+    let dst = c.alloc_reg()?
+    c.emit_abc(opcode, dst, src, 0)
+    .Ok(dst)
+}
+
+@inline(never)
+priv fn compile_binary_op(
+    mut c: Compiler,
+    ast: ProgramAst,
+    lhs: u32,
+    rhs: u32,
+    opcode: Op,
+) -> Result<u16, Diagnostic> {
+    let lhs_reg = compile_expr(mut c, ast, lhs)?
+    let rhs_reg = compile_expr(mut c, ast, rhs)?
+    let dst = c.alloc_reg()?
+    c.emit_abc(opcode, dst, lhs_reg, rhs_reg)
+    .Ok(dst)
+}
+
+@inline(never)
+priv fn compile_short_circuit(
+    mut c: Compiler,
+    ast: ProgramAst,
+    lhs: u32,
+    rhs: u32,
+    jump_op: Op,
+) -> Result<u16, Diagnostic> {
+    let lhs_reg = compile_expr(mut c, ast, lhs)?
+    let result_reg = c.alloc_reg()?
+    c.emit_abc(.Move, result_reg, lhs_reg, 0)
+    let jump_pc = c.emit(Inst { op: jump_op, a: result_reg, b: 0, c: 0, imm: 0 })
+    let rhs_reg = compile_expr(mut c, ast, rhs)?
+    c.emit_abc(.Move, result_reg, rhs_reg, 0)
+    let end_pc = c.code.len().to_u32()
+    c.patch_imm(jump_pc, end_pc)
+    .Ok(result_reg)
 }
 
 priv fn compile_expr(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<u16, Diagnostic> {
@@ -988,13 +1101,13 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
                     } else {
                         let empty = c.load_string("")?
                         let dst = c.alloc_reg()?
-                        let _ = c.emit(Inst { op: .StrConcat, a: dst, b: empty, c: part_reg, imm: 0 })
+                        c.emit_abc(.StrConcat, dst, empty, part_reg)
                         result = dst
                         has_result = true
                     }
                 } else {
                     let dst = c.alloc_reg()?
-                    let _ = c.emit(Inst { op: .StrConcat, a: dst, b: result, c: part_reg, imm: 0 })
+                    c.emit_abc(.StrConcat, dst, result, part_reg)
                     result = dst
                 }
                 i += 1
@@ -1020,38 +1133,16 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
             }
         }
         .Unary { op, operand } => {
-            let src = compile_expr(mut c, ast, operand)?
-            let dst = c.alloc_reg()?
             let opcode: Op = if op == UnOp.Neg { .Neg } else { .Not }
-            let _ = c.emit(Inst { op: opcode, a: dst, b: src, c: 0, imm: 0 })
-            .Ok(dst)
+            compile_unary_op(mut c, ast, operand, opcode)
         }
         .Binary { op, lhs, rhs } => {
             if op == BinOp.And {
-                let lhs_reg = compile_expr(mut c, ast, lhs)?
-                let result_reg = c.alloc_reg()?
-                let _ = c.emit(Inst { op: .Move, a: result_reg, b: lhs_reg, c: 0, imm: 0 })
-                let jump_pc = c.emit(Inst { op: .JmpIfFalse, a: result_reg, b: 0, c: 0, imm: 0 })
-                let rhs_reg = compile_expr(mut c, ast, rhs)?
-                let _ = c.emit(Inst { op: .Move, a: result_reg, b: rhs_reg, c: 0, imm: 0 })
-                let end_pc = c.code.len().to_u32()
-                c.patch_imm(jump_pc, end_pc)
-                return .Ok(result_reg)
+                return compile_short_circuit(mut c, ast, lhs, rhs, .JmpIfFalse)
             }
             if op == BinOp.Or {
-                let lhs_reg = compile_expr(mut c, ast, lhs)?
-                let result_reg = c.alloc_reg()?
-                let _ = c.emit(Inst { op: .Move, a: result_reg, b: lhs_reg, c: 0, imm: 0 })
-                let jump_pc = c.emit(Inst { op: .JmpIfTrue, a: result_reg, b: 0, c: 0, imm: 0 })
-                let rhs_reg = compile_expr(mut c, ast, rhs)?
-                let _ = c.emit(Inst { op: .Move, a: result_reg, b: rhs_reg, c: 0, imm: 0 })
-                let end_pc = c.code.len().to_u32()
-                c.patch_imm(jump_pc, end_pc)
-                return .Ok(result_reg)
+                return compile_short_circuit(mut c, ast, lhs, rhs, .JmpIfTrue)
             }
-            let lhs_reg = compile_expr(mut c, ast, lhs)?
-            let rhs_reg = compile_expr(mut c, ast, rhs)?
-            let dst = c.alloc_reg()?
             let opcode: Op = match op {
                 BinOp.Add => .Add
                 BinOp.Sub => .Sub
@@ -1067,8 +1158,7 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
                 BinOp.And => .Add
                 BinOp.Or => .Add
             }
-            let _ = c.emit(Inst { op: opcode, a: dst, b: lhs_reg, c: rhs_reg, imm: 0 })
-            .Ok(dst)
+            compile_binary_op(mut c, ast, lhs, rhs, opcode)
         }
         .ArrayLit { start, len } => {
             if len > std.u16.MAX.to_u64() {
@@ -1095,20 +1185,14 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
                     }
                 }
                 let r = compile_expr(mut c, ast, item_idx)?
-                let _ = c.emit(Inst { op: .Move, a: arg_base + i.to_u16(), b: r, c: 0, imm: 0 })
+                c.emit_abc(.Move, arg_base + i.to_u16(), r, 0)
                 i += 1
             }
             let arr_reg = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .ArrNew, a: arr_reg, b: 0, c: 0, imm: 0 })
+            c.emit_a(.ArrNew, arr_reg)
             let j: u64 = 0
             while j < len.to_u64() {
-                let _ = c.emit(Inst {
-                    op: .ArrPush
-                    a: arr_reg
-                    b: arg_base + j.to_u16()
-                    c: 0
-                    imm: 0
-                })
+                c.emit_abc(.ArrPush, arr_reg, arg_base + j.to_u16(), 0)
                 j += 1
             }
             .Ok(arr_reg)
@@ -1140,22 +1224,16 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
                 }
                 let key_text = ast_string(ast, entry.key_idx)
                 let key_reg = c.load_string(key_text)?
-                let _ = c.emit(Inst { op: .Move, a: key_base + i.to_u16(), b: key_reg, c: 0, imm: 0 })
+                c.emit_abc(.Move, key_base + i.to_u16(), key_reg, 0)
                 let val_reg = compile_expr(mut c, ast, entry.value)?
-                let _ = c.emit(Inst { op: .Move, a: val_base + i.to_u16(), b: val_reg, c: 0, imm: 0 })
+                c.emit_abc(.Move, val_base + i.to_u16(), val_reg, 0)
                 i += 1
             }
             let obj_reg = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .ObjNew, a: obj_reg, b: 0, c: 0, imm: 0 })
+            c.emit_a(.ObjNew, obj_reg)
             let j: u64 = 0
             while j < len.to_u64() {
-                let _ = c.emit(Inst {
-                    op: .ObjSet
-                    a: obj_reg
-                    b: key_base + j.to_u16()
-                    c: val_base + j.to_u16()
-                    imm: 0
-                })
+                c.emit_abc(.ObjSet, obj_reg, key_base + j.to_u16(), val_base + j.to_u16())
                 j += 1
             }
             .Ok(obj_reg)
@@ -1165,30 +1243,18 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
             let key = ast_string(ast, name_idx)
             let key_reg = c.load_string(key)?
             let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .ObjGet, a: dst, b: base_reg, c: key_reg, imm: 0 })
+            c.emit_abc(.ObjGet, dst, base_reg, key_reg)
             .Ok(dst)
         }
-        .Index { base, index } => {
-            let base_reg = compile_expr(mut c, ast, base)?
-            let index_reg = compile_expr(mut c, ast, index)?
-            let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .ArrGet, a: dst, b: base_reg, c: index_reg, imm: 0 })
-            .Ok(dst)
-        }
-        .Length { base } => {
-            let base_reg = compile_expr(mut c, ast, base)?
-            let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .ArrLen, a: dst, b: base_reg, c: 0, imm: 0 })
-            .Ok(dst)
-        }
-        .ArrMap { base, callback } => {
-            compile_array_callback(mut c, ast, base, callback, .ArrMap)
-        }
-        .ArrFilter { base, callback } => {
-            compile_array_callback(mut c, ast, base, callback, .ArrFilter)
-        }
-        .ArrFind { base, callback } => {
-            compile_array_callback(mut c, ast, base, callback, .ArrFind)
+        .Index { base, index } => compile_binary_op(mut c, ast, base, index, .ArrGet),
+        .Length { base } => compile_unary_op(mut c, ast, base, .ArrLen),
+        .ArrMap { base, callback } | .ArrFilter { base, callback } | .ArrFind { base, callback } => {
+            let opcode: Op = match expr.kind {
+                .ArrMap { .. } => .ArrMap
+                .ArrFilter { .. } => .ArrFilter
+                _ => .ArrFind
+            }
+            compile_array_callback(mut c, ast, base, callback, opcode)
         }
         .ArrSlice { base, args_start, args_len } => {
             if args_len > 2 {
@@ -1234,71 +1300,22 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
             }
             let argc: u16 = if args_len >= 2 { 3 } else { 2 }
             let arg_base = c.alloc_regs(argc)?
-            let _ = c.emit(Inst { op: .Move, a: arg_base, b: base_reg, c: 0, imm: 0 })
-            let _ = c.emit(Inst { op: .Move, a: arg_base + 1, b: start_reg, c: 0, imm: 0 })
+            c.emit_abc(.Move, arg_base, base_reg, 0)
+            c.emit_abc(.Move, arg_base + 1, start_reg, 0)
             if argc == 3 {
-                let _ = c.emit(Inst { op: .Move, a: arg_base + 2, b: end_reg, c: 0, imm: 0 })
+                c.emit_abc(.Move, arg_base + 2, end_reg, 0)
             }
             let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .ArrSlice, a: dst, b: arg_base, c: argc, imm: 0 })
+            c.emit_abc(.ArrSlice, dst, arg_base, argc)
             .Ok(dst)
         }
-        .StrIncludes { base, needle } => {
-            let base_reg = compile_expr(mut c, ast, base)?
-            let needle_reg = compile_expr(mut c, ast, needle)?
-            let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .StrIncludes, a: dst, b: base_reg, c: needle_reg, imm: 0 })
-            .Ok(dst)
-        }
-        .StrTrim { base } => {
-            let base_reg = compile_expr(mut c, ast, base)?
-            let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .StrTrim, a: dst, b: base_reg, c: 0, imm: 0 })
-            .Ok(dst)
-        }
-        .StrSplit { base, sep } => {
-            let base_reg = compile_expr(mut c, ast, base)?
-            let sep_reg = compile_expr(mut c, ast, sep)?
-            let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .StrSplit, a: dst, b: base_reg, c: sep_reg, imm: 0 })
-            .Ok(dst)
-        }
-        .ObjectKeys { base } => {
-            let base_reg = compile_expr(mut c, ast, base)?
-            let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .ObjKeys, a: dst, b: base_reg, c: 0, imm: 0 })
-            .Ok(dst)
-        }
-        .ObjectEntries { base } => {
-            let base_reg = compile_expr(mut c, ast, base)?
-            let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .ObjEntries, a: dst, b: base_reg, c: 0, imm: 0 })
-            .Ok(dst)
-        }
-        .ScheduleRecurs { times } => {
-            let times_reg = compile_expr(mut c, ast, times)?
-            let dst = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .ScheduleRecurs
-                a: dst
-                b: times_reg
-                c: 0
-                imm: 0
-            })
-            .Ok(dst)
-        }
-        .ScheduleSpaced { ms } => {
-            let ms_reg = compile_expr(mut c, ast, ms)?
-            let dst = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .ScheduleSpaced
-                a: dst
-                b: ms_reg
-                c: 0
-                imm: 0
-            })
-            .Ok(dst)
-        }
+        .StrIncludes { base, needle } => compile_binary_op(mut c, ast, base, needle, .StrIncludes),
+        .StrTrim { base } => compile_unary_op(mut c, ast, base, .StrTrim),
+        .StrSplit { base, sep } => compile_binary_op(mut c, ast, base, sep, .StrSplit),
+        .ObjectKeys { base } => compile_unary_op(mut c, ast, base, .ObjKeys),
+        .ObjectEntries { base } => compile_unary_op(mut c, ast, base, .ObjEntries),
+        .ScheduleRecurs { times } => compile_unary_op(mut c, ast, times, .ScheduleRecurs),
+        .ScheduleSpaced { ms } => compile_unary_op(mut c, ast, ms, .ScheduleSpaced),
         .ScheduleExponential { base, cap } => {
             let base_reg = compile_expr(mut c, ast, base)?
             let cap_reg: u16 = if cap == std.u32.MAX {
@@ -1307,13 +1324,7 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
                 compile_expr(mut c, ast, cap)?
             }
             let dst = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .ScheduleExponential
-                a: dst
-                b: base_reg
-                c: cap_reg
-                imm: 0
-            })
+            c.emit_abc(.ScheduleExponential, dst, base_reg, cap_reg)
             .Ok(dst)
         }
         .Schema { .. } => {
@@ -1330,18 +1341,13 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
             let cidx = c.intern_const(Value.Str { idx: sidx })
             let input_reg = compile_expr(mut c, ast, input)?
             let dst = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .SchemaDecode
-                a: dst
-                b: input_reg
-                c: 0
-                imm: cidx
-            })
+            c.emit_abc_imm(.SchemaDecode, dst, input_reg, 0, cidx)
             .Ok(dst)
         }
     }
 }
 
+@inline(never)
 priv fn build_capture_env(
     mut c: Compiler,
     ast: ProgramAst,
@@ -1351,7 +1357,7 @@ priv fn build_capture_env(
         return c.load_const(Value.Unit)
     }
     let env_reg = c.alloc_reg()?
-    let _ = c.emit(Inst { op: .ArrNew, a: env_reg, b: 0, c: 0, imm: 0 })
+    c.emit_a(.ArrNew, env_reg)
     let ci: u64 = 0
     while ci < caps.len() {
         let spec = match caps.get_cloned(ci) {
@@ -1370,10 +1376,80 @@ priv fn build_capture_env(
                 ))
             }
         }
-        let _ = c.emit(Inst { op: .ArrPush, a: env_reg, b: binding.reg, c: 0, imm: 0 })
+        c.emit_abc(.ArrPush, env_reg, binding.reg, 0)
         ci += 1
     }
     .Ok(env_reg)
+}
+
+@inline(never)
+priv fn push_function(mut c: Compiler, param_count: u16) -> u32 {
+    let fn_id = c.functions.len().to_u32()
+    c.functions.push(FuncMeta {
+        entry_pc: 0
+        reg_count: 0
+        param_count
+        max_handler_depth: 0
+    })
+    fn_id
+}
+
+@inline(never)
+priv fn push_lift_task(
+    mut c: Compiler,
+    fn_id: u32,
+    callback_idx: u32,
+    effect_idx: u32,
+    captures: Vec<CaptureSpec>,
+    param_count: u16,
+    is_effect: bool,
+    is_ref_update: bool,
+) {
+    c.lift_tasks.push(LiftTask {
+        fn_id
+        callback_idx
+        effect_idx
+        captures: captures.clone()
+        param_count
+        is_effect
+        is_ref_update
+    })
+}
+
+@inline(never)
+priv fn compile_jobs_await(
+    mut c: Compiler,
+    ast: ProgramAst,
+    e: EffectExpr,
+    jobs_reg: u16,
+) -> Result<u16, Diagnostic> {
+    let conc_reg: u16 = if e.has_concurrency {
+        compile_expr(mut c, ast, e.concurrency_expr)?
+    } else {
+        c.load_const(Value.Int { value: 0 })?
+    }
+    let fibers_reg = c.alloc_reg()?
+    c.emit_abc(.ForkAll, fibers_reg, jobs_reg, conc_reg)
+    let result = c.alloc_reg()?
+    c.emit_abc(.AwaitAll, result, fibers_reg, 0)
+    .Ok(result)
+}
+
+@inline(never)
+priv fn compile_callback_block(
+    mut c: Compiler,
+    ast: ProgramAst,
+    start: u32,
+    len: u32,
+) -> Result<u16, Diagnostic> {
+    let res = c.alloc_reg()?
+    c.push_return(res)
+    compile_block(mut c, ast, start, len)?
+    let unit = c.load_const(Value.Unit)?
+    c.emit_abc(.Move, res, unit, 0)
+    let end_pc = c.code.len().to_u32()
+    c.finish_return_scope(end_pc)
+    .Ok(res)
 }
 
 priv fn compile_array_callback(
@@ -1386,25 +1462,11 @@ priv fn compile_array_callback(
     let base_reg = compile_expr(mut c, ast, base)?
     let caps = collect_captures(c, ast, callback)?
     check_array_callback_captures(ast, callback, caps)?
-    let fn_id = c.functions.len().to_u32()
-    c.functions.push(FuncMeta {
-        entry_pc: 0
-        reg_count: 0
-        param_count: 3
-        max_handler_depth: 0
-    })
+    let fn_id = push_function(mut c, 3)
     let env_reg = build_capture_env(mut c, ast, caps)?
-    c.lift_tasks.push(LiftTask {
-        fn_id
-        callback_idx: callback
-        effect_idx: 0
-        captures: caps.clone()
-        param_count: 3
-        is_effect: false
-        is_ref_update: false
-    })
+    push_lift_task(mut c, fn_id, callback, 0, caps, 3, false, false)
     let dst = c.alloc_reg()?
-    let _ = c.emit(Inst { op: opcode, a: dst, b: base_reg, c: env_reg, imm: fn_id })
+    c.emit_abc_imm(opcode, dst, base_reg, env_reg, fn_id)
     .Ok(dst)
 }
 
@@ -1435,7 +1497,7 @@ priv fn compile_all_effect(
 ) -> Result<u16, Diagnostic> {
     let jobs_len_reg = c.load_const(Value.Int { value: e.len.to_i64() })?
     let jobs_reg = c.alloc_reg()?
-    let _ = c.emit(Inst { op: .ArrAlloc, a: jobs_reg, b: jobs_len_reg, c: 0, imm: 0 })
+    c.emit_abc(.ArrAlloc, jobs_reg, jobs_len_reg, 0)
     let i: u64 = 0
     while i < e.len.to_u64() {
         let element_idx = match ast.list_items.get_cloned(e.start.to_u64() + i) {
@@ -1461,42 +1523,19 @@ priv fn compile_all_effect(
             }
             .None => {}
         }
-        let fn_id = c.functions.len().to_u32()
-        c.functions.push(FuncMeta {
-            entry_pc: 0
-            reg_count: 0
-            param_count: 1
-            max_handler_depth: 0
-        })
+        let fn_id = push_function(mut c, 1)
         let env_reg = build_capture_env(mut c, ast, caps)?
         let job_reg = c.alloc_reg()?
-        let _ = c.emit(Inst { op: .ArrNew, a: job_reg, b: 0, c: 0, imm: 0 })
+        c.emit_a(.ArrNew, job_reg)
         let fn_reg = c.load_const(Value.Int { value: fn_id.to_i64() })?
-        let _ = c.emit(Inst { op: .ArrPush, a: job_reg, b: fn_reg, c: 0, imm: 0 })
-        let _ = c.emit(Inst { op: .ArrPush, a: job_reg, b: env_reg, c: 0, imm: 0 })
+        c.emit_abc(.ArrPush, job_reg, fn_reg, 0)
+        c.emit_abc(.ArrPush, job_reg, env_reg, 0)
         let idx_reg = c.load_const(Value.Int { value: i.to_i64() })?
-        let _ = c.emit(Inst { op: .ArrSet, a: jobs_reg, b: idx_reg, c: job_reg, imm: 0 })
-        c.lift_tasks.push(LiftTask {
-            fn_id
-            callback_idx: 0
-            effect_idx: element_idx
-            captures: caps.clone()
-            param_count: 1
-            is_effect: true
-            is_ref_update: false
-        })
+        c.emit_abc(.ArrSet, jobs_reg, idx_reg, job_reg)
+        push_lift_task(mut c, fn_id, 0, element_idx, caps, 1, true, false)
         i += 1
     }
-    let conc_reg: u16 = if e.has_concurrency {
-        compile_expr(mut c, ast, e.concurrency_expr)?
-    } else {
-        c.load_const(Value.Int { value: 0 })?
-    }
-    let fibers_reg = c.alloc_reg()?
-    let _ = c.emit(Inst { op: .ForkAll, a: fibers_reg, b: jobs_reg, c: conc_reg, imm: 0 })
-    let result = c.alloc_reg()?
-    let _ = c.emit(Inst { op: .AwaitAll, a: result, b: fibers_reg, c: 0, imm: 0 })
-    .Ok(result)
+    compile_jobs_await(mut c, ast, e, jobs_reg)
 }
 
 priv fn check_for_each_callback_captures(
@@ -1532,50 +1571,36 @@ priv fn compile_for_each_effect(
     let cb_idx = e.second_idx
     let caps = collect_captures(c, ast, cb_idx)?
     check_for_each_callback_captures(ast, cb_idx, caps)?
-    let fn_id = c.functions.len().to_u32()
-    c.functions.push(FuncMeta {
-        entry_pc: 0
-        reg_count: 0
-        param_count: 3
-        max_handler_depth: 0
-    })
+    let fn_id = push_function(mut c, 3)
     let env_reg = build_capture_env(mut c, ast, caps)?
-    c.lift_tasks.push(LiftTask {
-        fn_id
-        callback_idx: cb_idx
-        effect_idx: 0
-        captures: caps.clone()
-        param_count: 3
-        is_effect: false
-        is_ref_update: false
-    })
+    push_lift_task(mut c, fn_id, cb_idx, 0, caps, 3, false, false)
     if e.has_concurrency && expr_is_literal_one(ast, e.concurrency_expr) {
         let dst = c.alloc_reg()?
-        let _ = c.emit(Inst { op: .ForEach, a: dst, b: array_reg, c: env_reg, imm: fn_id })
+        c.emit_abc_imm(.ForEach, dst, array_reg, env_reg, fn_id)
         return .Ok(dst)
     }
     let len_reg = c.alloc_reg()?
-    let _ = c.emit(Inst { op: .ArrLen, a: len_reg, b: array_reg, c: 0, imm: 2 })
+    c.emit_abc_imm(.ArrLen, len_reg, array_reg, 0, 2)
     let jobs_reg = c.alloc_reg()?
-    let _ = c.emit(Inst { op: .ArrAlloc, a: jobs_reg, b: len_reg, c: 0, imm: 0 })
+    c.emit_abc(.ArrAlloc, jobs_reg, len_reg, 0)
     let idx_reg = c.load_const(Value.Int { value: 0 })?
     let one_reg = c.load_const(Value.Int { value: 1 })?
     let loop_start = c.code.len().to_u32()
     let cond_reg = c.alloc_reg()?
-    let _ = c.emit(Inst { op: .Lt, a: cond_reg, b: idx_reg, c: len_reg, imm: 0 })
-    let end_jump = c.emit(Inst { op: .JmpIfFalse, a: cond_reg, b: 0, c: 0, imm: 0 })
+    c.emit_abc(.Lt, cond_reg, idx_reg, len_reg)
+    let end_jump = c.emit_jmp_if_false(cond_reg)
     let item_reg = c.alloc_reg()?
-    let _ = c.emit(Inst { op: .ArrGet, a: item_reg, b: array_reg, c: idx_reg, imm: 0 })
+    c.emit_abc(.ArrGet, item_reg, array_reg, idx_reg)
     let job_reg = c.alloc_reg()?
-    let _ = c.emit(Inst { op: .ArrNew, a: job_reg, b: 0, c: 0, imm: 0 })
+    c.emit_a(.ArrNew, job_reg)
     let fn_reg = c.load_const(Value.Int { value: fn_id.to_i64() })?
-    let _ = c.emit(Inst { op: .ArrPush, a: job_reg, b: fn_reg, c: 0, imm: 0 })
-    let _ = c.emit(Inst { op: .ArrPush, a: job_reg, b: item_reg, c: 0, imm: 0 })
-    let _ = c.emit(Inst { op: .ArrPush, a: job_reg, b: idx_reg, c: 0, imm: 0 })
-    let _ = c.emit(Inst { op: .ArrPush, a: job_reg, b: env_reg, c: 0, imm: 0 })
-    let _ = c.emit(Inst { op: .ArrSet, a: jobs_reg, b: idx_reg, c: job_reg, imm: 0 })
-    let _ = c.emit(Inst { op: .Add, a: idx_reg, b: idx_reg, c: one_reg, imm: 0 })
-    let _ = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: loop_start })
+    c.emit_abc(.ArrPush, job_reg, fn_reg, 0)
+    c.emit_abc(.ArrPush, job_reg, item_reg, 0)
+    c.emit_abc(.ArrPush, job_reg, idx_reg, 0)
+    c.emit_abc(.ArrPush, job_reg, env_reg, 0)
+    c.emit_abc(.ArrSet, jobs_reg, idx_reg, job_reg)
+    c.emit_abc(.Add, idx_reg, idx_reg, one_reg)
+    c.emit_jmp(loop_start)
     let end_pc = c.code.len().to_u32()
     c.patch_imm(end_jump, end_pc)
     let conc_reg: u16 = if e.has_concurrency {
@@ -1584,12 +1609,13 @@ priv fn compile_for_each_effect(
         c.load_const(Value.Int { value: 0 })?
     }
     let fibers_reg = c.alloc_reg()?
-    let _ = c.emit(Inst { op: .ForkAll, a: fibers_reg, b: jobs_reg, c: conc_reg, imm: 0 })
+    c.emit_abc(.ForkAll, fibers_reg, jobs_reg, conc_reg)
     let result = c.alloc_reg()?
-    let _ = c.emit(Inst { op: .AwaitAll, a: result, b: fibers_reg, c: 0, imm: 0 })
+    c.emit_abc(.AwaitAll, result, fibers_reg, 0)
     .Ok(result)
 }
 
+@inline(never)
 priv fn compile_callback(
     mut c: Compiler,
     ast: ProgramAst,
@@ -1614,12 +1640,8 @@ priv fn compile_callback(
             .None => c.load_const(Value.Unit)?
         }
         let bound = c.alloc_reg()?
-        let _ = c.emit(Inst { op: .Move, a: bound, b: src_reg, c: 0, imm: 0 })
-        c.locals.push(Binding {
-            name_idx: callback.param_name_idx
-            reg: bound
-            mutable: false
-        })
+        c.emit_abc(.Move, bound, src_reg, 0)
+        c.push_binding(callback.param_name_idx, bound, false)
     }
     let result: u16 = if callback.body_kind == CallbackBodyKind.Expr {
         if callback.effect_body {
@@ -1628,14 +1650,7 @@ priv fn compile_callback(
             compile_expr(mut c, ast, callback.expr)?
         }
     } else {
-        let res = c.alloc_reg()?
-        c.push_return(res)
-        compile_block(mut c, ast, callback.start, callback.len)?
-        let unit = c.load_const(Value.Unit)?
-        let _ = c.emit(Inst { op: .Move, a: res, b: unit, c: 0, imm: 0 })
-        let end_pc = c.code.len().to_u32()
-        c.finish_return_scope(end_pc)
-        res
+        compile_callback_block(mut c, ast, callback.start, callback.len)?
     }
     c.locals.truncate(locals_mark)
     .Ok(result)
@@ -1707,30 +1722,85 @@ priv fn reject_callback_assign(
     }
 }
 
+@inline(never)
 priv fn lift_effect_fn(
     mut c: Compiler,
     ast: ProgramAst,
     effect_idx: u32,
     caps: Vec<CaptureSpec>,
 ) -> Result<(u32, u16), Diagnostic> {
-    let fn_id = c.functions.len().to_u32()
-    c.functions.push(FuncMeta {
-        entry_pc: 0
-        reg_count: 0
-        param_count: 1
-        max_handler_depth: 0
-    })
+    let fn_id = push_function(mut c, 1)
     let env_reg = build_capture_env(mut c, ast, caps)?
-    c.lift_tasks.push(LiftTask {
-        fn_id
-        callback_idx: 0
-        effect_idx
-        captures: caps.clone()
-        param_count: 1
-        is_effect: true
-        is_ref_update: false
-    })
+    push_lift_task(mut c, fn_id, 0, effect_idx, caps, 1, true, false)
     .Ok((fn_id, env_reg))
+}
+
+@inline(never)
+priv fn checked_effect_captures(
+    c: Compiler,
+    ast: ProgramAst,
+    effect_idx: u32,
+    label: str,
+    hint: str,
+) -> Result<Vec<CaptureSpec>, Diagnostic> {
+    let caps = collect_effect_captures(c, ast, effect_idx)?
+    reject_effect_assign(ast, effect_idx, caps, label, hint)?
+    .Ok(caps)
+}
+
+@inline(never)
+priv fn compile_callback_effect(
+    mut c: Compiler,
+    ast: ProgramAst,
+    e: EffectExpr,
+    message: str,
+) -> Result<u16, Diagnostic> {
+    if e.second_kind != SecondKind.Callback {
+        return .Err(diag(
+            .InvalidProgram,
+            message,
+            "callback operand is missing",
+            e.span,
+        ))
+    }
+    let base = compile_effect(mut c, ast, e.first_effect)?
+    compile_callback(mut c, ast, e.second_idx, .Some(base))
+}
+
+@inline(never)
+priv fn compile_handler_effect(
+    mut c: Compiler,
+    ast: ProgramAst,
+    e: EffectExpr,
+    message: str,
+    bind_error: bool,
+) -> Result<u16, Diagnostic> {
+    if e.second_kind != SecondKind.Callback {
+        return .Err(diag(
+            .InvalidProgram,
+            message,
+            "callback operand is missing",
+            e.span,
+        ))
+    }
+    let result = c.alloc_reg()?
+    let push_pc = c.emit_push_handler()
+    c.push_handler_depth()
+    let base = compile_effect(mut c, ast, e.first_effect)?
+    c.emit_abc(.Move, result, base, 0)
+    c.emit_a(.PopHandler, 0)
+    c.pop_handler_depth()
+    let jmp_pc = c.emit_jmp(0)
+    let handler_pc = c.code.len().to_u32()
+    c.patch_imm(push_pc, handler_pc)
+    let catch_reg = c.alloc_reg()?
+    c.emit_a(.Catch, catch_reg)
+    let handler_arg: Option<u16> = if bind_error { .Some(catch_reg) } else { .None }
+    let handler_res = compile_callback(mut c, ast, e.second_idx, handler_arg)?
+    c.emit_abc(.Move, result, handler_res, 0)
+    let end_pc = c.code.len().to_u32()
+    c.patch_imm(jmp_pc, end_pc)
+    .Ok(result)
 }
 
 priv fn compile_effect_node(
@@ -1739,20 +1809,11 @@ priv fn compile_effect_node(
     e: EffectExpr,
 ) -> Result<u16, Diagnostic> {
     match e.kind {
-        .Gen => {
-            let result = c.alloc_reg()?
-            c.push_return(result)
-            compile_block(mut c, ast, e.start, e.len)?
-            let unit = c.load_const(Value.Unit)?
-            let _ = c.emit(Inst { op: .Move, a: result, b: unit, c: 0, imm: 0 })
-            let end_pc = c.code.len().to_u32()
-            c.finish_return_scope(end_pc)
-            .Ok(result)
-        }
+        .Gen => compile_callback_block(mut c, ast, e.start, e.len),
         .Succeed => compile_expr(mut c, ast, e.expr),
         .Fail => {
             let r = compile_expr(mut c, ast, e.expr)?
-            let _ = c.emit(Inst { op: .Fail, a: r, b: 0, c: 0, imm: 0 })
+            c.emit_a(.Fail, r)
             let dummy = c.alloc_reg()?
             .Ok(dummy)
         }
@@ -1783,35 +1844,17 @@ priv fn compile_effect_node(
                     }
                 }
                 let r = compile_expr(mut c, ast, arg_idx)?
-                let _ = c.emit(Inst {
-                    op: .Move
-                    a: base + mut_i.to_u16()
-                    b: r
-                    c: 0
-                    imm: 0
-                })
+                c.emit_abc(.Move, base + mut_i.to_u16(), r, 0)
                 mut_i += 1
             }
             let dst = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .CallSvc
-                a: dst
-                b: base
-                c: argc
-                imm: svc_id
-            })
+            c.emit_abc_imm(.CallSvc, dst, base, argc, svc_id)
             .Ok(dst)
         }
         .ClockNow => {
             let svc_id = find_service(ast, "Clock.now", e.span)?
             let dst = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .CallSvc
-                a: dst
-                b: 0
-                c: 0
-                imm: svc_id
-            })
+            c.emit_abc_imm(.CallSvc, dst, 0, 0, svc_id)
             .Ok(dst)
         }
         .ToolCall => {
@@ -1845,45 +1888,17 @@ priv fn compile_effect_node(
                 }
                 let arg_reg = c.alloc_reg()?
                 let r = compile_expr(mut c, ast, arg_idx)?
-                let _ = c.emit(Inst { op: .Move, a: arg_reg, b: r, c: 0, imm: 0 })
+                c.emit_abc(.Move, arg_reg, r, 0)
                 arg_reg
             } else {
                 0
             }
             let dst = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .CallTool
-                a: dst
-                b: base
-                c: e.len.to_u16()
-                imm: e.tool_idx
-            })
+            c.emit_abc_imm(.CallTool, dst, base, e.len.to_u16(), e.tool_idx)
             .Ok(dst)
         }
-        .Map => {
-            if e.second_kind != SecondKind.Callback {
-                return .Err(diag(
-                    .InvalidProgram,
-                    "Effect.map requires a callback",
-                    "callback operand is missing",
-                    e.span,
-                ))
-            }
-            let base = compile_effect(mut c, ast, e.first_effect)?
-            compile_callback(mut c, ast, e.second_idx, .Some(base))
-        }
-        .FlatMap => {
-            if e.second_kind != SecondKind.Callback {
-                return .Err(diag(
-                    .InvalidProgram,
-                    "Effect.flatMap requires a callback",
-                    "callback operand is missing",
-                    e.span,
-                ))
-            }
-            let base = compile_effect(mut c, ast, e.first_effect)?
-            compile_callback(mut c, ast, e.second_idx, .Some(base))
-        }
+        .Map => compile_callback_effect(mut c, ast, e, "Effect.map requires a callback"),
+        .FlatMap => compile_callback_effect(mut c, ast, e, "Effect.flatMap requires a callback"),
         .AndThen => {
             let base = compile_effect(mut c, ast, e.first_effect)?
             match e.second_kind {
@@ -1898,78 +1913,28 @@ priv fn compile_effect_node(
                 )),
             }
         }
-        .CatchAll => {
-            if e.second_kind != SecondKind.Callback {
-                return .Err(diag(
-                    .InvalidProgram,
-                    "Effect.catchAll requires a callback",
-                    "callback operand is missing",
-                    e.span,
-                ))
-            }
-            let result = c.alloc_reg()?
-            let push_pc = c.emit(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 0 })
-            c.push_handler_depth()
-            let base = compile_effect(mut c, ast, e.first_effect)?
-            let _ = c.emit(Inst { op: .Move, a: result, b: base, c: 0, imm: 0 })
-            let _ = c.emit(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
-            c.pop_handler_depth()
-            let jmp_pc = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 0 })
-            let handler_pc = c.code.len().to_u32()
-            c.patch_imm(push_pc, handler_pc)
-            let err_reg = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .Catch, a: err_reg, b: 0, c: 0, imm: 0 })
-            let handler_res = compile_callback(mut c, ast, e.second_idx, .Some(err_reg))?
-            let _ = c.emit(Inst { op: .Move, a: result, b: handler_res, c: 0, imm: 0 })
-            let end_pc = c.code.len().to_u32()
-            c.patch_imm(jmp_pc, end_pc)
-            .Ok(result)
-        }
-        .OrElse => {
-            if e.second_kind != SecondKind.Callback {
-                return .Err(diag(
-                    .InvalidProgram,
-                    "Effect.orElse requires a callback",
-                    "callback operand is missing",
-                    e.span,
-                ))
-            }
-            let result = c.alloc_reg()?
-            let push_pc = c.emit(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 0 })
-            c.push_handler_depth()
-            let base = compile_effect(mut c, ast, e.first_effect)?
-            let _ = c.emit(Inst { op: .Move, a: result, b: base, c: 0, imm: 0 })
-            let _ = c.emit(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
-            c.pop_handler_depth()
-            let jmp_pc = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 0 })
-            let handler_pc = c.code.len().to_u32()
-            c.patch_imm(push_pc, handler_pc)
-            let discard = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .Catch, a: discard, b: 0, c: 0, imm: 0 })
-            let fallback = compile_callback(mut c, ast, e.second_idx, .None)?
-            let _ = c.emit(Inst { op: .Move, a: result, b: fallback, c: 0, imm: 0 })
-            let end_pc = c.code.len().to_u32()
-            c.patch_imm(jmp_pc, end_pc)
-            .Ok(result)
-        }
+        .CatchAll => compile_handler_effect(
+            mut c,
+            ast,
+            e,
+            "Effect.catchAll requires a callback",
+            true,
+        ),
+        .OrElse => compile_handler_effect(
+            mut c,
+            ast,
+            e,
+            "Effect.orElse requires a callback",
+            false,
+        ),
         .All => compile_all_effect(mut c, ast, e),
         .ForEach => compile_for_each_effect(mut c, ast, e),
-        .RefMake => {
-            let init_reg = compile_expr(mut c, ast, e.expr)?
-            let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .RefNew, a: dst, b: init_reg, c: 0, imm: 0 })
-            .Ok(dst)
-        }
-        .RefGet => {
-            let ref_reg = compile_expr(mut c, ast, e.expr)?
-            let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .RefGet, a: dst, b: ref_reg, c: 0, imm: 0 })
-            .Ok(dst)
-        }
+        .RefMake => compile_unary_op(mut c, ast, e.expr, .RefNew),
+        .RefGet => compile_unary_op(mut c, ast, e.expr, .RefGet),
         .RefSet => {
             let ref_reg = compile_expr(mut c, ast, e.expr)?
             let value_reg = compile_expr(mut c, ast, e.expr2)?
-            let _ = c.emit(Inst { op: .RefSet, a: ref_reg, b: value_reg, c: 0, imm: 0 })
+            c.emit_abc(.RefSet, ref_reg, value_reg, 0)
             .Ok(c.load_const(Value.Unit)?)
         }
         .RefUpdate => {
@@ -1991,39 +1956,18 @@ priv fn compile_effect_node(
                 "Ref.update",
                 "compute the new value and return it from the callback",
             )?
-            let fn_id = c.functions.len().to_u32()
-            c.functions.push(FuncMeta {
-                entry_pc: 0
-                reg_count: 0
-                param_count: 2
-                max_handler_depth: 0
-            })
+            let fn_id = push_function(mut c, 2)
             let env_reg = build_capture_env(mut c, ast, caps)?
-            c.lift_tasks.push(LiftTask {
-                fn_id
-                callback_idx: cb_idx
-                effect_idx: 0
-                captures: caps.clone()
-                param_count: 2
-                is_effect: false
-                is_ref_update: true
-            })
+            push_lift_task(mut c, fn_id, cb_idx, 0, caps, 2, false, true)
             let dst = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .RefUpdate
-                a: dst
-                b: ref_reg
-                c: env_reg
-                imm: fn_id
-            })
+            c.emit_abc_imm(.RefUpdate, dst, ref_reg, env_reg, fn_id)
             .Ok(dst)
         }
         .FiberFork => {
-            let caps = collect_effect_captures(c, ast, e.first_effect)?
-            reject_effect_assign(
+            let caps = checked_effect_captures(
+                c,
                 ast,
                 e.first_effect,
-                caps,
                 "Fiber.fork",
                 "forked effects capture outer locals by value",
             )?
@@ -2031,40 +1975,27 @@ priv fn compile_effect_node(
             let fn_id = lifted.0
             let env_reg = lifted.1
             let dst = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .FiberFork
-                a: dst
-                b: env_reg
-                c: 0
-                imm: fn_id
-            })
+            c.emit_abc_imm(.FiberFork, dst, env_reg, 0, fn_id)
             .Ok(dst)
         }
-        .FiberJoin => {
-            let fiber_reg = compile_expr(mut c, ast, e.expr)?
-            let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .FiberJoin, a: dst, b: fiber_reg, c: 0, imm: 0 })
-            .Ok(dst)
-        }
+        .FiberJoin => compile_unary_op(mut c, ast, e.expr, .FiberJoin),
         .FiberInterrupt => {
             let fiber_reg = compile_expr(mut c, ast, e.expr)?
-            let _ = c.emit(Inst { op: .FiberInterrupt, a: fiber_reg, b: 0, c: 0, imm: 0 })
+            c.emit_a(.FiberInterrupt, fiber_reg)
             .Ok(c.load_const(Value.Unit)?)
         }
         .Race => {
-            let caps_a = collect_effect_captures(c, ast, e.first_effect)?
-            reject_effect_assign(
+            let caps_a = checked_effect_captures(
+                c,
                 ast,
                 e.first_effect,
-                caps_a,
                 "Effect.race",
                 "racing effects capture outer locals by value",
             )?
-            let caps_b = collect_effect_captures(c, ast, e.second_effect)?
-            reject_effect_assign(
+            let caps_b = checked_effect_captures(
+                c,
                 ast,
                 e.second_effect,
-                caps_b,
                 "Effect.race",
                 "racing effects capture outer locals by value",
             )?
@@ -2075,35 +2006,22 @@ priv fn compile_effect_node(
             let fn_b = lifted_b.0
             let env_b = lifted_b.1
             let fibers_reg = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .ArrNew, a: fibers_reg, b: 0, c: 0, imm: 0 })
+            c.emit_a(.ArrNew, fibers_reg)
             let fiber_a = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .FiberFork
-                a: fiber_a
-                b: env_a
-                c: 0
-                imm: fn_a
-            })
-            let _ = c.emit(Inst { op: .ArrPush, a: fibers_reg, b: fiber_a, c: 0, imm: 0 })
+            c.emit_abc_imm(.FiberFork, fiber_a, env_a, 0, fn_a)
+            c.emit_abc(.ArrPush, fibers_reg, fiber_a, 0)
             let fiber_b = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .FiberFork
-                a: fiber_b
-                b: env_b
-                c: 0
-                imm: fn_b
-            })
-            let _ = c.emit(Inst { op: .ArrPush, a: fibers_reg, b: fiber_b, c: 0, imm: 0 })
+            c.emit_abc_imm(.FiberFork, fiber_b, env_b, 0, fn_b)
+            c.emit_abc(.ArrPush, fibers_reg, fiber_b, 0)
             let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .Race, a: dst, b: fibers_reg, c: 0, imm: 0 })
+            c.emit_abc(.Race, dst, fibers_reg, 0)
             .Ok(dst)
         }
         .Timeout => {
-            let caps = collect_effect_captures(c, ast, e.first_effect)?
-            reject_effect_assign(
+            let caps = checked_effect_captures(
+                c,
                 ast,
                 e.first_effect,
-                caps,
                 "Effect.timeout",
                 "timed effects capture outer locals by value",
             )?
@@ -2112,141 +2030,73 @@ priv fn compile_effect_node(
             let env_reg = lifted.1
             let duration_reg = compile_expr(mut c, ast, e.expr)?
             let fiber_reg = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .FiberFork
-                a: fiber_reg
-                b: env_reg
-                c: 0
-                imm: fn_id
-            })
+            c.emit_abc_imm(.FiberFork, fiber_reg, env_reg, 0, fn_id)
             let dst = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .Timeout
-                a: dst
-                b: fiber_reg
-                c: duration_reg
-                imm: 0
-            })
+            c.emit_abc(.Timeout, dst, fiber_reg, duration_reg)
             .Ok(dst)
         }
         .Sleep => {
             let ms_reg = compile_expr(mut c, ast, e.expr)?
-            let _ = c.emit(Inst { op: .Sleep, a: ms_reg, b: 0, c: 0, imm: 0 })
+            c.emit_a(.Sleep, ms_reg)
             .Ok(c.load_const(Value.Unit)?)
         }
-        .Retry => {
+        .Retry | .Repeat => {
+            let is_retry = e.kind == EffectKind.Retry
             let sched_reg = compile_expr(mut c, ast, e.second_idx)?
             let result = c.alloc_reg()?
             let attempt = c.alloc_reg()?
             let zero = c.load_const(Value.Int { value: 0 })?
             let discard = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .ScheduleNext
-                a: discard
-                b: sched_reg
-                c: zero
-                imm: 0
-            })
+            c.emit_abc(.ScheduleNext, discard, sched_reg, zero)
             let null_reg = c.load_const(Value.Null)?
             let one = c.load_const(Value.Int { value: 1 })?
-            let _ = c.emit(Inst { op: .Move, a: attempt, b: zero, c: 0, imm: 0 })
+            c.emit_abc(.Move, attempt, zero, 0)
             let loop_pc = c.code.len().to_u32()
-            let push_pc = c.emit(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 0 })
-            c.push_handler_depth()
-            let base = compile_effect(mut c, ast, e.first_effect)?
-            let _ = c.emit(Inst { op: .Move, a: result, b: base, c: 0, imm: 0 })
-            let _ = c.emit(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
-            c.pop_handler_depth()
-            let jmp_done = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 0 })
-            let handler_pc = c.code.len().to_u32()
-            c.patch_imm(push_pc, handler_pc)
-            let err_reg = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .Catch, a: err_reg, b: 0, c: 0, imm: 0 })
-            let delay_reg = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .ScheduleNext
-                a: delay_reg
-                b: sched_reg
-                c: attempt
-                imm: 0
-            })
-            let is_null = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .Eq
-                a: is_null
-                b: delay_reg
-                c: null_reg
-                imm: 0
-            })
-            let sleep_jump = c.emit(Inst {
-                op: .JmpIfFalse
-                a: is_null
-                b: 0
-                c: 0
-                imm: 0
-            })
-            let _ = c.emit(Inst { op: .Fail, a: err_reg, b: 0, c: 0, imm: 0 })
-            let sleep_pc = c.code.len().to_u32()
-            c.patch_imm(sleep_jump, sleep_pc)
-            let _ = c.emit(Inst { op: .Sleep, a: delay_reg, b: 0, c: 0, imm: 0 })
-            let _ = c.emit(Inst { op: .Add, a: attempt, b: attempt, c: one, imm: 0 })
-            let _ = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: loop_pc })
-            let done_pc = c.code.len().to_u32()
-            c.patch_imm(jmp_done, done_pc)
-            .Ok(result)
-        }
-        .Repeat => {
-            let sched_reg = compile_expr(mut c, ast, e.second_idx)?
-            let result = c.alloc_reg()?
-            let attempt = c.alloc_reg()?
-            let zero = c.load_const(Value.Int { value: 0 })?
-            let discard = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .ScheduleNext
-                a: discard
-                b: sched_reg
-                c: zero
-                imm: 0
-            })
-            let null_reg = c.load_const(Value.Null)?
-            let one = c.load_const(Value.Int { value: 1 })?
-            let _ = c.emit(Inst { op: .Move, a: attempt, b: zero, c: 0, imm: 0 })
-            let loop_pc = c.code.len().to_u32()
-            let base = compile_effect(mut c, ast, e.first_effect)?
-            let _ = c.emit(Inst { op: .Move, a: result, b: base, c: 0, imm: 0 })
-            let delay_reg = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .ScheduleNext
-                a: delay_reg
-                b: sched_reg
-                c: attempt
-                imm: 0
-            })
-            let is_null = c.alloc_reg()?
-            let _ = c.emit(Inst {
-                op: .Eq
-                a: is_null
-                b: delay_reg
-                c: null_reg
-                imm: 0
-            })
-            let done_jump = c.emit(Inst {
-                op: .JmpIfTrue
-                a: is_null
-                b: 0
-                c: 0
-                imm: 0
-            })
-            let _ = c.emit(Inst { op: .Sleep, a: delay_reg, b: 0, c: 0, imm: 0 })
-            let _ = c.emit(Inst { op: .Add, a: attempt, b: attempt, c: one, imm: 0 })
-            let _ = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: loop_pc })
-            let done_pc = c.code.len().to_u32()
-            c.patch_imm(done_jump, done_pc)
+            if is_retry {
+                let push_pc = c.emit_push_handler()
+                c.push_handler_depth()
+                let base = compile_effect(mut c, ast, e.first_effect)?
+                c.emit_abc(.Move, result, base, 0)
+                c.emit_a(.PopHandler, 0)
+                c.pop_handler_depth()
+                let jmp_done = c.emit_jmp(0)
+                let handler_pc = c.code.len().to_u32()
+                c.patch_imm(push_pc, handler_pc)
+                let err_reg = c.alloc_reg()?
+                c.emit_a(.Catch, err_reg)
+                let delay_reg = c.alloc_reg()?
+                c.emit_abc(.ScheduleNext, delay_reg, sched_reg, attempt)
+                let is_null = c.alloc_reg()?
+                c.emit_abc(.Eq, is_null, delay_reg, null_reg)
+                let sleep_jump = c.emit_jmp_if_false(is_null)
+                c.emit_a(.Fail, err_reg)
+                let sleep_pc = c.code.len().to_u32()
+                c.patch_imm(sleep_jump, sleep_pc)
+                c.emit_a(.Sleep, delay_reg)
+                c.emit_abc(.Add, attempt, attempt, one)
+                c.emit_jmp(loop_pc)
+                let done_pc = c.code.len().to_u32()
+                c.patch_imm(jmp_done, done_pc)
+            } else {
+                let base = compile_effect(mut c, ast, e.first_effect)?
+                c.emit_abc(.Move, result, base, 0)
+                let delay_reg = c.alloc_reg()?
+                c.emit_abc(.ScheduleNext, delay_reg, sched_reg, attempt)
+                let is_null = c.alloc_reg()?
+                c.emit_abc(.Eq, is_null, delay_reg, null_reg)
+                let done_jump = c.emit_jmp_if_true(is_null)
+                c.emit_a(.Sleep, delay_reg)
+                c.emit_abc(.Add, attempt, attempt, one)
+                c.emit_jmp(loop_pc)
+                let done_pc = c.code.len().to_u32()
+                c.patch_imm(done_jump, done_pc)
+            }
             .Ok(result)
         }
     }
 }
 
+@inline(never)
 priv fn compile_block(
     mut c: Compiler,
     ast: ProgramAst,
@@ -2277,6 +2127,37 @@ priv fn compile_block_inner(
     .Ok(())
 }
 
+@inline(never)
+priv fn require_mutable_binding(
+    c: Compiler,
+    ast: ProgramAst,
+    name_idx: u32,
+    span: Span,
+) -> Result<Binding, Diagnostic> {
+    let binding = match find_binding(c, name_idx) {
+        .Some(b) => b
+        .None => {
+            let name = ast_string(ast, name_idx)
+            return .Err(diag(
+                .Syntax,
+                "undefined local: $name",
+                "declare it with const or let before assigning",
+                span,
+            ))
+        }
+    }
+    if !binding.mutable {
+        let name = ast_string(ast, name_idx)
+        return .Err(diag(
+            .UnsupportedSyntax,
+            "cannot reassign const: $name",
+            "declare the local with let to reassign it",
+            span,
+        ))
+    }
+    .Ok(binding)
+}
+
 priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), Diagnostic> {
     let stmt = match ast.stmts.get_cloned(idx.to_u64()) {
         .Some(s) => s
@@ -2290,94 +2171,50 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
         }
     }
     match stmt.kind {
-        .ConstDecl { name_idx, expr } => {
-            let is_schema = match ast.exprs.get_cloned(expr.to_u64()) {
-                .Some(e) => match e.kind {
-                    .Schema { .. } => true
-                    _ => false
+        .ConstDecl { name_idx, expr } | .LetDecl { name_idx, expr } => {
+            let mutable = match stmt.kind {
+                .LetDecl { .. } => true
+                _ => false
+            }
+            if !mutable {
+                let is_schema = match ast.exprs.get_cloned(expr.to_u64()) {
+                    .Some(e) => match e.kind {
+                        .Schema { .. } => true
+                        _ => false
+                    }
+                    .None => false
                 }
-                .None => false
-            }
-            if is_schema {
-                return .Ok(())
+                if is_schema {
+                    return .Ok(())
+                }
             }
             let r = compile_expr(mut c, ast, expr)?
             let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .Move, a: dst, b: r, c: 0, imm: 0 })
-            c.locals.push(Binding { name_idx, reg: dst, mutable: false })
+            c.emit_abc(.Move, dst, r, 0)
+            c.push_binding(name_idx, dst, mutable)
             .Ok(())
         }
-        .LetDecl { name_idx, expr } => {
-            let r = compile_expr(mut c, ast, expr)?
-            let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .Move, a: dst, b: r, c: 0, imm: 0 })
-            c.locals.push(Binding { name_idx, reg: dst, mutable: true })
-            .Ok(())
-        }
-        .ConstDeclYield { name_idx, effect } => {
+        .ConstDeclYield { name_idx, effect } | .LetDeclYield { name_idx, effect } => {
+            let mutable = match stmt.kind {
+                .LetDeclYield { .. } => true
+                _ => false
+            }
             let r = compile_effect(mut c, ast, effect)?
             let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .Move, a: dst, b: r, c: 0, imm: 0 })
-            c.locals.push(Binding { name_idx, reg: dst, mutable: false })
-            .Ok(())
-        }
-        .LetDeclYield { name_idx, effect } => {
-            let r = compile_effect(mut c, ast, effect)?
-            let dst = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .Move, a: dst, b: r, c: 0, imm: 0 })
-            c.locals.push(Binding { name_idx, reg: dst, mutable: true })
+            c.emit_abc(.Move, dst, r, 0)
+            c.push_binding(name_idx, dst, mutable)
             .Ok(())
         }
         .Assign { name_idx, expr } => {
-            let binding = match find_binding(c, name_idx) {
-                .Some(b) => b
-                .None => {
-                    let name = ast_string(ast, name_idx)
-                    return .Err(diag(
-                        .Syntax,
-                        "undefined local: $name",
-                        "declare it with const or let before assigning",
-                        stmt.span,
-                    ))
-                }
-            }
-            if !binding.mutable {
-                let name = ast_string(ast, name_idx)
-                return .Err(diag(
-                    .UnsupportedSyntax,
-                    "cannot reassign const: $name",
-                    "declare the local with let to reassign it",
-                    stmt.span,
-                ))
-            }
+            let binding = require_mutable_binding(c, ast, name_idx, stmt.span)?
             let r = compile_expr(mut c, ast, expr)?
-            let _ = c.emit(Inst { op: .Move, a: binding.reg, b: r, c: 0, imm: 0 })
+            c.emit_abc(.Move, binding.reg, r, 0)
             .Ok(())
         }
         .AssignYield { name_idx, effect } => {
-            let binding = match find_binding(c, name_idx) {
-                .Some(b) => b
-                .None => {
-                    let name = ast_string(ast, name_idx)
-                    return .Err(diag(
-                        .Syntax,
-                        "undefined local: $name",
-                        "declare it with const or let before assigning",
-                        stmt.span,
-                    ))
-                }
-            }
-            if !binding.mutable {
-                let name = ast_string(ast, name_idx)
-                return .Err(diag(
-                    .UnsupportedSyntax,
-                    "cannot reassign const: $name",
-                    "declare the local with let to reassign it",
-                    stmt.span,
-                ))
-            }
+            let binding = require_mutable_binding(c, ast, name_idx, stmt.span)?
             let r = compile_effect(mut c, ast, effect)?
-            let _ = c.emit(Inst { op: .Move, a: binding.reg, b: r, c: 0, imm: 0 })
+            c.emit_abc(.Move, binding.reg, r, 0)
             .Ok(())
         }
         .Return { expr, has_value } => {
@@ -2388,20 +2225,16 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
             }
             c.emit_return(r)
         }
-        .ReturnYield { effect } => {
-            let r = compile_effect(mut c, ast, effect)?
-            c.emit_return(r)
-        }
-        .ReturnEffect { effect } => {
+        .ReturnYield { effect } | .ReturnEffect { effect } => {
             let r = compile_effect(mut c, ast, effect)?
             c.emit_return(r)
         }
         .If { cond, then_start, then_len, else_start, else_len } => {
             let cond_reg = compile_expr(mut c, ast, cond)?
-            let false_jump = c.emit(Inst { op: .JmpIfFalse, a: cond_reg, b: 0, c: 0, imm: 0 })
+            let false_jump = c.emit_jmp_if_false(cond_reg)
             compile_block(mut c, ast, then_start, then_len)?
             if else_len > 0 {
-                let end_jump = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 0 })
+                let end_jump = c.emit_jmp(0)
                 let else_pc = c.code.len().to_u32()
                 c.patch_imm(false_jump, else_pc)
                 compile_block(mut c, ast, else_start, else_len)?
@@ -2421,17 +2254,17 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
             let arr_reg = compile_expr(mut c, ast, iterable)?
             let idx_reg = c.load_const(Value.Int { value: 0 })?
             let len_reg = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .ArrLen, a: len_reg, b: arr_reg, c: 0, imm: 1 })
+            c.emit_abc_imm(.ArrLen, len_reg, arr_reg, 0, 1)
             let loop_start = c.code.len().to_u32()
             let cond_reg = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .Lt, a: cond_reg, b: idx_reg, c: len_reg, imm: 0 })
-            let end_jump = c.emit(Inst { op: .JmpIfFalse, a: cond_reg, b: 0, c: 0, imm: 0 })
+            c.emit_abc(.Lt, cond_reg, idx_reg, len_reg)
+            let end_jump = c.emit_jmp_if_false(cond_reg)
             let elem_reg = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .ArrGet, a: elem_reg, b: arr_reg, c: idx_reg, imm: 0 })
+            c.emit_abc(.ArrGet, elem_reg, arr_reg, idx_reg)
             let var_reg = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .Move, a: var_reg, b: elem_reg, c: 0, imm: 0 })
+            c.emit_abc(.Move, var_reg, elem_reg, 0)
             let before_mark = c.locals.len()
-            c.locals.push(Binding { name_idx, reg: var_reg, mutable })
+            c.push_binding(name_idx, var_reg, mutable)
             let mark = LoopMark {
                 break_mark: c.break_jumps.len().to_u32()
                 continue_mark: c.continue_jumps.len().to_u32()
@@ -2440,8 +2273,8 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
             compile_block(mut c, ast, body_start, body_len)?
             let cont_pc = c.code.len().to_u32()
             let one_reg = c.load_const(Value.Int { value: 1 })?
-            let _ = c.emit(Inst { op: .Add, a: idx_reg, b: idx_reg, c: one_reg, imm: 0 })
-            let _ = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: loop_start })
+            c.emit_abc(.Add, idx_reg, idx_reg, one_reg)
+            c.emit_jmp(loop_start)
             let end_pc = c.code.len().to_u32()
             c.patch_imm(end_jump, end_pc)
             let bm = mark.break_mark.to_u64()
@@ -2481,7 +2314,7 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
                     stmt.span,
                 ))
             }
-            let jpc = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 0 })
+            let jpc = c.emit_jmp(0)
             c.break_jumps.push(jpc)
             .Ok(())
         }
@@ -2495,7 +2328,7 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
                     stmt.span,
                 ))
             }
-            let jpc = c.emit(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 0 })
+            let jpc = c.emit_jmp(0)
             c.continue_jumps.push(jpc)
             .Ok(())
         }
@@ -2509,7 +2342,7 @@ priv fn compile_lifted_body(
 ) -> Result<(), Diagnostic> {
     if task.is_effect {
         let env_reg = c.alloc_reg()?
-        let _ = c.emit(Inst { op: .Move, a: env_reg, b: 0, c: 0, imm: 0 })
+        c.emit_abc(.Move, env_reg, 0, 0)
         let ci: u64 = 0
         while ci < task.captures.len() {
             let spec = match task.captures.get_cloned(ci) {
@@ -2519,17 +2352,13 @@ priv fn compile_lifted_body(
             let cap_reg = c.alloc_reg()?
             let idx_reg = c.load_const(Value.Int { value: ci.to_i64() })?
             let tmp = c.alloc_reg()?
-            let _ = c.emit(Inst { op: .ArrGet, a: tmp, b: env_reg, c: idx_reg, imm: 0 })
-            let _ = c.emit(Inst { op: .Move, a: cap_reg, b: tmp, c: 0, imm: 0 })
-            c.locals.push(Binding {
-                name_idx: spec.name_idx
-                reg: cap_reg
-                mutable: spec.mutable
-            })
+            c.emit_abc(.ArrGet, tmp, env_reg, idx_reg)
+            c.emit_abc(.Move, cap_reg, tmp, 0)
+            c.push_binding(spec.name_idx, cap_reg, spec.mutable)
             ci += 1
         }
         let res = compile_effect(mut c, ast, task.effect_idx)?
-        let _ = c.emit(Inst { op: .Ret, a: res, b: 0, c: 0, imm: 0 })
+        c.emit_a(.Ret, res)
         return .Ok(())
     }
     let cb = match ast.callbacks.get_cloned(task.callback_idx.to_u64()) {
@@ -2544,22 +2373,14 @@ priv fn compile_lifted_body(
         }
     }
     let p1 = c.alloc_reg()?
-    let _ = c.emit(Inst { op: .Move, a: p1, b: 0, c: 0, imm: 0 })
+    c.emit_abc(.Move, p1, 0, 0)
     if cb.param_count >= 1 {
-        c.locals.push(Binding {
-            name_idx: cb.param_name_idx
-            reg: p1
-            mutable: false
-        })
+        c.push_binding(cb.param_name_idx, p1, false)
     }
     if !task.is_ref_update && cb.param_count >= 2 {
         let p2 = c.alloc_reg()?
-        let _ = c.emit(Inst { op: .Move, a: p2, b: 1, c: 0, imm: 0 })
-        c.locals.push(Binding {
-            name_idx: cb.param_name2_idx
-            reg: p2
-            mutable: false
-        })
+        c.emit_abc(.Move, p2, 1, 0)
+        c.push_binding(cb.param_name2_idx, p2, false)
     }
     // Ref.update carries its hidden env in parameter 1; array callbacks and
     // Effect.forEach carry it in parameter 2. The env is read-only in the body,
@@ -2575,13 +2396,9 @@ priv fn compile_lifted_body(
         let cap_reg = c.alloc_reg()?
         let idx_reg = c.load_const(Value.Int { value: ci.to_i64() })?
         let tmp = c.alloc_reg()?
-        let _ = c.emit(Inst { op: .ArrGet, a: tmp, b: env_reg, c: idx_reg, imm: 0 })
-        let _ = c.emit(Inst { op: .Move, a: cap_reg, b: tmp, c: 0, imm: 0 })
-        c.locals.push(Binding {
-            name_idx: spec.name_idx
-            reg: cap_reg
-            mutable: spec.mutable
-        })
+        c.emit_abc(.ArrGet, tmp, env_reg, idx_reg)
+        c.emit_abc(.Move, cap_reg, tmp, 0)
+        c.push_binding(spec.name_idx, cap_reg, spec.mutable)
         ci += 1
     }
     if cb.body_kind == CallbackBodyKind.Expr {
@@ -2590,20 +2407,32 @@ priv fn compile_lifted_body(
         } else {
             compile_expr(mut c, ast, cb.expr)?
         }
-        let _ = c.emit(Inst { op: .Ret, a: res, b: 0, c: 0, imm: 0 })
+        c.emit_a(.Ret, res)
     } else {
-        let res = c.alloc_reg()?
-        c.push_return(res)
-        compile_block(mut c, ast, cb.start, cb.len)?
-        let unit = c.load_const(Value.Unit)?
-        let _ = c.emit(Inst { op: .Move, a: res, b: unit, c: 0, imm: 0 })
-        let end_pc = c.code.len().to_u32()
-        c.finish_return_scope(end_pc)
-        let _ = c.emit(Inst { op: .Ret, a: res, b: 0, c: 0, imm: 0 })
+        let res = compile_callback_block(mut c, ast, cb.start, cb.len)?
+        c.emit_a(.Ret, res)
     }
     .Ok(())
 }
 
+@inline(never)
+priv fn captures_contains(captures: Vec<CaptureSpec>, name_idx: u32) -> bool {
+    let j: u64 = 0
+    while j < captures.len() {
+        match captures.get_view(j) {
+            .Some(spec) => {
+                if spec.name_idx == name_idx {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        j += 1
+    }
+    false
+}
+
+@inline(never)
 priv fn find_capture_assign_span(
     ast: ProgramAst,
     start: u32,
@@ -2619,31 +2448,13 @@ priv fn find_capture_assign_span(
         match ast.stmts.get_view(start.to_u64() + i) {
             .Some(stmt) => match stmt.kind {
                 .Assign { name_idx, .. } => {
-                    let j: u64 = 0
-                    while j < captures.len() {
-                        match captures.get_view(j) {
-                            .Some(spec) => {
-                                if spec.name_idx == name_idx {
-                                    return .Ok(.Some(stmt.span))
-                                }
-                            }
-                            .None => {}
-                        }
-                        j += 1
+                    if captures_contains(captures, name_idx) {
+                        return .Ok(.Some(stmt.span))
                     }
                 }
                 .AssignYield { name_idx, effect } => {
-                    let j: u64 = 0
-                    while j < captures.len() {
-                        match captures.get_view(j) {
-                            .Some(spec) => {
-                                if spec.name_idx == name_idx {
-                                    return .Ok(.Some(stmt.span))
-                                }
-                            }
-                            .None => {}
-                        }
-                        j += 1
+                    if captures_contains(captures, name_idx) {
+                        return .Ok(.Some(stmt.span))
                     }
                     match find_capture_assign_in_effect(ast, effect, captures, depth + 1)? {
                         .Some(sp) => return .Ok(.Some(sp))
@@ -2705,6 +2516,7 @@ priv fn find_capture_assign_span(
     .Ok(.None)
 }
 
+@inline(never)
 priv fn find_capture_assign_in_callback(
     ast: ProgramAst,
     cb_idx: u32,
@@ -2727,6 +2539,7 @@ priv fn find_capture_assign_in_callback(
     }
 }
 
+@inline(never)
 priv fn find_capture_assign_in_effect(
     ast: ProgramAst,
     effect_idx: u32,
@@ -2768,29 +2581,22 @@ priv fn find_capture_assign_in_effect(
             }
             .Ok(.None)
         }
-        .ForEach => {
+        .ForEach | .RefUpdate => {
             if e.second_kind == SecondKind.Callback {
                 find_capture_assign_in_callback(ast, e.second_idx, captures, depth + 1)
             } else {
                 .Ok(.None)
             }
         }
-        .RefUpdate => {
-            if e.second_kind == SecondKind.Callback {
-                find_capture_assign_in_callback(ast, e.second_idx, captures, depth + 1)
-            } else {
-                .Ok(.None)
-            }
+        .FiberFork | .Timeout | .Retry | .Repeat => {
+            find_capture_assign_in_effect(ast, e.first_effect, captures, depth + 1)
         }
-        .FiberFork => find_capture_assign_in_effect(ast, e.first_effect, captures, depth + 1),
         .Race => {
             match find_capture_assign_in_effect(ast, e.first_effect, captures, depth + 1)? {
                 .Some(sp) => .Ok(.Some(sp))
                 .None => find_capture_assign_in_effect(ast, e.second_effect, captures, depth + 1)
             }
         }
-        .Timeout => find_capture_assign_in_effect(ast, e.first_effect, captures, depth + 1),
-        .Retry | .Repeat => find_capture_assign_in_effect(ast, e.first_effect, captures, depth + 1),
         .Succeed
         | .Fail
         | .ConsoleLog
@@ -3019,15 +2825,10 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
         lift_tasks: Vec.new()
         depth: 0
     }
-    c.functions.push(FuncMeta {
-        entry_pc: 0
-        reg_count: 0
-        param_count: 0
-        max_handler_depth: 0
-    })
+    let _ = push_function(mut c, 0)
     let entry = ast.entry_effect
     let result = compile_effect_node(mut c, ast, entry)?
-    let _ = c.emit(Inst { op: .Succeed, a: result, b: 0, c: 0, imm: 0 })
+    c.emit_a(.Succeed, result)
     {
         let root_meta = FuncMeta {
             entry_pc: 0
