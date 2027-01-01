@@ -272,6 +272,44 @@ test "javascript arithmetic promotion and division edge cases" {
     }
 }
 
+test "inline int binary fast path preserves overflow modulo and equality boundaries" {
+    let sut = Limits.default_limits()
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(9223372036854775807 + 1)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => {
+            assert x == -std.i64.to_f64(std.i64.MIN)
+        }
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed((-9223372036854775807 - 1) - 1)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert x < 0.0
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed((-9223372036854775807 - 1) * -1)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => {
+            assert x == -std.i64.to_f64(std.i64.MIN)
+        }
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed((-9223372036854775807 - 1) % -1)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => {
+            assert std.f64.to_bits(x) == 9223372036854775808u64
+        }
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(5 % 0)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => assert std.f64.is_nan(x)
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(-0.0 === 0.0)", [], [], sut) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed((0 / 0) !== (0 / 0))", [], [], sut) {
+        M1Outcome { status: .Done { value: .Bool { value: b }, .. }, .. } => assert b
+        _ => assert false
+    }
+}
+
 test "javascript equality, comparisons, truthiness and type errors" {
     let sut = Limits.default_limits()
     match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1 === 1.0)", [], [], sut) {
@@ -4152,13 +4190,13 @@ test "M2 shared string concat budget and intern_str_pair reallocation" {
             let (vm2, a2, b2) = prewarm_string_pair_vm(p)
             let base2 = vm2.memory_bytes
             vm2.limits.max_memory_bytes = base2 + 11u64
-            match eval_binary(mut vm2, .StrConcat, Value.Str { idx: a2 }, Value.Str { idx: b2 }) {
+            match eval_binary_slow(mut vm2, .StrConcat, Value.Str { idx: a2 }, Value.Str { idx: b2 }) {
                 .Err(.Limit { kind }) => assert kind == LimitKind.Memory
                 _ => assert false
             }
             assert vm2.memory_bytes == base2
             vm2.limits.max_memory_bytes = base2 + 12u64
-            match eval_binary(mut vm2, .StrConcat, Value.Str { idx: a2 }, Value.Str { idx: b2 }) {
+            match eval_binary_slow(mut vm2, .StrConcat, Value.Str { idx: a2 }, Value.Str { idx: b2 }) {
                 .Ok(v) => match v {
                     .Str { idx } => {
                         assert vm2.get_str(idx) == .Some("abcdefghijkl")
@@ -9602,6 +9640,7 @@ priv fn cap_invariant_vm() -> Vm {
         result_idx: 0
         env: Value.Unit
         fn_id: 0
+        entry_pc: 0
         env_idx: std.u32.MAX
         frame_depth: 0
         ret_pc: 0
@@ -9702,6 +9741,7 @@ test "discard_active_state and interrupt_fiber retain cleared stack capacities" 
             result_idx: 0
             env: Value.Unit
             fn_id: 0
+            entry_pc: 0
             env_idx: std.u32.MAX
             frame_depth: 0
             ret_pc: 0
