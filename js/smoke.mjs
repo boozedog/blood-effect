@@ -1777,4 +1777,226 @@ for (const [label, value] of [
   assertEqual(run.value, value, `bigint ${label} round-trips through Wasm`);
 }
 
+// ---------------------------------------------------------------------------
+// parseJsonExact fast path parity: V8 JSON.parse for safe-payload responses,
+// exact BigInt fallback for 16+ digit runs and overflow-prone exponents.
+// Exercises the unexported parser through loadBloodEffect with a mock
+// WebAssembly.Instance whose dispatch returns raw response JSON bytes.
+// ---------------------------------------------------------------------------
+const emptyWasmModule = new WebAssembly.Module(
+  new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+);
+const emptyWasmInstance = new WebAssembly.Instance(emptyWasmModule, {});
+const mockMemory = new WebAssembly.Memory({ initial: 1 });
+let mockResponseBytes = encoder.encode("{}");
+const mockExports = {
+  memory: mockMemory,
+  __wasm_call_ctors() {},
+  blood_alloc() {
+    return 4096;
+  },
+  blood_free() {},
+  blood_effect_abi_version() {
+    return 1;
+  },
+  blood_effect_dispatch() {
+    return 1n;
+  },
+  blood_effect_response_len() {
+    return mockResponseBytes.length;
+  },
+  blood_effect_response_copy(_handle, ptr, len) {
+    const copied = Math.min(len, mockResponseBytes.length);
+    new Uint8Array(mockMemory.buffer, ptr, copied).set(mockResponseBytes.subarray(0, copied));
+    return mockResponseBytes.length;
+  },
+  blood_effect_response_free() {},
+};
+const mockInstance = new Proxy(emptyWasmInstance, {
+  get(target, property, receiver) {
+    if (property === "exports") {
+      return mockExports;
+    }
+    return Reflect.get(target, property, receiver);
+  },
+});
+assert(mockInstance instanceof WebAssembly.Instance, "mock wrapper is a WebAssembly.Instance");
+const mockClient = await loadBloodEffect(mockInstance);
+function parseJsonMock(text, forceFallback = false) {
+  mockResponseBytes = encoder.encode(
+    forceFallback ? `{"v":${text},"s":"1234567890123456"}` : `{"v":${text}}`,
+  );
+  return mockClient.dispatch("{}").v;
+}
+function assertThrowsSyntaxError(fn, message) {
+  let error;
+  try {
+    fn();
+  } catch (caught) {
+    error = caught;
+  }
+  assert(error instanceof SyntaxError, message);
+}
+
+for (const json of [
+  "0",
+  "1",
+  "-42",
+  "3.5",
+  "-2.5e-3",
+  "1e20",
+  "true",
+  "false",
+  "null",
+  '""',
+  '"hello"',
+]) {
+  assertEqual(parseJsonMock(json), JSON.parse(json), `parseJsonExact fast path matches JSON.parse for ${json}`);
+}
+for (const json of [
+  "[1,2,3]",
+  '{"a":1,"b":[true,false,null,"x",12.5],"c":{"d":-7}}',
+]) {
+  assertDeepEqual(parseJsonMock(json), JSON.parse(json), `parseJsonExact fast path matches JSON.parse for ${json}`);
+}
+assertEqual(parseJsonMock("-0"), -0, "parseJsonExact fast path preserves -0");
+assertEqual(parseJsonMock("999999999999999"), 999999999999999, "15-digit integer stays a Number");
+assertEqual(parseJsonMock("1000000000000000"), 1000000000000000, "16-digit safe integer stays a Number");
+assertEqual(parseJsonMock("9007199254740991"), 9007199254740991, "MAX_SAFE_INTEGER stays a Number");
+assertEqual(parseJsonMock("-9007199254740991"), -9007199254740991, "negative MAX_SAFE_INTEGER stays a Number");
+assertEqual(
+  parseJsonMock("9007199254740992"),
+  9007199254740992n,
+  "MAX_SAFE_INTEGER + 1 becomes BigInt",
+);
+assertEqual(
+  parseJsonMock("-9007199254740992"),
+  -9007199254740992n,
+  "negative MAX_SAFE_INTEGER - 1 becomes BigInt",
+);
+assertEqual(
+  parseJsonMock("9007199254740993"),
+  9007199254740993n,
+  "16-digit unsafe integer becomes exact BigInt",
+);
+assertEqual(
+  parseJsonMock("-9007199254740993"),
+  -9007199254740993n,
+  "negative 16-digit unsafe integer becomes exact BigInt",
+);
+assertEqual(
+  parseJsonMock("18446744073709551615"),
+  18446744073709551615n,
+  "u64 max integer becomes exact BigInt",
+);
+assertEqual(
+  parseJsonMock("-9223372036854775808"),
+  -9223372036854775808n,
+  "i64 min integer becomes exact BigInt",
+);
+for (const [json, expected] of [
+  ["-0.0", -0],
+  ["-0e0", -0],
+  ["-0e+10", -0],
+  ["-1e-400", -0],
+]) {
+  for (const forceFallback of [false, true]) {
+    assertEqual(
+      parseJsonMock(json, forceFallback),
+      expected,
+      `non-integer -0 form ${json} preserved (${forceFallback ? "forced fallback" : "default"} path)`,
+    );
+  }
+}
+for (const json of ["1e100", "1e308", "1e-400"]) {
+  assertEqual(
+    parseJsonMock(json),
+    JSON.parse(json),
+    `3-digit finite exponent matches JSON.parse: ${json}`,
+  );
+}
+for (const json of ["-1e309", "1.8e308", "1e0309", "1e000309", "1e+00309"]) {
+  assertThrowsSyntaxError(
+    () => parseJsonMock(json),
+    `parseJsonExact rejects overflow exponent: ${json}`,
+  );
+}
+const bigPayload = parseJsonMock(
+  '{"handle":18446744073709551615,"nested":[1,2.5,-7,true,false,null,"ok"],"s":"1234567890123456","z":-0}',
+);
+assertEqual(bigPayload.z, -0, "exact fallback preserves -0");
+assert(bigPayload !== null && typeof bigPayload === "object", "nested big payload parses to object");
+assertEqual(bigPayload.handle, 18446744073709551615n, "nested 20-digit integer becomes exact BigInt");
+assertEqual(bigPayload.s, "1234567890123456", "16+ digit string content survives fallback");
+assertDeepEqual(bigPayload.nested, [1, 2.5, -7, true, false, null, "ok"], "nested array survives fallback");
+assertEqual(
+  parseJsonMock('{"text":"prefix-1234567890123456-suffix","n":42}').text,
+  "prefix-1234567890123456-suffix",
+  "16-digit run inside a JSON string preserves exact text",
+);
+assertEqual(
+  parseJsonMock("9007199254740993e0"),
+  JSON.parse("9007199254740993e0"),
+  "exponent notation with 16+ mantissa digits matches JSON.parse",
+);
+const protoParsed = parseJsonMock('{"__proto__":{"polluted":true},"a":1}');
+assert(
+  Object.prototype.hasOwnProperty.call(protoParsed, "__proto__"),
+  "parseJsonExact fast path defines __proto__ as an own property",
+);
+assertEqual(Object.getPrototypeOf(protoParsed), Object.prototype, "parseJsonExact fast path keeps plain prototype");
+assertEqual(Object.prototype.polluted, undefined, "parseJsonExact fast path does not pollute Object.prototype");
+assertEqual(protoParsed.a, 1, "parseJsonExact fast path preserves sibling field next to __proto__");
+const protoFallback = parseJsonMock(
+  '{"__proto__":{"polluted":true},"a":1,"s":"1234567890123456"}',
+);
+assert(
+  Object.prototype.hasOwnProperty.call(protoFallback, "__proto__"),
+  "parseJsonExact fallback defines __proto__ as an own property",
+);
+assertEqual(Object.getPrototypeOf(protoFallback), Object.prototype, "parseJsonExact fallback keeps plain prototype");
+assertEqual(Object.prototype.polluted, undefined, "parseJsonExact fallback does not pollute Object.prototype");
+assertEqual(protoFallback.a, 1, "parseJsonExact fallback preserves sibling field next to __proto__");
+for (const forceFallback of [false, true]) {
+  const duplicate = parseJsonMock('{"a":1,"a":2}', forceFallback);
+  assertEqual(
+    duplicate.a,
+    2,
+    `duplicate keys last-wins (${forceFallback ? "fallback" : "fast"} path)`,
+  );
+}
+assertDeepEqual(
+  parseJsonMock('{"$int":"18446744073709551615"}'),
+  { $int: "18446744073709551615" },
+  "parseJsonExact preserves $int wire objects for decodeWireValue",
+);
+for (const json of ["01", "-00", "0000000000000001", "-0000000000000000"]) {
+  for (const forceFallback of [false, true]) {
+    assertThrowsSyntaxError(
+      () => parseJsonMock(json, forceFallback),
+      `parseJsonExact rejects leading zero ${JSON.stringify(json)} (${forceFallback ? "fallback" : "fast"} path)`,
+    );
+  }
+}
+assertThrowsSyntaxError(
+  () => parseJsonMock('[01,"1234567890123456"]'),
+  "parseJsonExact rejects leading zero inside fallback array",
+);
+for (const malformed of [
+  "",
+  "{",
+  "[1,]",
+  '{"a":}',
+  "nul",
+  "1e999",
+  "1e+999",
+  "1234567890123456 9",
+  '{"a":1234567890123456,}',
+]) {
+  assertThrowsSyntaxError(
+    () => parseJsonMock(malformed),
+    `parseJsonExact rejects malformed JSON: ${JSON.stringify(malformed)}`,
+  );
+}
+
 console.log(`ok: ${assertions} assertions passed`);

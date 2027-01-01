@@ -219,10 +219,21 @@ function toBigInt(value: unknown, what = "handle"): bigint {
   throw new TypeError(`blood-effect: invalid ${what}`);
 }
 
+// A 16+ digit run can hold an integer outside Number's safe range, so it must
+// go through the exact parser. Any 16+ digit run (even inside a string) is a
+// safe, conservative fallback trigger.
+const JSON_UNSAFE_DIGITS = /[0-9]{16}/;
+// Exponents with 3+ digits can overflow to Infinity, which the exact parser
+// rejects while JSON.parse would return Infinity.
+const JSON_UNSAFE_EXPONENT = /[eE][+-]?[0-9]{3}/;
+
 // Exact JSON parser: JSON integers outside Number's safe range become BigInt.
 // Wasm handles are opaque u64 values (std.hot tags high bits) and must survive
 // compile -> step/resume/drop without precision loss.
 function parseJsonExact(text: string): unknown {
+  if (!JSON_UNSAFE_DIGITS.test(text) && !JSON_UNSAFE_EXPONENT.test(text)) {
+    return JSON.parse(text);
+  }
   let i = 0;
   const n = text.length;
 
@@ -270,6 +281,7 @@ function parseJsonExact(text: string): unknown {
     if (text[i] === "-") {
       i += 1;
     }
+    const intStart = i;
     let digits = 0;
     while (i < n && text.charCodeAt(i) >= 48 && text.charCodeAt(i) <= 57) {
       i += 1;
@@ -277,6 +289,9 @@ function parseJsonExact(text: string): unknown {
     }
     if (digits === 0) {
       fail("invalid number");
+    }
+    if (digits > 1 && text.charCodeAt(intStart) === 48) {
+      fail("leading zero");
     }
     let isInteger = true;
     if (text[i] === ".") {
@@ -310,7 +325,10 @@ function parseJsonExact(text: string): unknown {
     if (isInteger) {
       const big = BigInt(raw);
       const magnitude = big < 0n ? -big : big;
-      return magnitude <= SAFE_INT ? Number(big) : big;
+      if (magnitude <= SAFE_INT) {
+        return raw === "-0" ? -0 : Number(big);
+      }
+      return big;
     }
     const value = Number(raw);
     if (!Number.isFinite(value)) {
