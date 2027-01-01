@@ -663,7 +663,8 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
 
 test "value and instruction sizes stay within the 16-byte budget" {
     assert std.mem.size_of<Value>() <= 16
-    assert std.mem.size_of<Inst>() <= 16
+    assert std.mem.size_of<Inst>() == 12
+    assert std.mem.size_of<FuncMeta>() == 12
     assert std.mem.size_of<Op>() <= 1
 }
 

@@ -136,7 +136,7 @@ priv struct RefUpdateState {
 struct Fiber {
     state: FiberState
     fn_id: u32
-    parent: i64
+    parent: u32
     children: Vec<u32>
     regs: Vec<Value>
     frames: Vec<Frame>
@@ -149,8 +149,8 @@ struct Fiber {
     pending_dst: u16
     pending_tool_id: u32
     pending_args: Value
-    await_group: i64
-    owner_group: i64
+    await_group: u32
+    owner_group: u32
     job_index: u32
     result: Value
     error_pending: bool
@@ -160,15 +160,15 @@ struct Fiber {
     wait_kind: WaitKind
     waiting_on: u32
     waiting_dst: u16
-    race_gid: i64
+    race_gid: u32
     timeout_deadline: u64
     timeout_has_deadline: bool
     joiners: Vec<u32>
     ref_updates: Vec<RefUpdateState>
-    frames_cap: u64
-    handlers_cap: u64
-    array_ops_cap: u64
-    ref_updates_cap: u64
+    frames_cap: u32
+    handlers_cap: u32
+    array_ops_cap: u32
+    ref_updates_cap: u32
 }
 
 /// Result of one `step` or `resume_tools` call. `logs` is the delta since the
@@ -293,10 +293,10 @@ pub struct Vm {
     groups: Vec<AwaitGroup>
     race_groups: Vec<RaceGroup>
     ref_updates: Vec<RefUpdateState>
-    frames_cap: u64
-    handlers_cap: u64
-    array_ops_cap: u64
-    ref_updates_cap: u64
+    frames_cap: u32
+    handlers_cap: u32
+    array_ops_cap: u32
+    ref_updates_cap: u32
     arrays_elems_cap: u64
     arrays_spans_cap: u64
     // Charged expansion capacities for the string/object arenas. Arena
@@ -385,7 +385,11 @@ priv fn mem_size_of_value() -> u64 {
 }
 
 priv fn mem_size_of_inst() -> u64 {
-    16
+    std.mem.size_of<Inst>()
+}
+
+priv fn mem_size_of_func_meta() -> u64 {
+    std.mem.size_of<FuncMeta>()
 }
 
 priv fn mem_size_of_fiber() -> u64 {
@@ -564,12 +568,15 @@ priv fn reserve_fiber_children(mut vm: Vm, parent: u32, target: u64) {
 priv fn push_array_op_charged(mut vm: Vm, state: ArrayOpState) -> Result<(), LimitKind> {
     let old_len = vm.array_ops.len()
     let new_len = memory_add_cost(old_len, 1u64)?
-    let plan = vec_growth_plan(vm.array_ops_cap, new_len, mem_size_of_array_op(), 1u64)?
+    let plan = vec_growth_plan(vm.array_ops_cap.to_u64(), new_len, mem_size_of_array_op(), 1u64)?
+    if plan.target > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
     charge_memory(mut vm, plan.cost)?
     if plan.target > old_len {
         std.Vec.reserve(mut vm.array_ops, plan.target - old_len)
     }
-    vm.array_ops_cap = plan.target
+    vm.array_ops_cap = plan.target.to_u32()
     vm.array_ops.push(state)
     .Ok(())
 }
@@ -585,7 +592,7 @@ priv fn program_memory(p: Program) -> u64 {
     for t in p.tools {
         total += t.len() + 16
     }
-    total += p.functions.len() * 16
+    total += p.functions.len() * mem_size_of_func_meta()
     total
 }
 
@@ -3373,7 +3380,7 @@ priv fn spawn_job(
     vm.fibers.push(Fiber {
         state: .Runnable
         fn_id: spec.fn_id
-        parent: parent.to_i64()
+        parent
         children: Vec.new()
         regs
         frames
@@ -3386,8 +3393,8 @@ priv fn spawn_job(
         pending_dst: 0
         pending_tool_id: 0
         pending_args: Value.Unit
-        await_group: -1
-        owner_group: group_id.to_i64()
+        await_group: std.u32.MAX
+        owner_group: group_id
         job_index
         result: Value.Unit
         error_pending: false
@@ -3397,7 +3404,7 @@ priv fn spawn_job(
         wait_kind: .None
         waiting_on: std.u32.MAX
         waiting_dst: 0
-        race_gid: -1
+        race_gid: std.u32.MAX
         timeout_deadline: 0
         timeout_has_deadline: false
         joiners: Vec.new()
@@ -3811,7 +3818,7 @@ priv fn clear_fiber_wait(mut vm: Vm, fi: u64) {
         fview[fi].wait_kind = .None
         fview[fi].waiting_on = std.u32.MAX
         fview[fi].waiting_dst = 0
-        fview[fi].race_gid = -1
+        fview[fi].race_gid = std.u32.MAX
         fview[fi].timeout_deadline = 0
         fview[fi].timeout_has_deadline = false
         fview[fi].wake_at = 0
@@ -3975,7 +3982,7 @@ priv fn notify_race_groups(
                                         let fview = std.Vec.view_of(vm.fibers)
                                         fview[parent].state == FiberState.WaitingFiber
                                             && fview[parent].wait_kind == WaitKind.Race
-                                            && fview[parent].race_gid == gid.to_i64()
+                                            && fview[parent].race_gid == gid
                                     }
                                     if waiting {
                                         fiber_write_reg(mut vm, parent_u32, base, dst, payload)
@@ -4007,7 +4014,7 @@ priv fn notify_race_groups(
                                             let fview = std.Vec.view_of(vm.fibers)
                                             fview[parent].state == FiberState.WaitingFiber
                                                 && fview[parent].wait_kind == WaitKind.Race
-                                                && fview[parent].race_gid == gid.to_i64()
+                                                && fview[parent].race_gid == gid
                                         }
                                         if waiting {
                                             let fview = std.Vec.view_of_mut(mut vm.fibers)
@@ -4091,7 +4098,7 @@ priv fn spawn_fork(
     vm.fibers.push(Fiber {
         state: .Runnable
         fn_id
-        parent: parent.to_i64()
+        parent
         children: Vec.new()
         regs
         frames
@@ -4104,8 +4111,8 @@ priv fn spawn_fork(
         pending_dst: 0
         pending_tool_id: 0
         pending_args: Value.Unit
-        await_group: -1
-        owner_group: -1
+        await_group: std.u32.MAX
+        owner_group: std.u32.MAX
         job_index: 0
         result: Value.Unit
         error_pending: false
@@ -4115,7 +4122,7 @@ priv fn spawn_fork(
         wait_kind: .None
         waiting_on: std.u32.MAX
         waiting_dst: 0
-        race_gid: -1
+        race_gid: std.u32.MAX
         timeout_deadline: 0
         timeout_has_deadline: false
         joiners: Vec.new()
@@ -4224,18 +4231,18 @@ priv fn interrupt_fiber(mut vm: Vm, root_idx: u32) -> Result<(), LimitKind> {
             let fview = std.Vec.view_of(vm.fibers)
             fview[i].race_gid
         }
-        if ag >= 0 {
-            deactivate_group(mut vm, ag.to_u32())
+        if ag != std.u32.MAX {
+            deactivate_group(mut vm, ag)
         }
-        if rg >= 0 {
-            deactivate_race_group(mut vm, rg.to_u32())
+        if rg != std.u32.MAX {
+            deactivate_race_group(mut vm, rg)
         }
         clear_fiber_wait(mut vm, i)
         {
             let fview = std.Vec.view_of_mut(mut vm.fibers)
             fview[i].state = FiberState.Interrupted
             fview[i].interrupted = true
-            fview[i].await_group = -1
+            fview[i].await_group = std.u32.MAX
         }
         let k = kids.len()
         while k > 0 {
@@ -4275,8 +4282,8 @@ priv fn interrupt_fiber(mut vm: Vm, root_idx: u32) -> Result<(), LimitKind> {
             fview[i].handlers.clear()
             fview[i].array_ops.clear()
             fview[i].ref_updates.clear()
-            fview[i].await_group = -1
-            fview[i].race_gid = -1
+            fview[i].await_group = std.u32.MAX
+            fview[i].race_gid = std.u32.MAX
         }
         if vm.live_fibers > 0 {
             vm.live_fibers -= 1
@@ -4490,13 +4497,16 @@ priv fn push_sync_callback_frame(
         .Err(kind) => return .Err(OpFail.Limit { kind })
     }
     let frame_plan = match vec_growth_plan(
-        vm.frames_cap,
+        vm.frames_cap.to_u64(),
         new_frames_len,
         mem_size_of_frame(),
         1u64,
     ) {
         .Ok(v) => v
         .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    if frame_plan.target > std.u32.MAX.to_u64() {
+        return .Err(OpFail.Limit { kind: .Memory })
     }
     let cost = match memory_add_cost(regs_plan.cost, frame_plan.cost) {
         .Ok(v) => v
@@ -4524,7 +4534,7 @@ priv fn push_sync_callback_frame(
     if frame_plan.target > old_frames_len {
         std.Vec.reserve(mut vm.frames, frame_plan.target - old_frames_len)
     }
-    vm.frames_cap = frame_plan.target
+    vm.frames_cap = frame_plan.target.to_u32()
     vm.frames.push(Frame {
         fn_id
         ret_pc
@@ -5244,7 +5254,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                 }
                 let frame_plan = match vec_growth_plan(
-                    vm.frames_cap,
+                    vm.frames_cap.to_u64(),
                     new_frames_len,
                     mem_size_of_frame(),
                     1u64,
@@ -5254,6 +5264,10 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         vm.pc = pc
                         return limit_status(mut vm, kind)
                     }
+                }
+                if frame_plan.target > std.u32.MAX.to_u64() {
+                    vm.pc = pc
+                    return limit_status(mut vm, .Memory)
                 }
                 let cost = match memory_add_cost(regs_plan.cost, frame_plan.cost) {
                     .Ok(v) => v
@@ -5296,7 +5310,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 if frame_plan.target > old_frames_len {
                     std.Vec.reserve(mut vm.frames, frame_plan.target - old_frames_len)
                 }
-                vm.frames_cap = frame_plan.target
+                vm.frames_cap = frame_plan.target.to_u32()
                 vm.frames.push(Frame {
                     fn_id: inst.imm
                     ret_pc: pc + 1
@@ -5728,7 +5742,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 let already_awaiting = {
                     let fview = std.Vec.view_of(vm.fibers)
                     if af_current < fview.len() {
-                        fview[af_current].await_group >= 0
+                        fview[af_current].await_group != std.u32.MAX
                     } else {
                         false
                     }
@@ -5816,7 +5830,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 {
                     let fview = std.Vec.view_of_mut(mut vm.fibers)
                     if af < fview.len() {
-                        fview[af].await_group = group_id.to_i64()
+                        fview[af].await_group = group_id
                     }
                 }
                 write_reg(mut vm, base, inst.a, Value.Array { idx: handles_arr })
@@ -5848,15 +5862,15 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                 }
                 let af = vm.active_fiber.to_u64()
-                let group_id: i64 = {
+                let gid: u32 = {
                     let fview = std.Vec.view_of(vm.fibers)
                     if af < fview.len() {
                         fview[af].await_group
                     } else {
-                        -1
+                        std.u32.MAX
                     }
                 }
-                if group_id < 0 {
+                if gid == std.u32.MAX {
                     match route_runtime_message(mut vm, "TypeError: AWAIT_ALL without FORK_ALL") {
                         .Handler { target } => continue(target)
                         .Failed { error } => {
@@ -5869,7 +5883,6 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         }
                     }
                 }
-                let gid = group_id.to_u32()
                 let group = match get_group(vm, gid) {
                     .Some(g) => g
                     .None => match route_runtime_message(mut vm, "TypeError: invalid AWAIT_ALL group") {
@@ -5921,7 +5934,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     {
                         let fview = std.Vec.view_of_mut(mut vm.fibers)
                         if af < fview.len() {
-                            fview[af].await_group = -1
+                            fview[af].await_group = std.u32.MAX
                         }
                     }
                     continue(pc + 1)
@@ -5952,7 +5965,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                 }
                 let plan = match vec_growth_plan(
-                    vm.handlers_cap,
+                    vm.handlers_cap.to_u64(),
                     new_len,
                     mem_size_of_handler_entry(),
                     2u64,
@@ -5962,6 +5975,10 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         vm.pc = pc
                         return limit_status(mut vm, kind)
                     }
+                }
+                if plan.target > std.u32.MAX.to_u64() {
+                    vm.pc = pc
+                    return limit_status(mut vm, .Memory)
                 }
                 match charge_memory(mut vm, plan.cost) {
                     .Ok(_) => {}
@@ -5973,7 +5990,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 if plan.target > len {
                     std.Vec.reserve(mut vm.handlers, plan.target - len)
                 }
-                vm.handlers_cap = plan.target
+                vm.handlers_cap = plan.target.to_u32()
                 let saved = vm.handlers.len().to_u32()
                 vm.handlers.push(HandlerEntry {
                     handler_pc: inst.imm
@@ -6661,7 +6678,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                 }
                 let frame_plan = match vec_growth_plan(
-                    vm.frames_cap,
+                    vm.frames_cap.to_u64(),
                     new_frames_len,
                     mem_size_of_frame(),
                     1u64,
@@ -6673,7 +6690,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                 }
                 let update_plan = match vec_growth_plan(
-                    vm.ref_updates_cap,
+                    vm.ref_updates_cap.to_u64(),
                     new_ref_updates_len,
                     mem_size_of_ref_update(),
                     1u64,
@@ -6683,6 +6700,12 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         vm.pc = pc
                         return limit_status(mut vm, kind)
                     }
+                }
+                if frame_plan.target > std.u32.MAX.to_u64()
+                    || update_plan.target > std.u32.MAX.to_u64()
+                {
+                    vm.pc = pc
+                    return limit_status(mut vm, .Memory)
                 }
                 let a = match memory_add_cost(regs_plan.cost, frame_plan.cost) {
                     .Ok(v) => v
@@ -6728,7 +6751,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 if frame_plan.target > old_frames_len {
                     std.Vec.reserve(mut vm.frames, frame_plan.target - old_frames_len)
                 }
-                vm.frames_cap = frame_plan.target
+                vm.frames_cap = frame_plan.target.to_u32()
                 vm.frames.push(Frame {
                     fn_id: inst.imm
                     ret_pc: pc + 1
@@ -6742,7 +6765,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 if update_plan.target > old_ref_updates_len {
                     std.Vec.reserve(mut vm.ref_updates, update_plan.target - old_ref_updates_len)
                 }
-                vm.ref_updates_cap = update_plan.target
+                vm.ref_updates_cap = update_plan.target.to_u32()
                 let reuse_env = match vm.ref_env_reuse.get_cloned(pc.to_u64()) {
                     .Some(flag) => flag == 1u8
                     .None => false
@@ -6868,7 +6891,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     fview[ai].waiting_on = tidx
                     fview[ai].waiting_dst = inst.a
                     fview[ai].timeout_has_deadline = false
-                    fview[ai].race_gid = -1
+                    fview[ai].race_gid = std.u32.MAX
                 }
                 vm.pc = pc + 1
                 return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
@@ -7068,7 +7091,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             let fview = std.Vec.view_of_mut(mut vm.fibers)
                             fview[af].state = FiberState.WaitingFiber
                             fview[af].wait_kind = WaitKind.Race
-                            fview[af].race_gid = gid.to_i64()
+                            fview[af].race_gid = gid
                             fview[af].waiting_on = std.u32.MAX
                             fview[af].waiting_dst = inst.a
                             fview[af].timeout_has_deadline = false
@@ -7203,7 +7226,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     fview[af].waiting_dst = inst.a
                     fview[af].timeout_deadline = deadline
                     fview[af].timeout_has_deadline = true
-                    fview[af].race_gid = -1
+                    fview[af].race_gid = std.u32.MAX
                 }
                 vm.pc = pc + 1
                 return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
@@ -7233,7 +7256,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     fview[af].state = FiberState.WaitingTimer
                     fview[af].wake_at = wake
                     fview[af].wait_kind = .None
-                    fview[af].race_gid = -1
+                    fview[af].race_gid = std.u32.MAX
                     fview[af].timeout_has_deadline = false
                 }
                 vm.pc = pc + 1
@@ -7381,14 +7404,13 @@ priv fn handle_child_failed_group(
     if ci >= vm.fibers.len() {
         return .Ok(())
     }
-    let parent_i64 = {
+    let parent = {
         let fview = std.Vec.view_of(vm.fibers)
         fview[ci].parent
     }
-    if parent_i64 < 0 {
+    if parent == std.u32.MAX {
         return .Ok(())
     }
-    let parent = parent_i64.to_u32()
     let pi = parent.to_u64()
     if pi >= vm.fibers.len() {
         return .Ok(())
@@ -7400,21 +7422,20 @@ priv fn handle_child_failed_group(
     if !fiber_state_live(parent_state) {
         return .Ok(())
     }
-    let gid_i64 = {
+    let gid = {
         let fview = std.Vec.view_of(vm.fibers)
         fview[pi].await_group
     }
-    if gid_i64 < 0 {
+    if gid == std.u32.MAX {
         return .Ok(())
     }
     let child_owner = {
         let fview = std.Vec.view_of(vm.fibers)
         fview[ci].owner_group
     }
-    if child_owner != gid_i64 {
+    if child_owner != gid {
         return .Ok(())
     }
-    let gid = gid_i64.to_u32()
     let group = match get_group(vm, gid) {
         .Some(g) => g
         .None => return .Ok(())
@@ -7432,8 +7453,8 @@ priv fn handle_child_failed_group(
         let is_sibling = {
             let fview = std.Vec.view_of(vm.fibers)
             k != ci
-                && fview[k].parent == parent_i64
-                && fview[k].owner_group == gid_i64
+                && fview[k].parent == parent
+                && fview[k].owner_group == gid
                 && fiber_state_live(fview[k].state)
         }
         if is_sibling {
@@ -7454,7 +7475,7 @@ priv fn handle_child_failed_group(
                 fview[pi].pending_args = Value.Unit
             }
             fview[pi].state = FiberState.Runnable
-            fview[pi].await_group = -1
+            fview[pi].await_group = std.u32.MAX
             fview[pi].resume_failure = .Some(payload)
         }
     }
@@ -7495,29 +7516,27 @@ priv fn handle_child_done(
         .Ok(_) => {}
         .Err(kind) => return .Err(limit_status(mut vm, kind))
     }
-    let parent_i64 = {
+    let parent = {
         let fview = std.Vec.view_of(vm.fibers)
         fview[ci].parent
     }
-    if parent_i64 < 0 {
+    if parent == std.u32.MAX {
         return .Ok(())
     }
-    let parent = parent_i64.to_u32()
     let pi = parent.to_u64()
     if pi >= vm.fibers.len() {
         return .Ok(())
     }
-    let gid_i64 = {
+    let gid = {
         let fview = std.Vec.view_of(vm.fibers)
         fview[pi].await_group
     }
-    if gid_i64 < 0 {
+    if gid == std.u32.MAX {
         return .Ok(())
     }
-    if child_owner != gid_i64 {
+    if child_owner != gid {
         return .Ok(())
     }
-    let gid = gid_i64.to_u32()
     let group = match get_group(vm, gid) {
         .Some(g) => g
         .None => return .Ok(())
@@ -7597,7 +7616,7 @@ priv fn handle_child_done(
             let fview = std.Vec.view_of_mut(mut vm.fibers)
             if pi < fview.len() {
                 fview[pi].state = FiberState.Runnable
-                fview[pi].await_group = -1
+                fview[pi].await_group = std.u32.MAX
             }
         }
         deactivate_group(mut vm, gid)
@@ -7613,10 +7632,10 @@ priv fn finish_active_failure(
     if idx == 0 {
         let root_rg = {
             let fview = std.Vec.view_of(vm.fibers)
-            if fview.len() > 0 { fview[0].race_gid } else { -1 }
+            if fview.len() > 0 { fview[0].race_gid } else { std.u32.MAX }
         }
-        if root_rg >= 0 {
-            deactivate_race_group(mut vm, root_rg.to_u32())
+        if root_rg != std.u32.MAX {
+            deactivate_race_group(mut vm, root_rg)
         }
         let n = vm.fibers.len()
         let i = n
@@ -7677,11 +7696,11 @@ priv fn finish_active_failure(
         }
         k -= 1
     }
-    if own_gid >= 0 {
-        deactivate_group(mut vm, own_gid.to_u32())
+    if own_gid != std.u32.MAX {
+        deactivate_group(mut vm, own_gid)
     }
-    if own_rg >= 0 {
-        deactivate_race_group(mut vm, own_rg.to_u32())
+    if own_rg != std.u32.MAX {
+        deactivate_race_group(mut vm, own_rg)
     }
     discard_active_state(mut vm)
     wake_joiners(mut vm, idx, false, payload)
@@ -8062,12 +8081,15 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
             .Ok(v) => v
             .Err(_) => return limit_status(mut vm, .Memory),
         }
-        match vec_growth_plan(vm.frames_cap, next_frames_len, mem_size_of_frame(), 1u64) {
+        match vec_growth_plan(vm.frames_cap.to_u64(), next_frames_len, mem_size_of_frame(), 1u64) {
             .Ok(v) => v
             .Err(kind) => return limit_status(mut vm, kind),
         }
     } else {
-        VecPlan { cost: 0, target: vm.frames_cap }
+        VecPlan { cost: 0, target: vm.frames_cap.to_u64() }
+    }
+    if frame_plan.target > std.u32.MAX.to_u64() {
+        return limit_status(mut vm, .Memory)
     }
     let a = match memory_add_cost(program_memory(vm.program), fiber_plan.cost) {
         .Ok(v) => v
@@ -8090,7 +8112,7 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
         if frame_plan.target > old_frames_len {
             std.Vec.reserve(mut vm.frames, frame_plan.target - old_frames_len)
         }
-        vm.frames_cap = frame_plan.target
+        vm.frames_cap = frame_plan.target.to_u32()
         vm.frames.push(Frame {
             fn_id: 0
             ret_pc: 0
@@ -8113,7 +8135,7 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
     vm.fibers.push(Fiber {
         state: .Runnable
         fn_id: 0
-        parent: -1
+        parent: std.u32.MAX
         children: Vec.new()
         regs: Vec.new()
         frames: Vec.new()
@@ -8126,8 +8148,8 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
         pending_dst: 0
         pending_tool_id: 0
         pending_args: Value.Unit
-        await_group: -1
-        owner_group: -1
+        await_group: std.u32.MAX
+        owner_group: std.u32.MAX
         job_index: 0
         result: Value.Unit
         error_pending: false
@@ -8137,7 +8159,7 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
         wait_kind: .None
         waiting_on: std.u32.MAX
         waiting_dst: 0
-        race_gid: -1
+        race_gid: std.u32.MAX
         timeout_deadline: 0
         timeout_has_deadline: false
         joiners: Vec.new()
