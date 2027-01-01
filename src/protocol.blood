@@ -226,8 +226,8 @@ priv fn u64_node(c: std.json.Cursor, what: str) -> Result<u64, Diagnostic> {
     }
 }
 
-priv fn wire_push_node(mut tree: WireTree, node: WireNode) -> Result<u32, Diagnostic> {
-    if tree.nodes.len() >= std.u32.MAX.to_u64() {
+priv fn wire_push_node(mut tree: WireTree, node: WireNode, limit: u64) -> Result<u32, Diagnostic> {
+    if tree.nodes.len() >= limit {
         return .Err(protocol_diagnostic("wire value exceeds node limit"))
     }
     let idx = tree.nodes.len().to_u32()
@@ -307,6 +307,7 @@ priv fn decode_object_from_cursor(
     c: std.json.Cursor,
     what: str,
     depth: u32,
+    limit: u64,
 ) -> Result<u32, Diagnostic> {
     let it = c
     let local_entries: Vec<WireEntry> = Vec.new()
@@ -317,7 +318,7 @@ priv fn decode_object_from_cursor(
             .Err(_) => return .Err(protocol_diagnostic("malformed JSON object"))
         }
         let key = decode_raw_key(field.key_raw, what)?
-        let child = decode_wire_value_into(mut tree, field.value, what, depth + 1)?
+        let child = decode_wire_value_into(mut tree, field.value, what, depth + 1, limit)?
         local_entries.push(WireEntry { key, node: child })
     }
     let start = tree.entries.len().to_u32()
@@ -333,7 +334,7 @@ priv fn decode_object_from_cursor(
         s: ""
         start
         len
-    })
+    }, limit)
 }
 
 priv fn decode_wire_value_into(
@@ -341,9 +342,13 @@ priv fn decode_wire_value_into(
     c: std.json.Cursor,
     what: str,
     depth: u32,
+    limit: u64,
 ) -> Result<u32, Diagnostic> {
     if depth > 64 {
         return .Err(protocol_diagnostic("wire value nesting exceeds depth limit for ${what}"))
+    }
+    if tree.nodes.len() >= limit {
+        return .Err(protocol_diagnostic("wire value exceeds node limit for ${what}"))
     }
     match json_kind(c, what)? {
         .Null => {
@@ -359,7 +364,7 @@ priv fn decode_wire_value_into(
                 s: ""
                 start: 0
                 len: 0
-            })
+            }, limit)
         }
         .Bool => {
             let value = bool_node(c, what)?
@@ -371,7 +376,7 @@ priv fn decode_wire_value_into(
                 s: ""
                 start: 0
                 len: 0
-            })
+            }, limit)
         }
         .Str => {
             let value = string_node(c, what)?
@@ -383,11 +388,11 @@ priv fn decode_wire_value_into(
                 s: value
                 start: 0
                 len: 0
-            })
+            }, limit)
         }
         .Number => {
             let node = decode_wire_number(c, what)?
-            wire_push_node(mut tree, node)
+            wire_push_node(mut tree, node, limit)
         }
         .Array => {
             let it = c
@@ -398,7 +403,7 @@ priv fn decode_wire_value_into(
                     .Ok(.None) => break
                     .Err(_) => return .Err(protocol_diagnostic("malformed JSON array"))
                 }
-                let child = decode_wire_value_into(mut tree, elem, what, depth + 1)?
+                let child = decode_wire_value_into(mut tree, elem, what, depth + 1, limit)?
                 local_refs.push(child)
             }
             let start = tree.item_refs.len().to_u32()
@@ -414,7 +419,7 @@ priv fn decode_wire_value_into(
                 s: ""
                 start
                 len
-            })
+            }, limit)
         }
         .Object => {
             let probe = c
@@ -423,7 +428,7 @@ priv fn decode_wire_value_into(
                 .Err(_) => return .Err(protocol_diagnostic("malformed JSON object"))
             }
             match first {
-                .None => decode_object_from_cursor(mut tree, c, what, depth),
+                .None => decode_object_from_cursor(mut tree, c, what, depth, limit),
                 .Some(field) => {
                     let second = match try { probe.next_field()? } {
                         .Ok(opt) => opt
@@ -444,7 +449,7 @@ priv fn decode_wire_value_into(
                                 s: ""
                                 start: 0
                                 len: 0
-                            })
+                            }, limit)
                             .None => .Err(protocol_diagnostic("invalid $$int decimal for ${what}"))
                         }
                     } else if single && std.json.key_eq(field.key_raw, "$$float") {
@@ -458,16 +463,16 @@ priv fn decode_wire_value_into(
                                 s: ""
                                 start: 0
                                 len: 0
-                            })
+                            }, limit)
                             .None => .Err(protocol_diagnostic("invalid $$float tag for ${what}"))
                         }
                     } else if single && std.json.key_eq(field.key_raw, "$$obj") {
                         match json_kind(field.value, what)? {
-                            .Object => decode_object_from_cursor(mut tree, field.value, what, depth),
+                            .Object => decode_object_from_cursor(mut tree, field.value, what, depth, limit),
                             _ => .Err(protocol_diagnostic("$$obj must wrap a JSON object for ${what}"))
                         }
                     } else {
-                        decode_object_from_cursor(mut tree, c, what, depth)
+                        decode_object_from_cursor(mut tree, c, what, depth, limit)
                     }
                 }
             }
@@ -475,13 +480,13 @@ priv fn decode_wire_value_into(
     }
 }
 
-priv fn decode_wire_payload(c: std.json.Cursor, what: str) -> Result<WireValue, Diagnostic> {
+priv fn decode_wire_payload(c: std.json.Cursor, what: str, limit: u64) -> Result<WireValue, Diagnostic> {
     let tree = WireTree {
         nodes: Vec.new()
         item_refs: Vec.new()
         entries: Vec.new()
     }
-    let root = decode_wire_value_into(mut tree, c, what, 0)?
+    let root = decode_wire_value_into(mut tree, c, what, 0, limit)?
     .Ok(WireValue { tree, root })
 }
 
@@ -521,8 +526,38 @@ priv fn max_response_bytes() -> u64 {
     4_194_304
 }
 
+/// Hard ceiling for one inbound protocol request, checked before UTF-8 or JSON
+/// parsing. Symmetric with `max_response_bytes`.
+priv fn max_request_bytes() -> u64 {
+    4_194_304
+}
+
+/// Maximum decoded nodes in one resume wire value (matches the response
+/// serializer's node budget).
+priv fn max_wire_nodes() -> u64 {
+    100_000
+}
+
+priv fn max_registry_services() -> u64 {
+    256
+}
+
+priv fn max_registry_tools() -> u64 {
+    256
+}
+
+priv fn max_resume_results() -> u64 {
+    256
+}
+
+/// Maximum compile source bytes; also re-checked by the lexer for direct
+/// Blood callers.
+priv fn max_source_bytes() -> u64 {
+    524_288
+}
+
 priv fn wire_budget() -> WireBudget {
-    WireBudget { nodes_left: 100_000, max_bytes: max_response_bytes() }
+    WireBudget { nodes_left: max_wire_nodes().to_u32(), max_bytes: max_response_bytes() }
 }
 
 priv fn wire_budget_for(vm: Vm) -> WireBudget {
@@ -533,7 +568,7 @@ priv fn wire_budget_for(vm: Vm) -> WireBudget {
         floor_mem
     }
     let cap = if lower < max_response_bytes() { lower } else { max_response_bytes() }
-    WireBudget { nodes_left: 100_000, max_bytes: cap }
+    WireBudget { nodes_left: max_wire_nodes().to_u32(), max_bytes: cap }
 }
 
 priv fn wire_has_room(out: std.bytes.Bytes, budget: WireBudget, need: u64) -> bool {
@@ -1136,7 +1171,7 @@ priv fn decode_version_and_op(root: std.json.Cursor) -> Result<str, Diagnostic> 
     string_node(op_cursor, "op")
 }
 
-priv fn decode_string_array(c: std.json.Cursor, what: str) -> Result<Vec<str>, Diagnostic> {
+priv fn decode_string_array(c: std.json.Cursor, what: str, limit: u64) -> Result<Vec<str>, Diagnostic> {
     match json_kind(c, what)? {
         .Array => {}
         _ => return .Err(protocol_diagnostic("${what} must be a JSON array"))
@@ -1149,6 +1184,9 @@ priv fn decode_string_array(c: std.json.Cursor, what: str) -> Result<Vec<str>, D
             .Ok(.None) => break
             .Err(_) => return .Err(protocol_diagnostic("malformed JSON array"))
         };
+        if out.len() >= limit {
+            return .Err(protocol_diagnostic("${what} exceeds ${limit} entry limit"))
+        }
         out.push(string_node(elem, what)?)
     }
     .Ok(out)
@@ -1167,7 +1205,7 @@ priv fn decode_registry(root: std.json.Cursor) -> Result<(Vec<str>, Vec<str>), D
     }
     match json_field(registry_cursor, "services")? {
         .Some(services_cursor) => {
-            let list = decode_string_array(services_cursor, "registry.services")?
+            let list = decode_string_array(services_cursor, "registry.services", max_registry_services())?
             let i: u64 = 0
             while i < list.len() {
                 match list.get_cloned(i) {
@@ -1192,6 +1230,9 @@ priv fn decode_registry(root: std.json.Cursor) -> Result<(Vec<str>, Vec<str>), D
                     .Ok(.None) => break
                     .Err(_) => return .Err(protocol_diagnostic("malformed JSON array"))
                 };
+                if tools.len() >= max_registry_tools() {
+                    return .Err(protocol_diagnostic("registry.tools exceeds ${max_registry_tools()} entry limit"))
+                }
                 match json_kind(elem, "registry.tools entry")? {
                     .Object => {}
                     _ => return .Err(protocol_diagnostic("registry.tools entries must be JSON objects"))
@@ -1221,6 +1262,9 @@ priv fn decode_compile_request(root: std.json.Cursor) -> Result<CompileRequest, 
         .None => return .Err(protocol_diagnostic("compile request is missing source"))
     }
     let source = string_node(source_cursor, "source")?
+    if source.len() > max_source_bytes() {
+        return .Err(protocol_diagnostic("compile source exceeds 512 KiB byte limit"))
+    }
     let (services, tools) = decode_registry(root)?
     .Ok(CompileRequest { source, services, tools })
 }
@@ -1299,6 +1343,7 @@ priv fn decode_step_request(root: std.json.Cursor) -> Result<StepRequest, Diagno
 priv fn decode_resume_request(root: std.json.Cursor) -> Result<ResumeRequest, Diagnostic> {
     let handle = decode_handle(root)?
     let results: Vec<ResumeResult> = Vec.new()
+    let nodes_left: u64 = max_wire_nodes()
     let results_cursor = match json_field(root, "results")? {
         .Some(c) => c
         .None => return .Err(protocol_diagnostic("resume request is missing results"))
@@ -1314,6 +1359,9 @@ priv fn decode_resume_request(root: std.json.Cursor) -> Result<ResumeRequest, Di
             .Ok(.None) => break
             .Err(_) => return .Err(protocol_diagnostic("malformed JSON array"))
         };
+        if results.len() >= max_resume_results() {
+            return .Err(protocol_diagnostic("results exceeds ${max_resume_results()} entry limit"))
+        }
         match json_kind(elem, "results entry")? {
             .Object => {}
             _ => return .Err(protocol_diagnostic("results entries must be JSON objects"))
@@ -1333,7 +1381,8 @@ priv fn decode_resume_request(root: std.json.Cursor) -> Result<ResumeRequest, Di
             .Some(c) => c
             .None => return .Err(protocol_diagnostic("result is missing ${field_key}"))
         }
-        let payload = decode_wire_payload(payload_cursor, field_key)?
+        let payload = decode_wire_payload(payload_cursor, field_key, nodes_left)?
+        nodes_left -= payload.tree.nodes.len()
         results.push(ResumeResult { call_id, ok, payload })
     }
     .Ok(ResumeRequest { handle, results })
@@ -1445,7 +1494,7 @@ priv fn wire_value_to_vm(mut vm: Vm, w: WireValue) -> Result<Value, LimitKind> {
     wire_tree_to_vm(mut vm, w.tree, root, 0)
 }
 
-priv fn resume_with_results(mut vm: Vm, results: Vec<ResumeResult>) -> VmStatus {
+priv fn resume_with_results(mut vm: Vm, mut results: Vec<ResumeResult>) -> VmStatus {
     if vm.state != VmState.NeedTools {
         let none: Vec<ToolResult> = Vec.new()
         return vm.resume_tools(none.view_of())
@@ -1515,16 +1564,18 @@ priv fn resume_with_results(mut vm: Vm, results: Vec<ResumeResult>) -> VmStatus 
         }
     }
     let tool_results: Vec<ToolResult> = Vec.with_capacity(results.len())
-    let ri2: u64 = 0
-    while ri2 < results.len() {
-        let r = match results.get_cloned(ri2) {
-            .Some(r) => r
-            .None => ResumeResult {
-                call_id: 0
-                ok: false
-                payload: WireValue { tree: WireTree { nodes: Vec.new(), item_refs: Vec.new(), entries: Vec.new() }, root: 0 }
+    while results.len() > 0 {
+        let r = match try { results.swap_remove(0)? } {
+            .Ok(r) => r
+            .Err(_) => {
+                return VmStatus.Rejected {
+                    error: protocol_state_diagnostic("malformed resume result")
+                    logs: Vec.new()
+                }
             }
         }
+        let call_id = r.call_id
+        let ok = r.ok
         let payload = match wire_value_to_vm(mut vm, r.payload) {
             .Ok(v) => v
             .Err(kind) => {
@@ -1533,8 +1584,7 @@ priv fn resume_with_results(mut vm: Vm, results: Vec<ResumeResult>) -> VmStatus 
                 return VmStatus.LimitExceeded { limit: kind, logs: Vec.new() }
             }
         }
-        tool_results.push(ToolResult { call_id: r.call_id, ok: r.ok, payload })
-        ri2 += 1
+        tool_results.push(ToolResult { call_id, ok, payload })
     }
     vm.resume_tools(tool_results.view_of())
 }
@@ -1588,7 +1638,7 @@ priv fn execute_resume(mut out: std.bytes.Bytes, move req: ResumeRequest) {
     let results = req.results
     let staged = std.hot.try_with_box_mut<Vm, Vec<u8>>(handle, |mut vm: Vm| -> Vec<u8> {
         let buf = std.bytes.Bytes.new()
-        let status = resume_with_results(mut vm, results)
+        let status = resume_with_results(mut vm, mut results)
         write_status(mut buf, mut vm, status)
         buf.into_vec()
     })
@@ -1607,6 +1657,10 @@ priv fn execute_drop(mut out: std.bytes.Bytes, handle: u64) {
 }
 
 priv fn handle_request(mut out: std.bytes.Bytes, request: [u8]) {
+    if request.len() > max_request_bytes() {
+        write_rejected(mut out, protocol_diagnostic("request exceeds 4 MiB byte limit"))
+        return
+    }
     match try { std.bytes.validate_utf8(request)? } {
         .Ok(_) => {}
         .Err(_) => {
@@ -2398,11 +2452,11 @@ test "response cap enforces exact byte ceiling for done strings" {
     near_step.push("}")
     assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(near_step)).view_of()).contains("\"status\":\"need_tools\"")
 
-    let near_req = std.bytes.Bytes.with_capacity(response_cap + 256)
+    let near_req = std.bytes.Bytes.with_capacity(max_request_bytes() + 256)
     near_req.push_str("{\"v\":1,\"op\":\"resume\",\"handle\":")
     near_req.push_u64(near_handle)
     near_req.push_str(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":\"")
-    let pad = response_cap - 35
+    let pad = max_request_bytes() - 128
     while pad >= 256 {
         near_req.push_str(chunk)
         pad -= 256
@@ -2412,8 +2466,11 @@ test "response cap enforces exact byte ceiling for done strings" {
         pad -= 1
     }
     near_req.push_str("\"}]}")
+    let near_req_len = near_req.len()
     let near_resp = dispatch_bytes(near_req.view_of())
-    assert near_resp.len() == response_cap - 1
+    assert near_req_len <= max_request_bytes()
+    assert near_resp.len() < response_cap
+    assert near_resp.len() > response_cap - 1024
     let near_text = std.text.from_utf8_lossy(near_resp.view_of())
     assert near_text.contains("\"status\":\"done\"")
     assert near_text.contains("\"value\":\"")
@@ -2423,7 +2480,8 @@ test "response cap enforces exact byte ceiling for done strings" {
     near_drop.push("}")
     assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(near_drop)).view_of()).contains("\"ok\":true")
 
-    let over_compile_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(tool_compile)).view_of())
+    let over_compile = r#"{"v":1,"op":"compile","source":"import { Effect, Console } from \"effect\"\nimport { take } from \"tools\"\nEffect.gen(function* () {\n    const r = yield* take(\"x\")\n    yield* Console.log(\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\")\n    return r\n})","registry":{"services":["Console.log"],"tools":[{"name":"take"}]}}"#
+    let over_compile_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(over_compile)).view_of())
     let over_handle: u64 = 0
     match try { over_compile_resp.find("\"handle\":")? } {
         .Ok(pos) => {
@@ -2442,11 +2500,11 @@ test "response cap enforces exact byte ceiling for done strings" {
     over_step.push("}")
     assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(over_step)).view_of()).contains("\"status\":\"need_tools\"")
 
-    let over_req = std.bytes.Bytes.with_capacity(response_cap + 256)
+    let over_req = std.bytes.Bytes.with_capacity(max_request_bytes() + 256)
     over_req.push_str("{\"v\":1,\"op\":\"resume\",\"handle\":")
     over_req.push_u64(over_handle)
     over_req.push_str(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":\"")
-    let over_pad = response_cap - 33
+    let over_pad = max_request_bytes() - 128
     while over_pad >= 256 {
         over_req.push_str(chunk)
         over_pad -= 256
@@ -2456,6 +2514,7 @@ test "response cap enforces exact byte ceiling for done strings" {
         over_pad -= 1
     }
     over_req.push_str("\"}]}")
+    assert over_req.len() <= max_request_bytes()
     let over_resp = dispatch_bytes(over_req.view_of())
     assert over_resp.len() < 1024
     let over_text = std.text.from_utf8_lossy(over_resp.view_of())
@@ -2480,7 +2539,7 @@ test "response cap rejects oversized nested done and failed values" {
 
     let near_src = std.text.with_capacity(530_000)
     near_src.push("import { Effect } from \"effect\"\nEffect.gen(function* () {\n    const big = \"")
-    let near_rem: u64 = 524_280
+    let near_rem: u64 = 349_519
     while near_rem >= 256 {
         near_src.push(chunk)
         near_rem -= 256
@@ -2489,7 +2548,7 @@ test "response cap rejects oversized nested done and failed values" {
         near_src.push("a")
         near_rem -= 1
     }
-    near_src.push("\"\n    return [big, big, big, big, big, big, big, big]\n})")
+    near_src.push("\"\n    return [big, big, big, big, big, big, big, big, big, big, big, big]\n})")
     let near_req = std.bytes.Bytes.with_capacity(near_src.len() + 200)
     near_req.push_str("{\"v\":1,\"op\":\"compile\",\"source\":")
     push_json_string(mut near_req, near_src)
@@ -2522,7 +2581,7 @@ test "response cap rejects oversized nested done and failed values" {
 
     let over_src = std.text.with_capacity(530_000)
     over_src.push("import { Effect } from \"effect\"\nEffect.gen(function* () {\n    const big = \"")
-    let over_rem: u64 = 524_281
+    let over_rem: u64 = 349_520
     while over_rem >= 256 {
         over_src.push(chunk)
         over_rem -= 256
@@ -2531,7 +2590,7 @@ test "response cap rejects oversized nested done and failed values" {
         over_src.push("a")
         over_rem -= 1
     }
-    over_src.push("\"\n    return [big, big, big, big, big, big, big, big]\n})")
+    over_src.push("\"\n    return [big, big, big, big, big, big, big, big, big, big, big, big]\n})")
     let over_req = std.bytes.Bytes.with_capacity(over_src.len() + 200)
     over_req.push_str("{\"v\":1,\"op\":\"compile\",\"source\":")
     push_json_string(mut over_req, over_src)
@@ -2565,9 +2624,9 @@ test "response cap rejects oversized nested done and failed values" {
     over_drop.push("}")
     assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(over_drop)).view_of()).contains("\"ok\":true")
 
-    let fail_src = std.text.with_capacity(610_000)
+    let fail_src = std.text.with_capacity(500_000)
     fail_src.push("import { Effect } from \"effect\"\nEffect.gen(function* () {\n    const big = \"")
-    let fail_rem: u64 = 600_000
+    let fail_rem: u64 = 466_100
     while fail_rem >= 256 {
         fail_src.push(chunk)
         fail_rem -= 256
@@ -2576,7 +2635,7 @@ test "response cap rejects oversized nested done and failed values" {
         fail_src.push("a")
         fail_rem -= 1
     }
-    fail_src.push("\"\n    return yield* Effect.fail({ items: [big, big, big, big, big, big, big, big] })\n})")
+    fail_src.push("\"\n    return yield* Effect.fail({ items: [big, big, big, big, big, big, big, big, big] })\n})")
     let fail_req = std.bytes.Bytes.with_capacity(fail_src.len() + 200)
     fail_req.push_str("{\"v\":1,\"op\":\"compile\",\"source\":")
     push_json_string(mut fail_req, fail_src)
@@ -2683,9 +2742,9 @@ test "response cap rejects oversized need_tools batch and log overflow" {
         log_text.push("c")
         li += 1
     }
-    let log_src = std.text.with_capacity(530_000)
+    let log_src = std.text.with_capacity(500_000)
     log_src.push("import { Effect, Console } from \"effect\"\nEffect.gen(function* () {\n    const big = \"")
-    let log_rem: u64 = 524_270
+    let log_rem: u64 = 466_020
     while log_rem >= 256 {
         log_src.push(chunk)
         log_rem -= 256
@@ -2696,7 +2755,7 @@ test "response cap rejects oversized need_tools batch and log overflow" {
     }
     log_src.push("\"\n    yield* Console.log(\"")
     log_src.push(log_text)
-    log_src.push("\")\n    return [big, big, big, big, big, big, big, big]\n})")
+    log_src.push("\")\n    return [big, big, big, big, big, big, big, big, big]\n})")
     let log_req = std.bytes.Bytes.with_capacity(log_src.len() + 300)
     log_req.push_str("{\"v\":1,\"op\":\"compile\",\"source\":")
     push_json_string(mut log_req, log_src)
@@ -2835,4 +2894,200 @@ test "response cap bounds rejected and compile diagnostics at closing brace boun
     assert rejected_text.contains("\"code\":\"E_PROTOCOL\"")
     assert rejected_text.contains("response exceeds serialized byte cap")
     assert rejected_text.contains("shorten the request or source input")
+}
+
+test "protocol enforces ingress request source registry and wire node ceilings" {
+    let byte_chunk = std.bytes.Bytes.with_capacity(1024)
+    let ci: u64 = 0
+    while ci < 1024 {
+        byte_chunk.push_byte(255)
+        ci += 1
+    }
+    let huge_req = std.bytes.Bytes.with_capacity(max_request_bytes() + 2048)
+    while huge_req.len() <= max_request_bytes() {
+        huge_req.push_bytes(byte_chunk.view_of())
+    }
+    let huge_text = std.text.from_utf8_lossy(dispatch_bytes(huge_req.view_of()).view_of())
+    assert huge_text.contains("\"status\":\"rejected\"")
+    assert huge_text.contains("\"code\":\"E_PROTOCOL\"")
+    assert huge_text.contains("request exceeds 4 MiB")
+
+    let src_chunk = std.text.with_capacity(256)
+    let si: u64 = 0
+    while si < 256 {
+        src_chunk.push("a")
+        si += 1
+    }
+    let big_src = std.text.with_capacity(max_source_bytes() + 256)
+    while big_src.len() <= max_source_bytes() {
+        big_src.push(src_chunk)
+    }
+    let src_req = std.bytes.Bytes.with_capacity(big_src.len() + 200)
+    src_req.push_str("{\"v\":1,\"op\":\"compile\",\"source\":")
+    push_json_string(mut src_req, big_src)
+    src_req.push_str(",\"registry\":{\"services\":[],\"tools\":[]}}")
+    let src_text = std.text.from_utf8_lossy(dispatch_bytes(src_req.view_of()).view_of())
+    assert src_text.contains("\"ok\":false")
+    assert src_text.contains("\"code\":\"E_PROTOCOL\"")
+    assert src_text.contains("source exceeds 512 KiB")
+
+    let svc_prefix = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nEffect.succeed(1)","registry":{"services":["#
+    let svc_req = std.bytes.Bytes.with_capacity(8192)
+    svc_req.push_str(svc_prefix)
+    let si2: u64 = 0
+    while si2 < 257 {
+        if si2 > 0 {
+            svc_req.push_byte(44)
+        }
+        svc_req.push_str("\"Console.log\"")
+        si2 += 1
+    }
+    svc_req.push_str("],\"tools\":[]}}")
+    let svc_text = std.text.from_utf8_lossy(dispatch_bytes(svc_req.view_of()).view_of())
+    assert svc_text.contains("\"ok\":false")
+    assert svc_text.contains("\"code\":\"E_PROTOCOL\"")
+    assert svc_text.contains("registry.services exceeds 256")
+
+    let tools_prefix = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nEffect.succeed(1)","registry":{"services":[],"tools":["#
+    let tools_req = std.bytes.Bytes.with_capacity(8192)
+    tools_req.push_str(tools_prefix)
+    let ti: u64 = 0
+    while ti < 257 {
+        if ti > 0 {
+            tools_req.push_byte(44)
+        }
+        tools_req.push_str("{\"name\":\"t\"}")
+        ti += 1
+    }
+    tools_req.push_str("]}}")
+    let tools_text = std.text.from_utf8_lossy(dispatch_bytes(tools_req.view_of()).view_of())
+    assert tools_text.contains("\"ok\":false")
+    assert tools_text.contains("\"code\":\"E_PROTOCOL\"")
+    assert tools_text.contains("registry.tools exceeds 256")
+
+    let wire_prefix = r#"{"v":1,"op":"resume","handle":123456789,"results":[{"call_id":1,"ok":true,"value":["#
+    let ok_wire = std.bytes.Bytes.with_capacity(210_000)
+    ok_wire.push_str(wire_prefix)
+    let zi: u64 = 0
+    while zi < 99_999 {
+        if zi > 0 {
+            ok_wire.push_byte(44)
+        }
+        ok_wire.push_byte(48)
+        zi += 1
+    }
+    ok_wire.push_str("]}]}")
+    let ok_wire_text = std.text.from_utf8_lossy(dispatch_bytes(ok_wire.view_of()).view_of())
+    assert ok_wire_text.contains("\"status\":\"rejected\"")
+    assert ok_wire_text.contains("\"code\":\"E_BAD_HANDLE\"")
+
+    let over_wire = std.bytes.Bytes.with_capacity(210_000)
+    over_wire.push_str(wire_prefix)
+    let zo: u64 = 0
+    while zo < 100_000 {
+        if zo > 0 {
+            over_wire.push_byte(44)
+        }
+        over_wire.push_byte(48)
+        zo += 1
+    }
+    over_wire.push_str("]}]}")
+    let over_wire_text = std.text.from_utf8_lossy(dispatch_bytes(over_wire.view_of()).view_of())
+    assert over_wire_text.contains("\"status\":\"rejected\"")
+    assert over_wire_text.contains("\"code\":\"E_PROTOCOL\"")
+    assert over_wire_text.contains("node limit")
+}
+
+test "resume moves multi-fiber result payloads without double cloning" {
+    let compile_req = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nimport { take } from \"tools\"\nEffect.gen(function* () {\n    return yield* Effect.all([take(\"a\"), take(\"b\")])\n})","registry":{"services":[],"tools":[{"name":"take"}]}}"#
+    let compile_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(compile_req)).view_of())
+    let handle: u64 = 0
+    match try { compile_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            while i < compile_resp.len() - 1 {
+                handle = handle * 10u64 + (compile_resp.byte(i) - 48).to_u64()
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert handle != 0
+    let step_req = std.text.with_capacity(80)
+    step_req.push("{\"v\":1,\"op\":\"step\",\"handle\":")
+    step_req.push_u64(handle)
+    step_req.push("}")
+    let step_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(step_req)).view_of())
+    assert step_resp.contains("\"status\":\"need_tools\"")
+    assert step_resp.contains("\"call_id\":1")
+    assert step_resp.contains("\"call_id\":2")
+
+    let pad = std.text.with_capacity(20_000)
+    let pi: u64 = 0
+    while pi < 20_000 {
+        pad.push("z")
+        pi += 1
+    }
+    let resume_req = std.bytes.Bytes.with_capacity(21_000)
+    resume_req.push_str("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    resume_req.push_u64(handle)
+    resume_req.push_str(",\"results\":[{\"call_id\":2,\"ok\":true,\"value\":{\"nested\":[1,{\"k\":\"v\"}],\"pad\":\"")
+    resume_req.push_str(pad)
+    resume_req.push_str("\"}},{\"call_id\":1,\"ok\":true,\"value\":\"alpha\"}]}")
+    let resume_text = std.text.from_utf8_lossy(dispatch_bytes(resume_req.view_of()).view_of())
+    assert resume_text.contains("\"status\":\"done\"")
+    assert resume_text.contains("\"alpha\"")
+    assert resume_text.contains("\"nested\":[1,{\"k\":\"v\"}]")
+    assert resume_text.contains(pad)
+
+    let drop_req = std.text.with_capacity(80)
+    drop_req.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    drop_req.push_u64(handle)
+    drop_req.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_req)).view_of()).contains("\"ok\":true")
+}
+
+test "resume rejects cumulative wire node and result count ceilings" {
+    let two_results = std.bytes.Bytes.with_capacity(230_000)
+    two_results.push_str("{\"v\":1,\"op\":\"resume\",\"handle\":123456789,\"results\":[{\"call_id\":1,\"ok\":true,\"value\":[")
+    let zi: u64 = 0
+    while zi < 55_000 {
+        if zi > 0 {
+            two_results.push_byte(44)
+        }
+        two_results.push_byte(48)
+        zi += 1
+    }
+    two_results.push_str("]},{\"call_id\":2,\"ok\":true,\"value\":[")
+    let zj: u64 = 0
+    while zj < 55_000 {
+        if zj > 0 {
+            two_results.push_byte(44)
+        }
+        two_results.push_byte(48)
+        zj += 1
+    }
+    two_results.push_str("]}]}")
+    let node_text = std.text.from_utf8_lossy(dispatch_bytes(two_results.view_of()).view_of())
+    assert node_text.contains("\"status\":\"rejected\"")
+    assert node_text.contains("\"code\":\"E_PROTOCOL\"")
+    assert node_text.contains("node limit")
+
+    let many_results = std.bytes.Bytes.with_capacity(16_000)
+    many_results.push_str("{\"v\":1,\"op\":\"resume\",\"handle\":123456789,\"results\":[")
+    let ri: u64 = 0
+    while ri < 257 {
+        if ri > 0 {
+            many_results.push_byte(44)
+        }
+        many_results.push_str("{\"call_id\":")
+        many_results.push_u64(ri + 1)
+        many_results.push_str(",\"ok\":true,\"value\":0}")
+        ri += 1
+    }
+    many_results.push_str("]}")
+    let result_text = std.text.from_utf8_lossy(dispatch_bytes(many_results.view_of()).view_of())
+    assert result_text.contains("\"status\":\"rejected\"")
+    assert result_text.contains("\"code\":\"E_PROTOCOL\"")
+    assert result_text.contains("results exceeds 256")
 }

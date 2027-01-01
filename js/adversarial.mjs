@@ -488,9 +488,9 @@ Effect.succeed([${Array(65536).fill("1").join(",")}])`,
   );
   assertCompileRejected(
     compiled,
-    "E_INVALID_PROGRAM",
+    "E_SYNTAX",
     "oversized array literal",
-    "maximum register count",
+    "token count exceeds limit",
   );
 });
 
@@ -2189,7 +2189,7 @@ await probe("#60 serialized response byte cap fails cleanly without traps", asyn
   const nearCapFresh = await freshClient();
   const nearCapSource = `import { Effect } from "effect"
 Effect.gen(function* () {
-    const big = "${"a".repeat(524280)}"
+    const big = "${"a".repeat(524100)}"
     return [big, big, big, big, big, big, big, big]
 })`;
   const nearCapResult = await nearCapFresh.client.run(nearCapSource);
@@ -2204,8 +2204,8 @@ Effect.gen(function* () {
   const doneFresh = await freshClient();
   const doneSource = `import { Effect } from "effect"
 Effect.gen(function* () {
-    const big = "${"a".repeat(524281)}"
-    return [big, big, big, big, big, big, big, big]
+    const big = "${"a".repeat(466100)}"
+    return [big, big, big, big, big, big, big, big, big]
 })`;
   const doneResult = await doneFresh.client.run(doneSource);
   assertLimitExceeded(doneResult, "memory", "#60 oversized done response");
@@ -2215,8 +2215,8 @@ Effect.gen(function* () {
   const failedFresh = await freshClient();
   const failedSource = `import { Effect } from "effect"
 Effect.gen(function* () {
-    const big = "${"a".repeat(600000)}"
-    return yield* Effect.fail({ items: [big, big, big, big, big, big, big, big] })
+    const big = "${"a".repeat(466100)}"
+    return yield* Effect.fail({ items: [big, big, big, big, big, big, big, big, big] })
 })`;
   const failedResult = await failedFresh.client.run(failedSource);
   assertLimitExceeded(failedResult, "memory", "#60 oversized failed response");
@@ -2240,9 +2240,9 @@ ${Array(20).fill("        take(big),").join("\n")}
   const logsFresh = await freshClient();
   const logsSource = `import { Effect, Console } from "effect"
 Effect.gen(function* () {
-    const big = "${"a".repeat(524270)}"
+    const big = "${"a".repeat(466020)}"
     yield* Console.log("${"c".repeat(128)}")
-    return [big, big, big, big, big, big, big, big]
+    return [big, big, big, big, big, big, big, big, big]
 })`;
   const logsResult = await logsFresh.client.run(logsSource, { services: ["Console.log"] });
   assertLimitExceeded(logsResult, "memory", "#60 logs push response over cap");
@@ -2256,19 +2256,124 @@ Effect.gen(function* () {
 
 await probe("#60 control-character escaping respects response byte cap", async () => {
   const fresh = await freshClient();
+  const escaped = "\\u0001".repeat(87000);
   const source = `import { Effect } from "effect"
-import { take } from "tools"
 Effect.gen(function* () {
-    const r = yield* take("x")
-    return r
+    const big = "${escaped}"
+    return [big, big, big, big, big, big, big, big, big]
 })`;
-  const result = await fresh.client.run(source, {
-    tools: ["take"],
-    handlers: { take: () => "\u0001".repeat(700000) },
-  });
+  const result = await fresh.client.run(source);
   assertLimitExceeded(result, "memory", "#60 control-character escape amplification");
   assert(!("value" in result), "#60 control-character overflow omits value");
   assertMemoryBounded(fresh, 16 * 1024 * 1024, "#60 control-character escape amplification");
+});
+
+await probe("#82 ingress source registry and nesting ceilings reject cleanly", async () => {
+  const requestFresh = await freshClient();
+  const huge = new Uint8Array(4 * 1024 * 1024 + 1);
+  huge.fill(0xff);
+  assertRejected(
+    requestFresh.client.dispatch(huge),
+    "E_PROTOCOL",
+    "#82 oversized request",
+    "request exceeds 4 MiB",
+  );
+  assertMemoryBounded(requestFresh, 12 * 1024 * 1024, "#82 oversized request");
+
+  const sourceFresh = await freshClient();
+  const bigSource = "a".repeat(524289);
+  assertCompileRejected(
+    sourceFresh.client.compile(bigSource),
+    "E_PROTOCOL",
+    "#82 oversized source",
+    "source exceeds 512 KiB",
+  );
+  assertMemoryBounded(sourceFresh, 8 * 1024 * 1024, "#82 oversized source");
+
+  const registryFresh = await freshClient();
+  const okSource = `import { Effect } from "effect"
+Effect.succeed(1)`;
+  assertCompileRejected(
+    registryFresh.client.compile(okSource, { services: Array(257).fill("Console.log") }),
+    "E_PROTOCOL",
+    "#82 oversized services registry",
+    "registry.services exceeds 256",
+  );
+  assertCompileRejected(
+    registryFresh.client.compile(okSource, {
+      tools: Array.from({ length: 257 }, (_, i) => ({ name: `t${i}` })),
+    }),
+    "E_PROTOCOL",
+    "#82 oversized tools registry",
+    "registry.tools exceeds 256",
+  );
+  assertMemoryBounded(registryFresh, 8 * 1024 * 1024, "#82 oversized registries");
+
+  const lexFresh = await freshClient();
+  const nestedTemplate = `${"`${".repeat(65)}1${"}`".repeat(65)}`;
+  assertCompileRejected(
+    lexFresh.client.compile(`import { Effect } from "effect"\nEffect.succeed(${nestedTemplate})`),
+    "E_SYNTAX",
+    "#82 nested templates",
+    "template nesting depth exceeds limit",
+  );
+  const manyTokens = `1+${"1+".repeat(50000)}1`;
+  assertCompileRejected(
+    lexFresh.client.compile(`import { Effect } from "effect"\nEffect.succeed(${manyTokens})`),
+    "E_SYNTAX",
+    "#82 token ceiling",
+    "token count exceeds limit",
+  );
+  assertMemoryBounded(lexFresh, 24 * 1024 * 1024, "#82 lexer ceilings");
+
+  const pipeFresh = await freshClient();
+  const stages = Array(65).fill("Effect.map((v) => v + 1)").join(", ");
+  assertCompileRejected(
+    pipeFresh.client.compile(
+      `import { Effect, pipe } from "effect"\nexport default pipe(Effect.succeed(0), ${stages})`,
+    ),
+    "E_SYNTAX",
+    "#82 pipe stage ceiling",
+    "pipe stage count exceeds limit",
+  );
+  assertMemoryBounded(pipeFresh, 8 * 1024 * 1024, "#82 pipe stage ceiling");
+
+  const wireFresh = await freshClient();
+  const wireRequest = `{"v":1,"op":"resume","handle":123456789,"results":[{"call_id":1,"ok":true,"value":[${Array(100000).fill(0).join(",")}]}]}`;
+  assertRejected(
+    wireFresh.client.dispatch(wireRequest),
+    "E_PROTOCOL",
+    "#82 wire node ceiling",
+    "node limit",
+  );
+  assertMemoryBounded(wireFresh, 16 * 1024 * 1024, "#82 wire node ceiling");
+});
+
+await probe("#82 cumulative resume wire nodes and result count ceilings reject cleanly", async () => {
+  const cumulativeFresh = await freshClient();
+  const zeros = Array(55000).fill(0).join(",");
+  const cumulativeRequest = `{"v":1,"op":"resume","handle":123456789,"results":[{"call_id":1,"ok":true,"value":[${zeros}]},{"call_id":2,"ok":true,"value":[${zeros}]}]}`;
+  assertRejected(
+    cumulativeFresh.client.dispatch(cumulativeRequest),
+    "E_PROTOCOL",
+    "#82 cumulative resume wire nodes",
+    "node limit",
+  );
+  assertMemoryBounded(cumulativeFresh, 24 * 1024 * 1024, "#82 cumulative resume wire nodes");
+
+  const resultsFresh = await freshClient();
+  const manyResults = Array.from(
+    { length: 257 },
+    (_, i) => `{"call_id":${i + 1},"ok":true,"value":0}`,
+  ).join(",");
+  const resultsRequest = `{"v":1,"op":"resume","handle":123456789,"results":[${manyResults}]}`;
+  assertRejected(
+    resultsFresh.client.dispatch(resultsRequest),
+    "E_PROTOCOL",
+    "#82 resume result count ceiling",
+    "results exceeds 256",
+  );
+  assertMemoryBounded(resultsFresh, 8 * 1024 * 1024, "#82 resume result count ceiling");
 });
 
 // ---------------------------------------------------------------------------

@@ -484,6 +484,14 @@ Field names are case-sensitive. Unknown/missing `v != 1` is rejected
 (`E_PROTOCOL`). Binary framing may later encode the same structures with
 `bind.Pack` under the same semantics and version.
 
+Ingress and source ceilings are fixed and rejected as diagnostics, never traps:
+request size > `4_194_304` bytes (4 MiB, checked before UTF-8/JSON parsing),
+compile `source` > `524_288` bytes (512 KiB), `registry.services` or
+`registry.tools` > `256` entries, a `resume` request with > `256` results or
+more than `100_000` decoded wire nodes summed across all results, lexer output
+> `100_000` tokens, template nesting > `64` levels, and `pipe(...)` > `64`
+stages.
+
 ### 6.1 Operations
 
 **compile**
@@ -700,7 +708,8 @@ All are compile-time rejections (`E_UNSUPPORTED_SYNTAX` or
   `import`, `Reflect`, `Proxy`, `Object.*`, `globalThis`, `window`, `process`,
   `global`, `setTimeout`, `setInterval`, `fetch`, `Date`, `Math`, `JSON`,
   `console` (un-imported global), prototype access (`__proto__`,
-  `constructor`, `prototype`), mutation via property/index assignment.
+  `constructor`, `prototype`, including string/template-literal computed index
+  keys such as `o["__proto__"]`), mutation via property/index assignment.
 - Unlisted or mutating methods: every method not in §7.1 (including `push`,
   `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `join`, `forEach`,
   `reduce`, `flat`, `concat`, `charAt`, `substring`, `replace`, `match`,

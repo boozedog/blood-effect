@@ -509,6 +509,42 @@ priv fn Parser.expr_span(p: Parser, idx: u32) -> Span {
     }
 }
 
+priv fn Parser.literal_string_idx(p: Parser, expr_idx: u32) -> Option<u32> {
+    match p.exprs.get_cloned(expr_idx.to_u64()) {
+        .Some(e) => match e.kind {
+            .String { idx } => .Some(idx)
+            .Template { start, len } => {
+                if len == 1 {
+                    match p.template_parts.get_cloned(start.to_u64()) {
+                        .Some(part) => if part.kind == TemplatePartKind.Text {
+                            .Some(part.value)
+                        } else {
+                            .None
+                        }
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn Parser.proto_key_name(p: Parser, idx: u32) -> Option<str> {
+    if p.text_idx_is(idx, "__proto__") {
+        .Some("__proto__")
+    } else if p.text_idx_is(idx, "constructor") {
+        .Some("constructor")
+    } else if p.text_idx_is(idx, "prototype") {
+        .Some("prototype")
+    } else {
+        .None
+    }
+}
+
 priv fn Parser.push_effect(mut p: Parser, move effect: EffectExpr) -> u32 {
     let idx = p.effects.len().to_u32()
     p.effects.push(effect)
@@ -1760,6 +1796,20 @@ priv fn Parser.parse_postfix(mut p: Parser) -> Result<u32, Diagnostic> {
             let index = parse_expr(mut p)?
             let close = p.expect_kind(TokenKind.RBracket, "']' closing index access")?
             let span = p.expr_span(result).merge(close.span)
+            match p.literal_string_idx(index) {
+                .Some(key_idx) => match p.proto_key_name(key_idx) {
+                    .Some(name) => {
+                        return .Err(diag(
+                            .UnsupportedApi,
+                            "unsupported: ${name}",
+                            "prototype access is not allowed",
+                            span,
+                        ))
+                    }
+                    .None => {}
+                }
+                .None => {}
+            }
             result = p.push_expr(ExprKind.Index { base: result, index }, span)
             had_suffix = true
             last_index = true
@@ -3064,6 +3114,7 @@ priv fn Parser.parse_pipe_effect(
     } else {
         parse_expr(mut p)?
     }
+    let mut_stage_count: u32 = 0
     let done = false
     while !done {
         let sep = p.at(0)
@@ -3081,7 +3132,16 @@ priv fn Parser.parse_pipe_effect(
                 }
                 done = true
             } else {
+                if mut_stage_count >= 64 {
+                    return .Err(diag(
+                        .Syntax,
+                        "pipe stage count exceeds limit",
+                        "split the pipeline into at most 64 stages",
+                        p.at(0).span,
+                    ))
+                }
                 let staged = p.parse_pipe_effect_stage(mut_current, mut_prev_is_effect, allow_tools)?
+                mut_stage_count += 1
                 mut_current = staged.0
                 mut_prev_is_effect = staged.1
             }
@@ -6881,6 +6941,160 @@ Effect.succeed(Schema.decodeUnknownSync(Schema.Struct({ a: Schema.Int }))(JSON.p
         .Err(d) => {
             assert d.code == DiagCode.UnsupportedApi
             assert d.message == "Schema is not imported"
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "parser rejects source byte and pipe stage ceilings" {
+    let big_chunk = std.text.with_capacity(256)
+    let ci: u64 = 0
+    while ci < 256 {
+        big_chunk.push("a")
+        ci += 1
+    }
+    let big_src = std.text.with_capacity(526_000)
+    while big_src.len() <= 524_288 {
+        big_src.push(big_chunk)
+    }
+    match check_m1(big_src, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("source exceeds 512 KiB")
+        }
+        .Ok(_) => assert false
+    }
+
+    let ok_pipe = std.text.with_capacity(4096)
+    ok_pipe.push("import { Effect, pipe } from \"effect\"\nexport default pipe(Effect.succeed(0)")
+    let pi: u64 = 0
+    while pi < 64 {
+        ok_pipe.push(", Effect.map((v) => v + 1)")
+        pi += 1
+    }
+    ok_pipe.push(")")
+    match check_m1(ok_pipe, [], []) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let over_pipe = std.text.with_capacity(4096)
+    over_pipe.push("import { Effect, pipe } from \"effect\"\nexport default pipe(Effect.succeed(0)")
+    let oi: u64 = 0
+    while oi < 65 {
+        over_pipe.push(", Effect.map((v) => v + 1)")
+        oi += 1
+    }
+    over_pipe.push(")")
+    match check_m1(over_pipe, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("pipe stage count exceeds limit")
+            assert d.span.byte_start > 0
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "parser rejects computed literal prototype keys but allows dynamic keys" {
+    let proto_dq = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { a: 1 }
+    return o["__proto__"]
+})"#
+    match check_m1(proto_dq, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported: __proto__"
+            assert d.hint == "prototype access is not allowed"
+            assert d.span.byte_start > 0
+        }
+        .Ok(_) => assert false
+    }
+
+    let ctor_sq = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { a: 1 }
+    return o['constructor']
+})"#
+    match check_m1(ctor_sq, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported: constructor"
+            assert d.hint == "prototype access is not allowed"
+        }
+        .Ok(_) => assert false
+    }
+
+    let proto_tpl = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { a: 1 }
+    return o[`prototype`]
+})"#
+    match check_m1(proto_tpl, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported: prototype"
+            assert d.hint == "prototype access is not allowed"
+        }
+        .Ok(_) => assert false
+    }
+
+    let dynamic_key = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { a: 1 }
+    const k = "a"
+    return o[k]
+})"#
+    match check_m1(dynamic_key, [], []) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let safe_literal = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { a: 1 }
+    return o["a"]
+})"#
+    match check_m1(safe_literal, [], []) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let schema_proto = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ "__proto__": Schema.String })
+    return Schema.decodeUnknownSync(S)(JSON.parse("{\"__proto__\":\"ok\"}"))
+})"#
+    match check_m1(schema_proto, [], []) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let proto_paren = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { a: 1 }
+    return o[("__proto__")]
+})"#
+    match check_m1(proto_paren, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported: __proto__"
+            assert d.hint == "prototype access is not allowed"
+        }
+        .Ok(_) => assert false
+    }
+
+    let proto_escaped = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { a: 1 }
+    return o["\u005f\u005fproto\u005f\u005f"]
+})"#
+    match check_m1(proto_escaped, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported: __proto__"
+            assert d.hint == "prototype access is not allowed"
         }
         .Ok(_) => assert false
     }
