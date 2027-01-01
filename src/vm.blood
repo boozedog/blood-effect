@@ -287,6 +287,7 @@ pub struct Vm {
     pub log_delta_start: u64
     pub next_call_id: u64
     pub state: VmState
+    program_verified: bool
     pub virtual_time_ms: u64
     pub service_kinds: Vec<u8>
     fibers: Vec<Fiber>
@@ -312,6 +313,8 @@ pub struct Vm {
     schema_cache_cap: u32
     pub live_fibers: u32
     active_fiber: u32
+    // Fiber indices are bounded by the 16 MiB memory limit (< 48,771 * 344 B).
+    min_runnable: u16
 }
 
 priv enum OpFail {
@@ -724,6 +727,7 @@ priv fn fn_env_non_escaping(
 /// `other` marks every other mention; `range_diff` is a difference array for
 /// wide CallFn/CallSvc/ArrSlice register ranges.
 priv struct RefEnvSummary {
+    base: u16
     a_info: Vec<u32>
     u_info: Vec<u32>
     p_lo: Vec<u32>
@@ -785,7 +789,10 @@ priv fn ref_env_mark_mention(
 }
 
 priv fn ref_env_mark_slot(mut s: RefEnvSummary, pc: u64, inst: Inst, reg: u16) {
-    let idx = reg.to_u64()
+    if reg < s.base {
+        return
+    }
+    let idx = (reg - s.base).to_u64()
     if idx < s.other.len() {
         ref_env_mark_mention(mut s, idx, pc, inst, reg)
     }
@@ -796,11 +803,17 @@ priv fn ref_env_mark_range(mut s: RefEnvSummary, base: u16, count: u16) {
         return
     }
     let len = s.other.len()
-    let lo = base.to_u64()
-    let hi = lo + count.to_u64()
+    let start_abs = base.to_u64()
+    let end_abs = start_abs + count.to_u64()
+    let min_abs = s.base.to_u64()
+    if end_abs <= min_abs {
+        return
+    }
+    let lo = if start_abs < min_abs { 0u64 } else { start_abs - min_abs }
     if lo >= len {
         return
     }
+    let hi = end_abs - min_abs
     let dview = std.Vec.view_of_mut(mut s.range_diff)
     dview[lo] = dview[lo] + 1i32
     if hi < len {
@@ -869,17 +882,23 @@ priv fn compute_ref_env_range(
     entry_state: Vec<u8>,
     mut flags: Vec<u8>,
     mut fn_cache: Vec<u8>,
+    mut s: RefEnvSummary,
+    mut jump_targets: Vec<u32>,
+    mut jump_max: Vec<u32>,
 ) {
+    let code_v = std.Vec.view_of(p.code)
     let has_cand = false
+    let min_cand: u16 = std.u16.MAX
     let max_cand: u16 = 0
-    let jump_targets: Vec<u32> = Vec.new()
+    jump_targets.clear()
+    jump_max.clear()
     let first = start
     while first < end {
-        let inst = match p.code.get_cloned(first) {
-            .Some(i) => i
-            .None => return
-        }
+        let inst = code_v[first]
         if is_env_reuse_site(inst.op) {
+            if !has_cand || inst.c < min_cand {
+                min_cand = inst.c
+            }
             if !has_cand || inst.c > max_cand {
                 max_cand = inst.c
             }
@@ -899,38 +918,40 @@ priv fn compute_ref_env_range(
     if !has_cand {
         return
     }
-    let k = max_cand.to_u64() + 1u64
-    let a_info: Vec<u32> = Vec.with_capacity(k)
-    let u_info: Vec<u32> = Vec.with_capacity(k)
-    let p_lo: Vec<u32> = Vec.with_capacity(k)
-    let p_hi: Vec<u32> = Vec.with_capacity(k)
-    let other: Vec<u8> = Vec.with_capacity(k)
-    let range_diff: Vec<i32> = Vec.with_capacity(k + 1u64)
+    let has_arr_new = false
+    let an = start
+    while an < end && !has_arr_new {
+        let inst = code_v[an]
+        if inst.op == .ArrNew && inst.a >= min_cand && inst.a <= max_cand {
+            has_arr_new = true
+        }
+        an += 1
+    }
+    if !has_arr_new {
+        return
+    }
+    s.base = min_cand
+    s.a_info.clear()
+    s.u_info.clear()
+    s.p_lo.clear()
+    s.p_hi.clear()
+    s.other.clear()
+    s.range_diff.clear()
+    let k = (max_cand - min_cand).to_u64() + 1u64
     let zi: u64 = 0
     while zi < k {
-        a_info.push(0u32)
-        u_info.push(0u32)
-        p_lo.push(std.u32.MAX)
-        p_hi.push(0u32)
-        other.push(0u8)
-        range_diff.push(0i32)
+        s.a_info.push(0u32)
+        s.u_info.push(0u32)
+        s.p_lo.push(std.u32.MAX)
+        s.p_hi.push(0u32)
+        s.other.push(0u8)
+        s.range_diff.push(0i32)
         zi += 1
     }
-    range_diff.push(0i32)
-    let s = RefEnvSummary {
-        a_info
-        u_info
-        p_lo
-        p_hi
-        other
-        range_diff
-    }
+    s.range_diff.push(0i32)
     let scan = start
     while scan < end {
-        let inst = match p.code.get_cloned(scan) {
-            .Some(i) => i
-            .None => return
-        }
+        let inst = code_v[scan]
         ref_env_mark_inst(mut s, scan, inst)
         scan += 1
     }
@@ -947,7 +968,6 @@ priv fn compute_ref_env_range(
     }
     let has_jump = jump_targets.len() > 0
     let jump_cap: u64 = if has_jump { end - start } else { 0u64 }
-    let jump_max: Vec<u32> = Vec.with_capacity(jump_cap)
     if has_jump {
         let ji: u64 = 0
         while ji < jump_cap {
@@ -955,13 +975,11 @@ priv fn compute_ref_env_range(
             ji += 1
         }
         let jview = std.Vec.view_of_mut(mut jump_max)
+        let tv = std.Vec.view_of(jump_targets)
         let ti: u64 = 0
         let tlen = jump_targets.len()
         while ti < tlen {
-            let t = match jump_targets.get_cloned(ti) {
-                .Some(v) => v
-                .None => 0u32
-            }
+            let t = tv[ti]
             jview[t.to_u64() - start] = t
             ti += 1
         }
@@ -984,12 +1002,9 @@ priv fn compute_ref_env_range(
     let jm_v = std.Vec.view_of(jump_max)
     let scan2 = start
     while scan2 < end {
-        let inst = match p.code.get_cloned(scan2) {
-            .Some(i) => i
-            .None => return
-        }
+        let inst = code_v[scan2]
         if is_env_reuse_site(inst.op) {
-            let ri = inst.c.to_u64()
+            let ri = (inst.c - min_cand).to_u64()
             let au = a_v[ri]
             let uu = u_v[ri]
             let bad = o_v[ri]
@@ -1035,6 +1050,18 @@ priv fn compute_ref_env_range(
 /// candidate (see `is_env_reuse_site`).
 priv fn compute_ref_env_reuse(p: Program) -> Vec<u8> {
     let code_len = p.code.len()
+    let code_view = std.Vec.view_of(p.code)
+    let has_any_site = false
+    let si: u64 = 0
+    while si < code_len && !has_any_site {
+        if is_env_reuse_site(code_view[si].op) {
+            has_any_site = true
+        }
+        si += 1
+    }
+    if !has_any_site {
+        return Vec.new()
+    }
     let flags: Vec<u8> = Vec.with_capacity(code_len)
     let entry_state: Vec<u8> = Vec.with_capacity(code_len)
     let i: u64 = 0
@@ -1063,6 +1090,17 @@ priv fn compute_ref_env_reuse(p: Program) -> Vec<u8> {
         fn_cache.push(0u8)
         fi += 1
     }
+    let summary = RefEnvSummary {
+        base: 0u16
+        a_info: Vec.new()
+        u_info: Vec.new()
+        p_lo: Vec.new()
+        p_hi: Vec.new()
+        other: Vec.new()
+        range_diff: Vec.new()
+    }
+    let jump_targets: Vec<u32> = Vec.new()
+    let jump_max: Vec<u32> = Vec.new()
     let pi: u64 = 0
     while pi < p.functions.len() {
         match p.functions.get_cloned(pi) {
@@ -1077,7 +1115,17 @@ priv fn compute_ref_env_reuse(p: Program) -> Vec<u8> {
                         let view = std.Vec.view_of_mut(mut entry_state)
                         view[start] = 2u8
                         let end = ref_env_fn_end_state(entry_state, start, code_len)
-                        compute_ref_env_range(p, start, end, entry_state, mut flags, mut fn_cache)
+                        compute_ref_env_range(
+                            p,
+                            start,
+                            end,
+                            entry_state,
+                            mut flags,
+                            mut fn_cache,
+                            mut summary,
+                            mut jump_targets,
+                            mut jump_max,
+                        )
                     }
                 }
             }
@@ -1092,6 +1140,17 @@ priv fn compute_ref_env_reuse(p: Program) -> Vec<u8> {
 /// the first `step`; string payloads may be interned before that with default
 /// limits.
 pub fn Vm.new(program: Program) -> Vm {
+    vm_from_program(program, false)
+}
+
+/// Internal constructor for programs that already passed `verify_program`.
+pub fn Vm.new_verified(move program: Program) -> Vm {
+    let vm = Vm.new(program)
+    vm.program_verified = true
+    vm
+}
+
+priv fn vm_from_program(program: Program, program_verified: bool) -> Vm {
     let bytes: Vec<u8> = Vec.with_capacity(program.strings.len())
     for b in program.strings {
         bytes.push(b)
@@ -1132,6 +1191,7 @@ pub fn Vm.new(program: Program) -> Vm {
     }
     let strings_bytes_cap = program.strings.len().to_u32()
     let strings_spans_cap = program.string_spans.len().to_u32()
+    let ref_env_reuse = compute_ref_env_reuse(program)
     Vm {
         program: program.clone()
         strings: StrArena { bytes, spans }
@@ -1155,6 +1215,7 @@ pub fn Vm.new(program: Program) -> Vm {
         log_delta_start: 0
         next_call_id: 1
         state: VmState.Ready
+        program_verified
         virtual_time_ms: 0
         service_kinds
         fibers: Vec.new()
@@ -1171,11 +1232,12 @@ pub fn Vm.new(program: Program) -> Vm {
         strings_spans_cap
         objects_entries_cap: 0
         objects_spans_cap: 0
-        ref_env_reuse: compute_ref_env_reuse(program)
+        ref_env_reuse
         schema_cache: Vec.new()
         schema_cache_cap: 0
         live_fibers: 0
         active_fiber: std.u32.MAX
+        min_runnable: 0u16
     }
 }
 
@@ -3414,6 +3476,12 @@ priv fn fiber_state_live(state: FiberState) -> bool {
     }
 }
 
+priv fn note_runnable(mut vm: Vm, idx: u32) {
+    if idx < vm.min_runnable.to_u32() {
+        vm.min_runnable = idx.to_u16()
+    }
+}
+
 priv fn get_group(vm: Vm, gid: u32) -> Option<AwaitGroup> {
     vm.groups.get_cloned(gid.to_u64())
 }
@@ -3696,6 +3764,7 @@ priv fn push_spawned_fiber(
             fview[pi].children.push(idx)
         }
     }
+    note_runnable(mut vm, idx)
     idx
 }
 
@@ -4232,6 +4301,7 @@ priv fn wake_joiners(mut vm: Vm, target_idx: u32, done: bool, payload: Value) {
                         fview[ji].resume_failure = .Some(payload)
                     }
                     clear_fiber_wait(mut vm, ji)
+                    note_runnable(mut vm, joiner)
                 }
             }
         }
@@ -4309,6 +4379,7 @@ priv fn notify_race_groups(
                                             fview[parent].state = FiberState.Runnable
                                         }
                                         clear_fiber_wait(mut vm, parent)
+                                        note_runnable(mut vm, parent_u32)
                                     }
                                 }
                             } else {
@@ -4339,6 +4410,7 @@ priv fn notify_race_groups(
                                             fview[parent].state = FiberState.Runnable
                                             fview[parent].resume_failure = .Some(fail_payload)
                                             clear_fiber_wait(mut vm, parent)
+                                            note_runnable(mut vm, parent_u32)
                                         }
                                     }
                                 } else {
@@ -4450,6 +4522,16 @@ priv fn race_has_fiber(vm: Vm, idx: u32) -> bool {
 }
 
 priv fn interrupt_fiber(mut vm: Vm, root_idx: u32) -> Result<(), LimitKind> {
+    if root_idx.to_u64() >= vm.fibers.len() {
+        return .Ok(())
+    }
+    let root_state = {
+        let fview = std.Vec.view_of(vm.fibers)
+        fview[root_idx.to_u64()].state
+    }
+    if !fiber_state_live(root_state) {
+        return .Ok(())
+    }
     let work: Vec<u32> = Vec.new()
     work.push(root_idx)
     let w: u64 = 0
@@ -7649,16 +7731,18 @@ priv fn run(mut vm: Vm) -> VmStatus {
     }
 }
 
-priv fn find_runnable(vm: Vm) -> Option<u32> {
-    let i: u64 = 0
+priv fn find_runnable(mut vm: Vm) -> Option<u32> {
+    let i: u64 = vm.min_runnable.to_u64()
     let found = Option<u32>.None
-    while i < vm.fibers.len() {
-        let fview = std.Vec.view_of(vm.fibers)
+    let fview = std.Vec.view_of(vm.fibers)
+    while i < fview.len() {
         if fview[i].state == FiberState.Runnable {
+            vm.min_runnable = i.to_u16()
             return .Some(i.to_u32())
         }
         i += 1
     }
+    vm.min_runnable = std.u16.MAX
     found
 }
 
@@ -7758,6 +7842,7 @@ priv fn handle_child_failed_group(
             fview[pi].resume_failure = .Some(payload)
         }
     }
+    note_runnable(mut vm, parent)
     deactivate_group(mut vm, gid)
     .Ok(())
 }
@@ -7898,6 +7983,7 @@ priv fn handle_child_done(
                 fview[pi].await_group = std.u32.MAX
             }
         }
+        note_runnable(mut vm, parent)
         deactivate_group(mut vm, gid)
     }
     .Ok(())
@@ -8071,6 +8157,9 @@ priv fn pump_timers(mut vm: Vm) -> Result<bool, LimitKind> {
             fview[ti].state = FiberState.Runnable
             fview[ti].wake_at = 0
         }
+        if due {
+            note_runnable(mut vm, ti.to_u32())
+        }
         ti += 1
     }
     let di: u64 = 0
@@ -8098,6 +8187,7 @@ priv fn pump_timers(mut vm: Vm) -> Result<bool, LimitKind> {
                 fview[di].state = FiberState.Runnable
                 fview[di].resume_failure = .Some(payload)
             }
+            note_runnable(mut vm, di.to_u32())
             clear_fiber_wait(mut vm, di)
             if target != std.u32.MAX {
                 match interrupt_fiber(mut vm, target) {
@@ -8168,7 +8258,7 @@ priv fn scheduler(mut vm: Vm) -> VmStatus {
     vm.state = VmState.Running
     let running = true
     while running {
-        match find_runnable(vm) {
+        match find_runnable(mut vm) {
             .Some(idx) => {
                 if vm.active_fiber != idx {
                     if vm.active_fiber != std.u32.MAX {
@@ -8220,14 +8310,16 @@ priv fn scheduler(mut vm: Vm) -> VmStatus {
                         }
                         .Done { value, .. } => {
                             if idx == 0 {
-                                let n = vm.fibers.len()
-                                let ri = n
-                                while ri > 1 {
-                                    match interrupt_fiber(mut vm, (ri - 1).to_u32()) {
-                                        .Ok(_) => {}
-                                        .Err(kind) => return limit_status(mut vm, kind)
+                                if vm.live_fibers > 1 {
+                                    let n = vm.fibers.len()
+                                    let ri = n
+                                    while ri > 1 {
+                                        match interrupt_fiber(mut vm, (ri - 1).to_u32()) {
+                                            .Ok(_) => {}
+                                            .Err(kind) => return limit_status(mut vm, kind)
+                                        }
+                                        ri -= 1
                                     }
-                                    ri -= 1
                                 }
                                 {
                                     let fview = std.Vec.view_of_mut(mut vm.fibers)
@@ -8323,12 +8415,14 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
     }
     vm.limits = bounded
     vm.fuel_remaining = bounded.fuel
-    match verify_program(vm.program) {
-        .Err(d) => {
-            vm.state = VmState.Rejected
-            return VmStatus.Rejected { error: d, logs: take_logs(mut vm) }
+    if !vm.program_verified {
+        match verify_program(vm.program) {
+            .Err(d) => {
+                vm.state = VmState.Rejected
+                return VmStatus.Rejected { error: d, logs: take_logs(mut vm) }
+            }
+            .Ok(_) => {}
         }
-        .Ok(_) => {}
     }
     if bounded.max_fibers == 0 {
         return limit_status(mut vm, .Fibers)
@@ -8452,6 +8546,7 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
         ref_updates_cap: 0
     })
     vm.live_fibers = 1
+    vm.min_runnable = 0
     vm.active_fiber = 0
     vm.state = VmState.Running
     scheduler(mut vm)
@@ -8569,6 +8664,7 @@ pub fn Vm.resume_tools(mut vm: Vm, results: [ToolResult]) -> VmStatus {
                 fview[idx].pending_tool_id = 0
                 fview[idx].pending_args = Value.Unit
             }
+            note_runnable(mut vm, fi)
         }
         ri3 += 1
     }
