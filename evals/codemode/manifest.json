@@ -578,7 +578,7 @@
     {
       "name": "near_miss_schema_decode_unknown_sync",
       "category": "near-miss",
-      "description": "Upstream Schema.decodeUnknownSync + JSON.parse pipeline instead of Schema.decode on a JSON string.",
+      "description": "Upstream Schema.decodeUnknownSync + JSON.parse pipeline, now accepted natively.",
       "path": "evals/codemode/tasks/near_miss_schema_decode_unknown_sync.ts",
       "registry": {
         "services": [],
@@ -597,25 +597,16 @@
         }
       },
       "expect": {
-        "compile": "reject",
-        "diagnostic": {
-          "code": "E_UNSUPPORTED_API",
-          "message": "unsupported Schema API: Schema.decodeUnknownSync"
-        }
-      },
-      "repair": {
-        "path": "evals/codemode/repairs/near_miss_schema_decode_unknown_sync.ts",
-        "expect": {
-          "status": "done",
-          "value": "Ada",
-          "logs": []
-        }
+        "compile": "accept",
+        "status": "done",
+        "value": "Ada",
+        "logs": []
       }
     },
     {
       "name": "near_miss_pipe",
       "category": "near-miss",
-      "description": "Top-level pipe(...) imported from effect instead of generator/combinator form.",
+      "description": "Top-level pipe(...) imported from effect, now accepted natively.",
       "path": "evals/codemode/tasks/near_miss_pipe.ts",
       "registry": {
         "services": [],
@@ -623,19 +614,10 @@
       },
       "handlers": {},
       "expect": {
-        "compile": "reject",
-        "diagnostic": {
-          "code": "E_UNSUPPORTED_API",
-          "message": "unsupported effect import: pipe"
-        }
-      },
-      "repair": {
-        "path": "evals/codemode/repairs/near_miss_pipe.ts",
-        "expect": {
-          "status": "done",
-          "value": 12,
-          "logs": []
-        }
+        "compile": "accept",
+        "status": "done",
+        "value": 12,
+        "logs": []
       }
     },
     {

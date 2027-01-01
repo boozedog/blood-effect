@@ -116,9 +116,9 @@ const result = await new Promise((resolve, reject) => {
 ## Differences from upstream Effect 4.2
 
 `blood-effect` implements an Effect 4 subset, not the full upstream API.
-Upstream Effect 4.2 spellings `Effect.catch`, `Effect.forkChild`, and
-`Clock.currentTimeMillis` are native allow-listed aliases for the subset
-spellings below. Full differential mode maps the legacy subset surface onto
+Upstream Effect 4.2 spellings `Effect.catch`, `Effect.forkChild`,
+`Clock.currentTimeMillis`, `pipe`, and `Schema.decodeUnknownSync` are native
+allow-listed aliases for the subset spellings below. Full differential mode maps the legacy subset surface onto
 real Effect 4 with a small compatibility shim and flags intentional divergences
 explicitly.
 
@@ -130,7 +130,8 @@ explicitly.
 | `Effect.orElse` | `Effect.catch` |
 | `Fiber.fork` / `Effect.forkChild` | `Effect.forkChild` |
 | `Clock.now` / `Clock.currentTimeMillis` | `Clock.currentTimeMillis` |
-| `Schema.decode(schema, json)` | `Schema.decodeUnknownSync(schema)(JSON.parse(json))` |
+| `Schema.decode(schema, json)` / `Schema.decodeUnknownSync(schema)(JSON.parse(json))` | `Schema.decodeUnknownSync(schema)(JSON.parse(json))` |
+| `pipe(effect, Effect.map(fn), ...)` | `pipe(effect, Effect.map(fn), ...)` |
 | `Schedule.exponential(base, cap)` | `Schedule.exponential(base, factor?)` + `Schedule.modifyDelay` |
 
 `js/diff-effect4.mjs` shims only the legacy subset spellings and signatures
@@ -149,7 +150,8 @@ non-breaking choices:
 - `Schedule.exponential(base, cap)` takes an explicit `cap` argument; upstream
   uses `Schedule.exponential(base, factor?)` plus `Schedule.modifyDelay`.
 - `Schema.decode(schema, jsonString)` parses a JSON string directly; upstream
-  uses `Schema.decodeUnknownSync(schema)(JSON.parse(jsonString))`.
+  uses `Schema.decodeUnknownSync(schema)(JSON.parse(jsonString))`. Both forms
+  are accepted natively.
 - The deterministic virtual clock starts at `0`; upstream wall-clock
   `Clock.currentTimeMillis` is Unix epoch milliseconds.
 - String `.length` counts Unicode scalar values; JavaScript/upstream
