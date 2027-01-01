@@ -12,6 +12,22 @@ priv fn test_vec_cap(need: u64) -> u64 {
     cap
 }
 
+/// Literal JSON array of `1..=n` for generated guest sources in tests.
+priv fn int_list_literal(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    let i: u64 = 0
+    while i < n {
+        if i > 0 {
+            b.push_byte(',')
+        }
+        b.push_i64((i + 1u64).to_i64())
+        i += 1
+    }
+    b.push_byte(']')
+    b.to_str() ?? "[]"
+}
+
 /// Initial root memory charge: program metadata, the root fiber slot, root
 /// register file capacity, and the root frame stack slot.
 priv fn root_accounted_bytes(p: Program) -> u64 {
@@ -1727,6 +1743,9 @@ export default Effect.gen(function* () {
                                 .Done { value: .Array { idx }, .. } => {
                                     assert arr_int(vm, idx, 0) == .Some(130)
                                     assert arr_int(vm, idx, 1) == .Some(230)
+                                    assert vm.frames.len() == 1
+                                    assert vm.handlers.is_empty()
+                                    assert vm.array_ops.is_empty()
                                 }
                                 _ => assert false
                             }
@@ -7303,14 +7322,17 @@ priv fn prepare_schema_capacity_vm(p: Program, objects: u64, strings: u64) -> Vm
 
 test "M3 Schema.decode charges real arena capacity growth and rolls back failures" {
     // Prewarmed arenas have spare span/entry/string capacity, so the actual
-    // decode growth cost is zero; the old flat estimate would have charged 46
-    // extra bytes and rejected this exact limit.
+    // decode growth cost is zero and only the one-time parsed descriptor cache
+    // entry is charged; the old flat estimate would have overcharged this limit.
     let control = prepare_schema_capacity_vm(schema_capacity_program(false), 7, 3)
     match control.step(Limits.default_limits()) {
         .Done { .. } => {}
         _ => assert false
     }
-    let exact = control.memory_bytes
+    let cache_cost = std.mem.size_of<SchemaCacheEntry>()
+        + std.mem.size_of<SchemaFieldSpec>()
+        + 1u64
+    let exact = control.memory_bytes + cache_cost
     let decode_vm = prepare_schema_capacity_vm(schema_capacity_program(true), 7, 3)
     let d = Limits.default_limits()
     d.max_memory_bytes = exact
@@ -7359,8 +7381,11 @@ test "M3 Schema.decode charges real arena capacity growth and rolls back failure
     let before_obj_entries = fail_vm.objects.entries.len()
     let before_str_spans = fail_vm.strings.spans.len()
     let before_str_bytes = fail_vm.strings.bytes.len()
+    let fail_cache_cost = std.mem.size_of<SchemaCacheEntry>()
+        + 2u64 * std.mem.size_of<SchemaFieldSpec>()
+        + 2u64
     let tight = Limits.default_limits()
-    tight.max_memory_bytes = base + delta
+    tight.max_memory_bytes = base + fail_cache_cost + delta
     match fail_vm.step(tight) {
         .LimitExceeded { limit: .Memory, .. } => {}
         _ => assert false
@@ -7807,6 +7832,8 @@ test "M3 Schema.decode malformed crafted descriptor is a clean runtime error" {
         }
         _ => assert false
     }
+    // Invalid descriptors are never cached.
+    assert vm.schema_cache.len() == 0
 }
 
 test "M3 Schema.Int and Schema.Number numeric boundaries" {
@@ -8002,6 +8029,465 @@ test "M3 Schema.decode rejects crafted descriptor unknown and duplicate keys" {
         }
         i += 1
     }
+}
+
+priv fn nested_callback_reuse_source(threshold: str) -> str {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const base = 2
+    const arr = [1, 2, 3, 4, 5, 6, 7, 8]
+    const outer = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+    let total = 0
+    for (const k of outer) {
+        if (k <= "#
+    src.push(threshold)
+    src.push(r#") {
+            const mapped = arr.map((x) => [1, 2, 3, 4, 5, 6].filter((y) => (y % base) === 1).find((z) => z >= ((x % 3) + 1)))
+            for (const v of mapped) {
+                total = total + v
+            }
+        }
+    }
+    return total
+})"#)
+    src
+}
+
+test "array callback frame reuse across nested map/filter/find leaves no state" {
+    let small_regs: u64 = 0
+    match compile_m1_source(nested_callback_reuse_source("1"), [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value }, .. } => {
+                    assert value == 20
+                    assert vm.frames.len() == 1
+                    assert vm.handlers.is_empty()
+                    assert vm.array_ops.is_empty()
+                    small_regs = vm.regs.len()
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+    match compile_m1_source(nested_callback_reuse_source("32"), [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value }, .. } => {
+                    assert value == 640
+                    assert vm.frames.len() == 1
+                    assert vm.handlers.is_empty()
+                    assert vm.array_ops.is_empty()
+                    assert vm.regs.len() == small_regs
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+priv fn schema_repeat_source(n: u64) -> str {
+    let src = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const User = Schema.Struct({
+        name: Schema.String,
+        age: Schema.Int,
+        score: Schema.Number,
+        active: Schema.Boolean,
+        tag: Schema.optional(Schema.String),
+    })
+    const raw = "{\"name\":\"Ada\",\"age\":37,\"score\":9.5,\"active\":true,\"tag\":\"beta\"}"
+    let sum = 0
+    let checked = 0
+    for (const _x of "#
+    src.push(int_list_literal(n))
+    src.push(r#") {
+        const d = Schema.decode(User, raw)
+        sum = sum + d.age
+        if (d.name === "Ada" && d.score === 9.5 && d.active === true && d.tag === "beta") {
+            checked = checked + 1
+        }
+    }
+    return [sum, checked]
+})"#)
+    src
+}
+
+test "M3 Schema.decode caches parsed descriptor across repeated calls" {
+    match compile_m1_source(schema_repeat_source(1), [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    assert arr_int(vm, idx, 0) == .Some(37)
+                    assert arr_int(vm, idx, 1) == .Some(1)
+                    assert vm.schema_cache.len() == 1
+                    assert vm.schema_cache_cap >= 1u32
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+    match compile_m1_source(schema_repeat_source(200), [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    assert arr_int(vm, idx, 0) == .Some(7400)
+                    assert arr_int(vm, idx, 1) == .Some(200)
+                    assert vm.schema_cache.len() == 1
+                    assert vm.schema_cache_cap >= 1u32
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+priv fn schema_many_source(n: u64) -> str {
+    let src = "import { Effect, Schema } from \"effect\"\nEffect.gen(function* () {\n    let sum = 0\n"
+    let i: u64 = 0
+    while i < n {
+        let field = "f${i}"
+        let raw = "{\"${field}\":${i}}"
+        src.push("    const S${i} = Schema.Struct({ ${field}: Schema.Int })\n")
+        src.push("    const raw${i} = ${schema_guest_quote(raw)}\n")
+        src.push("    const d${i} = Schema.decode(S${i}, raw${i})\n")
+        src.push("    sum = sum + d${i}.${field}\n")
+        i += 1
+    }
+    src.push("    return sum\n})")
+    src
+}
+
+test "M3 Schema.decode cache caps at 64 and decodes 65th uncached" {
+    match compile_m1_source(schema_many_source(65), [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value }, .. } => {
+                    assert value == 2080
+                    assert vm.schema_cache.len() == 64
+                    assert vm.schema_cache_cap == 64u32
+                    assert vm.frames.len() == 1
+                    assert vm.handlers.is_empty()
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+priv fn aliased_schema_desc_program() -> Program {
+    let desc = r#"{"type":"object","fields":{"k":{"type":"string","optional":false}}}"#
+    let input = r#"{"k":"v"}"#
+    let spans: Vec<StrSpan> = Vec.new()
+    spans.push(StrSpan { off: 0, len: input.len().to_u32() })
+    spans.push(StrSpan { off: input.len().to_u32(), len: desc.len().to_u32() })
+    let bytes: Vec<u8> = Vec.new()
+    std.Vec.push_str(mut bytes, input)
+    std.Vec.push_str(mut bytes, desc)
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Str { idx: 0 })
+    pool.push(Value.Str { idx: 1 })
+    pool.push(Value.Str { idx: 1 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 4, param_count: 0, max_handler_depth: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .SchemaDecode, a: 1, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .LdConst, a: 2, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .SchemaDecode, a: 3, b: 2, c: 0, imm: 2 })
+    code.push(Inst { op: .Succeed, a: 3, b: 0, c: 0, imm: 0 })
+    Program {
+        const_pool: pool
+        strings: bytes
+        string_spans: spans
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "M3 Schema.decode cache deduplicates aliased const_pool descriptors" {
+    let vm = Vm.new(aliased_schema_desc_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Object { idx }, .. } => {
+            match obj_field(vm, idx, "k") {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("v")
+                _ => assert false
+            }
+            assert vm.schema_cache.len() == 1
+            match vm.schema_cache.get_view(0) {
+                .Some(entry) => assert entry.desc_idx == 1u32
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+priv fn schema_single_specs() -> Vec<SchemaFieldSpec> {
+    let specs: Vec<SchemaFieldSpec> = Vec.new()
+    specs.push(SchemaFieldSpec { name: "k", kind: .Str, optional: false })
+    specs
+}
+
+test "M3 schema_cache_store charges before mutating on memory limit" {
+    let vm = Vm.new(schema_capacity_program(false))
+    let before = vm.memory_bytes
+    vm.limits.max_memory_bytes = before
+    match schema_cache_store(mut vm, 1u32, schema_single_specs()) {
+        .Err(.Memory) => {}
+        .Err(_) => assert false
+        .Ok(_) => assert false
+    }
+    assert vm.schema_cache.len() == 0
+    assert vm.schema_cache_cap == 0u32
+    assert vm.memory_bytes == before
+}
+
+test "M3 Vm.step clears schema_cache and keeps charged outer capacity" {
+    let fresh_vm = Vm.new(schema_capacity_program(true))
+    match fresh_vm.step(Limits.default_limits()) {
+        .Done { .. } => {}
+        _ => assert false
+    }
+    assert fresh_vm.schema_cache.len() == 1
+    assert fresh_vm.schema_cache_cap == 1u32
+    let fresh_mem = fresh_vm.memory_bytes
+
+    let vm = Vm.new(schema_capacity_program(true))
+    match schema_cache_store(mut vm, 1u32, schema_single_specs()) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    assert vm.schema_cache.len() == 1
+    assert vm.schema_cache_cap == 1u32
+    match vm.step(Limits.default_limits()) {
+        .Done { .. } => {}
+        _ => assert false
+    }
+    assert vm.schema_cache.len() == 1
+    assert vm.schema_cache_cap == 1u32
+    let specs_cost = std.mem.size_of<SchemaFieldSpec>() + 1u64
+    assert vm.memory_bytes == fresh_mem + specs_cost
+}
+
+test "array callback failure after iteration 0 unwinds caught outside" {
+    let src = r#"import { Effect } from "effect"
+export default Effect.gen(function* () {
+    const a = 1
+    const arr = [1, 2, 3]
+    return yield* Effect.catchAll(Effect.gen(function* () {
+        return arr.find((x) => {
+            if (x === 2) {
+                return x.foo
+            }
+            return x > a
+        })
+    }), (e) => Effect.succeed(-5))
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Int { value: n }, .. } } => {
+            assert n == -5
+            assert vm.frames.len() == 1
+            assert vm.handlers.is_empty()
+            assert vm.array_ops.is_empty()
+            assert vm.arrays.spans.len() == 1
+        }
+        _ => assert false
+    }
+}
+
+priv fn array_callback_inside_handler_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Int { value: 1 })
+    pool.push(Value.Int { value: 2 })
+    pool.push(Value.Int { value: 7 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 2, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrPush, a: 1, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .ArrPush, a: 1, b: 3, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrMap, a: 5, b: 1, c: 4, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 5, b: 0, c: 0, imm: 0 })
+    // Callback: iteration 0 returns item 0; iteration 1 pushes a local handler,
+    // fails with the item payload, catches it, and returns 7; iteration 2
+    // returns item 2.
+    code.push(Inst { op: .LdConst, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Eq, a: 5, b: 1, c: 4, imm: 0 })
+    code.push(Inst { op: .JmpIfTrue, a: 5, b: 0, c: 0, imm: 18 })
+    code.push(Inst { op: .LdConst, a: 4, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .Eq, a: 5, b: 1, c: 4, imm: 0 })
+    code.push(Inst { op: .JmpIfFalse, a: 5, b: 0, c: 0, imm: 18 })
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 19 })
+    code.push(Inst { op: .Fail, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Catch, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 3 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 6, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 10, reg_count: 6, param_count: 3, max_handler_depth: 1 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "array callback inline handler catches failure after iteration 0 and reuse continues" {
+    let vm = Vm.new(array_callback_inside_handler_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Array { idx }, .. } => {
+            assert arr_int(vm, idx, 0) == .Some(0)
+            assert arr_int(vm, idx, 1) == .Some(7)
+            assert arr_int(vm, idx, 2) == .Some(2)
+            assert vm.frames.len() == 1
+            assert vm.handlers.is_empty()
+            assert vm.array_ops.is_empty()
+        }
+        _ => assert false
+    }
+}
+
+test "array filter memory limit mid-iteration leaves clean state" {
+    let src = r#"import { Effect } from "effect"
+export default Effect.gen(function* () {
+    const k = 1
+    const arr = [1, 2, 3, 4]
+    return arr.filter((x) => x >= k)
+})"#
+    let final_mem: u64 = 0
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    assert arr_int(vm, idx, 0) == .Some(1)
+                    assert arr_int(vm, idx, 3) == .Some(4)
+                }
+                _ => assert false
+            }
+            final_mem = vm.memory_bytes
+            let tight_vm = Vm.new(p)
+            let tight = Limits.default_limits()
+            tight.max_memory_bytes = final_mem - 1u64
+            match tight_vm.step(tight) {
+                .LimitExceeded { limit: .Memory, .. } => {}
+                _ => assert false
+            }
+            assert tight_vm.frames.len() == 1
+            assert tight_vm.handlers.is_empty()
+            assert tight_vm.array_ops.is_empty()
+            assert tight_vm.arrays.spans.len() == 3
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "array callbacks interleave cleanly with Ref.update" {
+    let src = r#"import { Effect, Ref } from "effect"
+export default Effect.gen(function* () {
+    const r = yield* Ref.make(1)
+    const a = 2
+    const x = yield* Ref.update(r, (v) => v + a)
+    const mapped = [1, 2, 3].map((v) => v + x + a)
+    const filtered = mapped.filter((v) => v % 2 === 1)
+    const found = filtered.find((v) => v > 1)
+    const y = yield* Ref.update(r, (v) => v + found)
+    return [x, y, found, filtered.length, mapped.length]
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(3)
+            assert arr_int(vm, idx, 1) == .Some(10)
+            assert arr_int(vm, idx, 2) == .Some(7)
+            assert arr_int(vm, idx, 3) == .Some(1)
+            assert arr_int(vm, idx, 4) == .Some(3)
+            assert vm.frames.len() == 1
+            assert vm.handlers.is_empty()
+            assert vm.array_ops.is_empty()
+        }
+        _ => assert false
+    }
+}
+
+priv fn stale_local_register_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Int { value: 1 })
+    pool.push(Value.Int { value: 42 })
+    pool.push(Value.Int { value: 7 })
+    pool.push(Value.Int { value: 9 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 2, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrPush, a: 1, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrMap, a: 4, b: 1, c: 3, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Eq, a: 5, b: 1, c: 4, imm: 0 })
+    code.push(Inst { op: .JmpIfFalse, a: 5, b: 0, c: 0, imm: 14 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 4, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .Eq, a: 5, b: 3, c: 4, imm: 0 })
+    code.push(Inst { op: .JmpIfFalse, a: 5, b: 0, c: 0, imm: 19 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 3 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 4 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 5, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 8, reg_count: 6, param_count: 3, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "array callback frame reuse zeroes stale local registers between iterations" {
+    let vm = Vm.new(stale_local_register_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Array { idx }, .. } => {
+            assert arr_int(vm, idx, 0) == .Some(1)
+            assert arr_int(vm, idx, 1) == .Some(9)
+        }
+        _ => assert false
+    }
+}
+
+test "Vm stays within compact object size class" {
+    let vec_size = std.mem.size_of<Vec<u8>>()
+    let max_vm: u64 = if vec_size >= 24u64 { 832u64 } else { 512u64 }
+    assert std.mem.size_of<Vm>() <= max_vm
 }
 
 test "M3 Schema.decode shadowing and combinator scopes" {
