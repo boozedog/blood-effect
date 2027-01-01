@@ -31,6 +31,7 @@ priv struct LiftTask {
 
 priv const HASH_NONE: u32 = std.u32.MAX
 priv const HASH_INIT_CAP: u64 = 32
+priv const CONST_PROLOGUE_CAP: u64 = 32
 
 priv struct Compiler {
     const_pool: Vec<Value>
@@ -52,11 +53,26 @@ priv struct Compiler {
     functions: Vec<FuncMeta>
     lift_tasks: Vec<LiftTask>
     depth: u32
+    const_prologue: Vec<Inst>
+    saved_prologues: Vec<Inst>
+    prologue_starts: Vec<u32>
+    prologue_lens: Vec<u32>
+    code_targets: Vec<u32>
+}
+
+priv fn Compiler.mark_target(mut c: Compiler, target: u32) {
+    c.code_targets.push(target)
 }
 
 priv fn Compiler.emit(mut c: Compiler, inst: Inst) -> u32 {
     let pc = c.code.len().to_u32()
     c.code.push(inst)
+    if inst.imm != 0 {
+        match inst.op {
+            .Jmp | .JmpIfFalse | .JmpIfTrue | .PushHandler => c.mark_target(inst.imm)
+            _ => {}
+        }
+    }
     pc
 }
 
@@ -160,8 +176,11 @@ priv fn Compiler.alloc_regs(mut c: Compiler, count: u16) -> Result<u16, Diagnost
 priv fn Compiler.patch_imm(mut c: Compiler, pc: u32, imm: u32) {
     let idx = pc.to_u64()
     if idx < c.code.len() {
-        let view = std.Vec.view_of_mut(mut c.code)
-        view[idx].imm = imm
+        {
+            let view = std.Vec.view_of_mut(mut c.code)
+            view[idx].imm = imm
+        }
+        c.mark_target(imm)
     }
 }
 
@@ -423,9 +442,67 @@ priv fn Compiler.intern_const(mut c: Compiler, v: Value) -> u32 {
 @inline(never)
 priv fn Compiler.load_const(mut c: Compiler, v: Value) -> Result<u16, Diagnostic> {
     let imm = c.intern_const(v)
+    if c.loop_marks.len() > 0 {
+        let i: u64 = 0
+        while i < c.const_prologue.len() {
+            match c.const_prologue.get_cloned(i) {
+                .Some(inst) => if inst.imm == imm {
+                    return .Ok(inst.a)
+                }
+                .None => {}
+            }
+            i += 1
+        }
+        if c.const_prologue.len() < CONST_PROLOGUE_CAP {
+            let dst = c.alloc_reg()?
+            c.const_prologue.push(Inst { op: .LdConst, a: dst, b: 0, c: 0, imm })
+            return .Ok(dst)
+        }
+    }
     let dst = c.alloc_reg()?
     let _ = c.emit(Inst { op: .LdConst, a: dst, b: 0, c: 0, imm })
     .Ok(dst)
+}
+
+/// Always emits a fresh LdConst; used for registers that are later mutated,
+/// such as loop induction variables.
+@inline(never)
+priv fn Compiler.load_const_fresh(mut c: Compiler, v: Value) -> Result<u16, Diagnostic> {
+    let imm = c.intern_const(v)
+    let dst = c.alloc_reg()?
+    let _ = c.emit(Inst { op: .LdConst, a: dst, b: 0, c: 0, imm })
+    .Ok(dst)
+}
+
+/// Hoists an internal loop-increment constant as its own prologue entry so
+/// its register footprint does not depend on whether a user literal matches 1.
+@inline(never)
+priv fn Compiler.load_const_prologue_unique(mut c: Compiler, v: Value) -> Result<u16, Diagnostic> {
+    if c.loop_marks.len() > 0 && c.const_prologue.len() < CONST_PROLOGUE_CAP {
+        let imm = c.intern_const(v)
+        let dst = c.alloc_reg()?
+        c.const_prologue.push(Inst { op: .LdConst, a: dst, b: 0, c: 0, imm })
+        return .Ok(dst)
+    }
+    c.load_const(v)
+}
+
+@inline(never)
+priv fn Compiler.flush_const_prologue(mut c: Compiler, start_pc: u32) {
+    let n = c.const_prologue.len()
+    if n > 0 {
+        c.prologue_starts.push(start_pc)
+        c.prologue_lens.push(n.to_u32())
+        let i: u64 = 0
+        while i < n {
+            match c.const_prologue.get_cloned(i) {
+                .Some(inst) => c.saved_prologues.push(inst)
+                .None => {}
+            }
+            i += 1
+        }
+    }
+    c.const_prologue.truncate(0)
 }
 
 @inline(never)
@@ -1726,8 +1803,8 @@ priv fn compile_for_each_effect(
     c.emit_abc_imm(.ArrLen, len_reg, array_reg, 0, 2)
     let jobs_reg = c.alloc_reg()?
     c.emit_abc(.ArrAlloc, jobs_reg, len_reg, 0)
-    let idx_reg = c.load_const(Value.Int { value: 0 })?
-    let one_reg = c.load_const(Value.Int { value: 1 })?
+    let idx_reg = c.load_const_fresh(Value.Int { value: 0 })?
+    let one_reg = c.load_const_prologue_unique(Value.Int { value: 1 })?
     let fn_reg = c.load_const(Value.Int { value: fn_id.to_i64() })?
     let loop_start = c.code.len().to_u32()
     let cond_reg = c.alloc_reg()?
@@ -2292,6 +2369,101 @@ priv fn require_mutable_binding(
     .Ok(binding)
 }
 
+priv fn forwardable_result_op(op: Op) -> bool {
+    match op {
+        .LdConst
+        | .Neg
+        | .Not
+        | .Add
+        | .Sub
+        | .Mul
+        | .Div
+        | .Mod
+        | .Eq
+        | .Ne
+        | .Lt
+        | .Le
+        | .Gt
+        | .Ge
+        | .StrConcat
+        | .ArrNew
+        | .ObjNew
+        | .ArrLen
+        | .ArrGet
+        | .ArrSlice
+        | .ArrMap
+        | .ArrFilter
+        | .ArrFind
+        | .ObjGet
+        | .ObjHas
+        | .ObjKeys
+        | .ObjEntries
+        | .StrLen
+        | .StrIncludes
+        | .StrTrim
+        | .StrSplit
+        | .SchemaDecode
+        | .ScheduleRecurs
+        | .ScheduleSpaced
+        | .ScheduleExponential => true
+        _ => false
+    }
+}
+
+@inline(never)
+priv fn Compiler.emit_move_or_forward(
+    mut c: Compiler,
+    dst: u16,
+    r: u16,
+    start_pc: u32,
+    start_reg: u16,
+) {
+    let forwarded = false
+    if r >= start_reg && r != dst && c.code.len() > start_pc.to_u64() {
+        let hoisted = false
+        let j: u64 = 0
+        while j < c.const_prologue.len() {
+            match c.const_prologue.get_cloned(j) {
+                .Some(pi) => if pi.a == r {
+                    hoisted = true
+                }
+                .None => {}
+            }
+            j += 1
+        }
+        if !hoisted {
+            let last_pc = (c.code.len() - 1u64).to_u32()
+            let is_target = false
+            let tk: u64 = 0
+            while tk < c.code_targets.len() {
+                match c.code_targets.get_cloned(tk) {
+                    .Some(t) => if t == last_pc {
+                        is_target = true
+                    }
+                    .None => {}
+                }
+                tk += 1
+            }
+            if !is_target {
+                let last = match c.code.get_cloned(last_pc.to_u64()) {
+                    .Some(inst) => inst
+                    .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
+                }
+                if last.a == r && forwardable_result_op(last.op) {
+                    {
+                        let view = std.Vec.view_of_mut(mut c.code)
+                        view[last_pc.to_u64()].a = dst
+                    }
+                    forwarded = true
+                }
+            }
+        }
+    }
+    if !forwarded {
+        c.emit_abc(.Move, dst, r, 0)
+    }
+}
+
 priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), Diagnostic> {
     let stmt = match ast.stmts.get_cloned(idx.to_u64()) {
         .Some(s) => s
@@ -2322,9 +2494,11 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
                     return .Ok(())
                 }
             }
+            let start_pc = c.code.len().to_u32()
+            let start_reg = c.next_reg
             let r = compile_expr(mut c, ast, expr)?
             let dst = c.alloc_reg()?
-            c.emit_abc(.Move, dst, r, 0)
+            c.emit_move_or_forward(dst, r, start_pc, start_reg)
             c.push_binding(name_idx, dst, mutable)
             .Ok(())
         }
@@ -2341,8 +2515,10 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
         }
         .Assign { name_idx, expr } => {
             let binding = require_mutable_binding(c, ast, name_idx, stmt.span)?
+            let start_pc = c.code.len().to_u32()
+            let start_reg = c.next_reg
             let r = compile_expr(mut c, ast, expr)?
-            c.emit_abc(.Move, binding.reg, r, 0)
+            c.emit_move_or_forward(binding.reg, r, start_pc, start_reg)
             .Ok(())
         }
         .AssignYield { name_idx, effect } => {
@@ -2386,8 +2562,8 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
         }
         .ForOf { name_idx, mutable, iterable, body_start, body_len } => {
             let arr_reg = compile_expr(mut c, ast, iterable)?
-            let idx_reg = c.load_const(Value.Int { value: 0 })?
-            let one_reg = c.load_const(Value.Int { value: 1 })?
+            let idx_reg = c.load_const_fresh(Value.Int { value: 0 })?
+            let one_reg = c.load_const_prologue_unique(Value.Int { value: 1 })?
             let len_reg = c.alloc_reg()?
             c.emit_abc_imm(.ArrLen, len_reg, arr_reg, 0, 1)
             let loop_start = c.code.len().to_u32()
@@ -2483,9 +2659,7 @@ priv fn compile_lifted_body(
             }
             let cap_reg = c.alloc_reg()?
             let idx_reg = c.load_const(Value.Int { value: ci.to_i64() })?
-            let tmp = c.alloc_reg()?
-            c.emit_abc(.ArrGet, tmp, env_reg, idx_reg)
-            c.emit_abc(.Move, cap_reg, tmp, 0)
+            c.emit_abc(.ArrGet, cap_reg, env_reg, idx_reg)
             c.push_binding(spec.name_idx, cap_reg, spec.mutable)
             ci += 1
         }
@@ -2523,9 +2697,7 @@ priv fn compile_lifted_body(
         }
         let cap_reg = c.alloc_reg()?
         let idx_reg = c.load_const(Value.Int { value: ci.to_i64() })?
-        let tmp = c.alloc_reg()?
-        c.emit_abc(.ArrGet, tmp, env_reg, idx_reg)
-        c.emit_abc(.Move, cap_reg, tmp, 0)
+        c.emit_abc(.ArrGet, cap_reg, env_reg, idx_reg)
         c.push_binding(spec.name_idx, cap_reg, spec.mutable)
         ci += 1
     }
@@ -2762,6 +2934,141 @@ priv fn check_array_callback_captures(
     }
 }
 
+/// Prepends each function's hoisted constant loads at its entry, shifting
+/// function entries and intra-function jump/handler targets.
+priv fn insert_const_prologues(
+    move p: Program,
+    prologues: Vec<Inst>,
+    starts: Vec<u32>,
+    lens: Vec<u32>,
+) -> Program {
+    let count = starts.len()
+    if count == 0 {
+        return p
+    }
+    let cum: Vec<u32> = Vec.with_capacity(count + 1u64)
+    cum.push(0u32)
+    let li: u64 = 0
+    while li < lens.len() {
+        let prev = match cum.get_cloned(li) {
+            .Some(v) => v
+            .None => 0u32
+        }
+        let add = match lens.get_cloned(li) {
+            .Some(v) => v
+            .None => 0u32
+        }
+        cum.push(prev + add)
+        li += 1
+    }
+    let old_len = p.code.len()
+    let mapped: Vec<u32> = Vec.with_capacity(old_len + 1u64)
+    let shift: u32 = 0
+    let pk: u64 = 0
+    let pc: u64 = 0
+    while pc <= old_len {
+        let pcu = pc.to_u32()
+        if pk < count {
+            let s = match starts.get_cloned(pk) {
+                .Some(v) => v
+                .None => std.u32.MAX
+            }
+            if s == pcu {
+                let l = match lens.get_cloned(pk) {
+                    .Some(v) => v
+                    .None => 0u32
+                }
+                shift = shift + l
+                pk += 1
+            }
+        }
+        mapped.push(pcu + shift)
+        pc += 1
+    }
+    let fi: u64 = 0
+    while fi < p.functions.len() {
+        match p.functions.get_cloned(fi) {
+            .Some(f) => {
+                let ep = f.entry_pc
+                let lo: u64 = 0
+                let hi: u64 = count
+                while lo < hi {
+                    let mid = (lo + hi) / 2u64
+                    let s = match starts.get_cloned(mid) {
+                        .Some(v) => v
+                        .None => std.u32.MAX
+                    }
+                    if s < ep {
+                        lo = mid + 1u64
+                    } else {
+                        hi = mid
+                    }
+                }
+                let before = match cum.get_cloned(lo) {
+                    .Some(v) => v
+                    .None => 0u32
+                }
+                let fview = std.Vec.view_of_mut(mut p.functions)
+                fview[fi].entry_pc = ep + before
+            }
+            .None => {}
+        }
+        fi += 1
+    }
+    let total = match cum.get_cloned(count) {
+        .Some(v) => v
+        .None => 0u32
+    }
+    let out: Vec<Inst> = Vec.with_capacity(old_len + total.to_u64())
+    let chunk_off: u64 = 0
+    let pk2: u64 = 0
+    let pc2: u64 = 0
+    while pc2 < old_len {
+        let pcu = pc2.to_u32()
+        if pk2 < count {
+            let s = match starts.get_cloned(pk2) {
+                .Some(v) => v
+                .None => std.u32.MAX
+            }
+            if s == pcu {
+                let l = match lens.get_cloned(pk2) {
+                    .Some(v) => v
+                    .None => 0u32
+                }
+                let j: u64 = 0
+                while j < l.to_u64() {
+                    match prologues.get_cloned(chunk_off + j) {
+                        .Some(pi) => out.push(pi)
+                        .None => {}
+                    }
+                    j += 1
+                }
+                chunk_off += l.to_u64()
+                pk2 += 1
+            }
+        }
+        let inst = match p.code.get_cloned(pc2) {
+            .Some(i) => i
+            .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
+        }
+        let rewritten = match inst.op {
+            .Jmp | .JmpIfFalse | .JmpIfTrue | .PushHandler => {
+                let t = inst.imm.to_u64()
+                let nt = match mapped.get_cloned(t) {
+                    .Some(v) => v
+                    .None => inst.imm
+                }
+                Inst { op: inst.op, a: inst.a, b: inst.b, c: inst.c, imm: nt }
+            }
+            _ => inst
+        }
+        out.push(rewritten)
+        pc2 += 1
+    }
+    p.code = out
+    p
+}
+
 /// Fuses hot adjacent instruction pairs into superinstructions while preserving
 /// jump targets, handler targets, function entries, and exact multi-op fuel
 /// semantics. Any pair whose second instruction is a control-flow target is
@@ -2954,11 +3261,17 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
         functions: Vec.new()
         lift_tasks: Vec.new()
         depth: 0
+        const_prologue: Vec.new()
+        saved_prologues: Vec.new()
+        prologue_starts: Vec.new()
+        prologue_lens: Vec.new()
+        code_targets: Vec.new()
     }
     let _ = push_function(mut c, 0)
     let entry = ast.entry_effect
     let result = compile_effect_node(mut c, ast, entry)?
     c.emit_a(.Succeed, result)
+    c.flush_const_prologue(0)
     {
         let root_meta = FuncMeta {
             entry_pc: 0
@@ -2984,6 +3297,7 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
             }
         }
         let entry_pc = c.code.len().to_u32()
+        c.const_prologue.truncate(0)
         c.locals.truncate(0)
         c.return_regs.truncate(0)
         c.return_jump_marks.truncate(0)
@@ -2997,6 +3311,7 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
         c.max_handler_depth = 0
         c.depth = 0
         compile_lifted_body(mut c, ast, task)?
+        c.flush_const_prologue(entry_pc)
         {
             let meta = FuncMeta {
                 entry_pc
@@ -3035,7 +3350,13 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
         functions: std.mem.take(mut c.functions)
         code: std.mem.take(mut c.code)
     }
-    let pf = peephole_program(p)
+    let with_prologues = insert_const_prologues(
+        p,
+        std.mem.take(mut c.saved_prologues),
+        std.mem.take(mut c.prologue_starts),
+        std.mem.take(mut c.prologue_lens),
+    )
+    let pf = peephole_program(with_prologues)
     match verify_program(pf) {
         .Ok(_) => .Ok(pf)
         .Err(d) => .Err(d)
@@ -3227,5 +3548,274 @@ test "compile_m1 rejects programs exceeding maximum register count" {
             assert d.message == "program exceeds maximum register count"
         }
         .Ok(_) => assert false
+    }
+}
+
+test "for..of hoists loop-invariant LdConst into function prologue" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let s = 0
+    const b = 7
+    const arr = [10, 20, 30, 40]
+    for (const a of arr) {
+        if ((a + b) % 3 === 0) {
+            s = s + a * 2 + b
+        }
+    }
+    return s
+})"#
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let loop_start: u64 = std.u64.MAX
+            let loop_end: u64 = 0
+            let i: u64 = 0
+            while i < p.code.len() {
+                let inst = match p.code.get_cloned(i) {
+                    .Some(x) => x
+                    .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
+                }
+                if inst.op == .Jmp && inst.imm.to_u64() < i {
+                    loop_start = inst.imm.to_u64()
+                    loop_end = i
+                }
+                i += 1
+            }
+            assert loop_start != std.u64.MAX
+            let lds: u64 = 0
+            let j = loop_start
+            while j <= loop_end {
+                let inst = match p.code.get_cloned(j) {
+                    .Some(x) => x
+                    .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
+                }
+                if inst.op == .LdConst {
+                    lds += 1
+                }
+                j += 1
+            }
+            assert lds == 0
+            match verify_program(p) {
+                .Ok(_) => {}
+                .Err(_) => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "const_prologue caps hoisted constants at 32 and falls back" {
+    let src = std.text.with_capacity(1024)
+    src.push("import { Effect } from \"effect\"\nEffect.gen(function* () {\n    let s = 0\n    const arr = [10, 20]\n    for (const x of arr) {\n")
+    let n: i64 = 100
+    while n < 140 {
+        src.push("        s = s + ${n}\n")
+        n += 1
+    }
+    src.push("    }\n    return s\n})")
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let loop_start: u64 = std.u64.MAX
+            let loop_end: u64 = 0
+            let i: u64 = 0
+            while i < p.code.len() {
+                let inst = match p.code.get_cloned(i) {
+                    .Some(x) => x
+                    .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
+                }
+                if inst.op == .Jmp && inst.imm.to_u64() < i {
+                    loop_start = inst.imm.to_u64()
+                    loop_end = i
+                }
+                i += 1
+            }
+            assert loop_start != std.u64.MAX
+            let lds: u64 = 0
+            let j = loop_start
+            while j <= loop_end {
+                let inst = match p.code.get_cloned(j) {
+                    .Some(x) => x
+                    .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
+                }
+                if inst.op == .LdConst {
+                    lds += 1
+                }
+                j += 1
+            }
+            assert lds == 8
+            match verify_program(p) {
+                .Ok(_) => {}
+                .Err(_) => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "compile_lifted_body loads captures directly without Move" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const xs = [1, 2, 3, 4]
+    const factor = 3
+    return xs.map((x) => x + factor)
+})"#
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let saw_capture_get = false
+            let i: u64 = 0
+            while i < p.code.len() {
+                let inst = match p.code.get_cloned(i) {
+                    .Some(x) => x
+                    .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
+                }
+                if inst.op == .ArrGet && inst.b == 2 {
+                    saw_capture_get = true
+                    if i + 1 < p.code.len() {
+                        let next = match p.code.get_cloned(i + 1) {
+                            .Some(x) => x
+                            .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
+                        }
+                        if next.op == .Move && next.b == inst.a {
+                            assert false
+                        }
+                    }
+                }
+                i += 1
+            }
+            assert saw_capture_get
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "Assign target forwarding drops trailing Move and preserves RHS semantics" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let s = 10
+    const y = 5
+    s = s + y
+    return s
+})"#
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let saw_self_add = false
+            let i: u64 = 0
+            while i < p.code.len() {
+                let inst = match p.code.get_cloned(i) {
+                    .Some(x) => x
+                    .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
+                }
+                if inst.op == .Add && inst.a == inst.b {
+                    saw_self_add = true
+                }
+                i += 1
+            }
+            assert saw_self_add
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value: n }, .. } => assert n == 15
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "capturing callbacks retain ref_env_reuse" {
+    let src = r#"import { Effect, Ref } from "effect"
+Effect.gen(function* () {
+    const xs = [1, 2, 3, 4]
+    const factor = 2
+    const ys = xs.map((x) => x * factor).filter((x) => x > factor).find((x) => x === factor)
+    const r = yield* Ref.make(0)
+    const n = yield* Ref.update(r, (x) => x + factor)
+    return [ys, n]
+})"#
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            let sites: u64 = 0
+            let i: u64 = 0
+            while i < vm.program.code.len() {
+                let inst = match vm.program.code.get_cloned(i) {
+                    .Some(x) => x
+                    .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
+                }
+                if inst.op == .ArrMap
+                    || inst.op == .ArrFilter
+                    || inst.op == .ArrFind
+                    || inst.op == .RefUpdate {
+                    sites += 1
+                    match vm.ref_env_reuse.get_cloned(i) {
+                        .Some(v) => assert v == 1u8
+                        .None => assert false
+                    }
+                }
+                i += 1
+            }
+            assert sites == 4
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "const_prologue remaps across functions and handler targets" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    let s = 0
+    for (const a of arr) {
+        const c = yield* Effect.catchAll(Effect.fail("ignored"), (e) => Effect.succeed(a + 2))
+        s = s + c
+    }
+    const xs = arr.map((x) => {
+        let t = 0
+        for (const y of arr) {
+            t = t + x + y + 5
+        }
+        return t
+    })
+    let total = 0
+    for (const v of xs) {
+        total = total + v
+    }
+    return s + total
+})"#
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let prologue_fns: u64 = 0
+            let fi: u64 = 0
+            while fi < p.functions.len() {
+                match p.functions.get_cloned(fi) {
+                    .Some(f) => match p.code.get_cloned(f.entry_pc.to_u64()) {
+                        .Some(inst) => if inst.op == .LdConst {
+                            prologue_fns += 1
+                        }
+                        .None => {}
+                    }
+                    .None => {}
+                }
+                fi += 1
+            }
+            assert prologue_fns >= 2
+            let saw_handler = false
+            let i: u64 = 0
+            while i < p.code.len() {
+                let inst = match p.code.get_cloned(i) {
+                    .Some(x) => x
+                    .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
+                }
+                if inst.op == .PushHandler {
+                    saw_handler = true
+                }
+                i += 1
+            }
+            assert saw_handler
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value: n }, .. } => assert n == 93
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
     }
 }
