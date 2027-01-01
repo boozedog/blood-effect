@@ -245,6 +245,7 @@ priv struct ArrayOpState {
     result_idx: u32
     env: Value
     fn_id: u32
+    entry_pc: u32
     env_idx: u32
     frame_depth: u32
     ret_pc: u32
@@ -2520,7 +2521,8 @@ priv fn eval_unary(vm: Vm, op: Op, v: Value) -> Result<Value, OpFail> {
     }
 }
 
-priv fn eval_binary(mut vm: Vm, op: Op, lhs: Value, rhs: Value) -> Result<Value, OpFail> {
+@inline(never)
+priv fn eval_binary_slow(mut vm: Vm, op: Op, lhs: Value, rhs: Value) -> Result<Value, OpFail> {
     match op {
         .Add => eval_add(mut vm, lhs, rhs)
         .Sub => eval_sub(lhs, rhs)
@@ -3328,6 +3330,7 @@ priv fn dispatch_failure(mut vm: Vm, payload: Value) -> Option<u32> {
                         result_idx: 0
                         env: Value.Unit
                         fn_id: 0
+                        entry_pc: std.u32.MAX
                         env_idx: std.u32.MAX
                         frame_depth: std.u32.MAX
                         ret_pc: 0
@@ -4813,11 +4816,30 @@ priv fn discard_active_state(mut vm: Vm) {
     vm.active_fiber = std.u32.MAX
 }
 
-priv fn zero_regs(mut vm: Vm, base: u32, count: u16) {
-    let i: u16 = 0
-    while i < count {
-        write_reg(mut vm, base, i, Value.Unit)
+priv fn zero_regs_from(mut vm: Vm, base: u32, start: u16, count: u16) {
+    if start >= count {
+        return
+    }
+    let view = std.Vec.view_of_mut(mut vm.regs)
+    let reg_len = view.len()
+    let begin = base.to_u64() + start.to_u64()
+    let end = begin + (count - start).to_u64()
+    let limit = if end < reg_len { end } else { reg_len }
+    let i = begin
+    while i < limit {
+        view[i] = Value.Unit
         i += 1
+    }
+}
+
+priv fn zero_regs(mut vm: Vm, base: u32, count: u16) {
+    zero_regs_from(mut vm, base, 0u16, count)
+}
+
+priv fn callback_entry_pc(vm: Vm, fn_id: u32) -> u32 {
+    match vm.program.functions.get_cloned(fn_id.to_u64()) {
+        .Some(f) => if f.param_count == 3 { f.entry_pc } else { std.u32.MAX }
+        .None => std.u32.MAX
     }
 }
 
@@ -6136,28 +6158,31 @@ priv fn exec_schedule(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcom
 }
 
 priv fn run(mut vm: Vm) -> VmStatus {
+    let code_view = std.Vec.view_of(vm.program.code)
+    let const_view = std.Vec.view_of(vm.program.const_pool)
     loop (pc: u32 = vm.pc) {
         if vm.fuel_remaining == 0 {
             return limit_status_at(mut vm, .Fuel, pc)
         }
         vm.fuel_remaining -= 1
-        let inst = match vm.program.code.get_cloned(pc.to_u64()) {
-            .Some(i) => i
-            .None => {
-                vm.pc = pc
-                vm.state = VmState.Rejected
-                return VmStatus.Rejected {
-                    error: invalid_program_diag("PC is out of bounds")
-                    logs: take_logs(mut vm)
-                }
+        let pc64 = pc.to_u64()
+        if pc64 >= code_view.len() {
+            vm.pc = pc
+            vm.state = VmState.Rejected
+            return VmStatus.Rejected {
+                error: invalid_program_diag("PC is out of bounds")
+                logs: take_logs(mut vm)
             }
         }
+        let inst = code_view[pc64]
         let base = vm.frame_base
         match inst.op {
             .LdConst => {
-                let v = match vm.program.const_pool.get_cloned(inst.imm.to_u64()) {
-                    .Some(v) => v
-                    .None => Value.Unit
+                let imm = inst.imm.to_u64()
+                let v = if imm < const_view.len() {
+                    const_view[imm]
+                } else {
+                    Value.Unit
                 }
                 write_reg(mut vm, base, inst.a, v)
                 continue(pc + 1)
@@ -6174,17 +6199,21 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     return limit_status_at(mut vm, .Fuel, pc)
                 }
                 vm.fuel_remaining -= 1
-                let v2 = match vm.program.const_pool.get_cloned(inst.imm.to_u64()) {
-                    .Some(c) => c
-                    .None => Value.Unit
+                let imm = inst.imm.to_u64()
+                let v2 = if imm < const_view.len() {
+                    const_view[imm]
+                } else {
+                    Value.Unit
                 }
                 write_reg(mut vm, base, inst.c, v2)
                 continue(pc + 1)
             }
             .LdConstMove => {
-                let v = match vm.program.const_pool.get_cloned(inst.imm.to_u64()) {
-                    .Some(c) => c
-                    .None => Value.Unit
+                let imm = inst.imm.to_u64()
+                let v = if imm < const_view.len() {
+                    const_view[imm]
+                } else {
+                    Value.Unit
                 }
                 write_reg(mut vm, base, inst.a, v)
                 if vm.fuel_remaining == 0 {
@@ -6209,7 +6238,41 @@ priv fn run(mut vm: Vm) -> VmStatus {
             .Add | .Sub | .Mul | .Div | .Mod | .StrConcat | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
                 let lhs = read_reg(vm, base, inst.b)
                 let rhs = read_reg(vm, base, inst.c)
-                match eval_binary(mut vm, inst.op, lhs, rhs) {
+                let outcome: Result<Value, OpFail> = match (lhs, rhs) {
+                    (.Int { value: a }, .Int { value: b }) => {
+                        let int_outcome: Result<Value, OpFail> = match inst.op {
+                            .Add => match try { std.i64.checked_add(a, b)? } {
+                                .Ok(v) => .Ok(Value.Int { value: v })
+                                .Err(_) => eval_binary_slow(mut vm, inst.op, lhs, rhs)
+                            }
+                            .Sub => match try { std.i64.checked_sub(a, b)? } {
+                                .Ok(v) => .Ok(Value.Int { value: v })
+                                .Err(_) => eval_binary_slow(mut vm, inst.op, lhs, rhs)
+                            }
+                            .Mul => match try { std.i64.checked_mul(a, b)? } {
+                                .Ok(v) => .Ok(Value.Int { value: v })
+                                .Err(_) => eval_binary_slow(mut vm, inst.op, lhs, rhs)
+                            }
+                            .Mod => {
+                                if b == 0 || (a == std.i64.MIN && b == -1) {
+                                    eval_binary_slow(mut vm, inst.op, lhs, rhs)
+                                } else {
+                                    .Ok(Value.Int { value: a % b })
+                                }
+                            }
+                            .Eq => .Ok(Value.Bool { value: a == b })
+                            .Ne => .Ok(Value.Bool { value: a != b })
+                            .Lt => .Ok(Value.Bool { value: a < b })
+                            .Le => .Ok(Value.Bool { value: a <= b })
+                            .Gt => .Ok(Value.Bool { value: a > b })
+                            .Ge => .Ok(Value.Bool { value: a >= b })
+                            _ => eval_binary_slow(mut vm, inst.op, lhs, rhs)
+                        }
+                        int_outcome
+                    }
+                    _ => eval_binary_slow(mut vm, inst.op, lhs, rhs)
+                }
+                match outcome {
                     .Ok(v) => {
                         write_reg(mut vm, base, inst.a, v)
                         continue(pc + 1)
@@ -6393,9 +6456,9 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     continue(finished.ret_pc)
                 }
                 if finished.sync_cb {
-                    zero_regs(mut vm, finished.base, finished.reg_count)
                     let nops = vm.array_ops.len()
                     if nops == 0 {
+                        zero_regs(mut vm, finished.base, finished.reg_count)
                         vm.frames.truncate(depth - 1)
                         vm.frame_base = callee_frame.base
                         match route_runtime_message(mut vm, "TypeError: missing array callback state") {
@@ -6419,6 +6482,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             result_idx: 0
                             env: Value.Unit
                             fn_id: 0
+                            entry_pc: std.u32.MAX
                             env_idx: std.u32.MAX
                             frame_depth: 0
                             ret_pc: 0
@@ -6446,6 +6510,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                                 match vm.array_append_checked(state.result_idx, item) {
                                     .Ok(_) => {}
                                     .Err(kind) => {
+                                        zero_regs(mut vm, finished.base, finished.reg_count)
                                         vm.frames.truncate(depth - 1)
                                         vm.frame_base = callee_frame.base
                                         vm.array_ops.truncate(nops - 1)
@@ -6480,6 +6545,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         }
                     }
                     if mut_finish {
+                        zero_regs(mut vm, finished.base, finished.reg_count)
                         vm.frames.truncate(depth - 1)
                         vm.frame_base = callee_frame.base
                         vm.array_ops.truncate(nops - 1)
@@ -6499,55 +6565,30 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         .Some(v) => v
                         .None => Value.Unit
                     }
-                    let updated = ArrayOpState {
-                        kind: state.kind
-                        arr_idx: state.arr_idx
-                        arr_len: state.arr_len
-                        next_index
-                        result_idx: state.result_idx
-                        env: state.env
-                        fn_id: state.fn_id
-                        env_idx: state.env_idx
-                        frame_depth: state.frame_depth
-                        ret_pc: state.ret_pc
-                        ret_dst: state.ret_dst
-                    }
                     {
                         let view = std.Vec.view_of_mut(mut vm.array_ops)
-                        view[nops - 1] = updated
+                        view[nops - 1].next_index = next_index
                     }
-                    let reusable = state.frame_depth.to_u64() == depth
+                    let reusable = state.entry_pc != std.u32.MAX
+                        && state.frame_depth.to_u64() == depth
                         && state.fn_id == finished.fn_id
                         && state.ret_pc == finished.ret_pc
                         && state.ret_dst == finished.ret_dst
                         && vm.handlers.len() == finished.handler_base.to_u64()
-                    let entry_pc_opt = if reusable {
-                        match vm.program.functions.get_cloned(state.fn_id.to_u64()) {
-                            .Some(callee) => {
-                                if callee.param_count == 3 {
-                                    Option<u32>.Some(callee.entry_pc)
-                                } else {
-                                    Option<u32>.None
-                                }
-                            }
-                            .None => Option<u32>.None
-                        }
-                    } else {
-                        Option<u32>.None
+                    if reusable {
+                        zero_regs_from(mut vm, finished.base, 3u16, finished.reg_count)
+                        write_reg(mut vm, finished.base, 0, next_item)
+                        write_reg(mut vm, finished.base, 1, Value.Int { value: next_index.to_i64() })
+                        write_reg(mut vm, finished.base, 2, state.env)
+                        vm.frame_base = finished.base
+                        vm.pc = state.entry_pc
+                        continue(state.entry_pc)
                     }
-                    match entry_pc_opt {
-                        .Some(entry_pc) => {
-                            write_reg(mut vm, finished.base, 0, next_item)
-                            write_reg(mut vm, finished.base, 1, Value.Int { value: next_index.to_i64() })
-                            write_reg(mut vm, finished.base, 2, state.env)
-                            vm.frame_base = finished.base
-                            vm.pc = entry_pc
-                            continue(entry_pc)
-                        }
-                        .None => {
-                            vm.frames.truncate(depth - 1)
-                            vm.frame_base = callee_frame.base
-                            match push_sync_callback_frame(
+                    {
+                        zero_regs(mut vm, finished.base, finished.reg_count)
+                        vm.frames.truncate(depth - 1)
+                        vm.frame_base = callee_frame.base
+                        match push_sync_callback_frame(
                                 mut vm,
                                 state.fn_id,
                                 next_item,
@@ -6581,7 +6622,6 @@ priv fn run(mut vm: Vm) -> VmStatus {
                                 }
                             }
                         }
-                    }
                 }
                 vm.frames.truncate(depth - 1)
                 vm.frame_base = callee_frame.base
@@ -7045,6 +7085,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     result_idx
                     env: env_v
                     fn_id: inst.imm
+                    entry_pc: callback_entry_pc(vm, inst.imm)
                     env_idx: std.u32.MAX
                     frame_depth: 0
                     ret_pc: pc + 1
@@ -7157,6 +7198,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     result_idx
                     env: env_v
                     fn_id: inst.imm
+                    entry_pc: callback_entry_pc(vm, inst.imm)
                     env_idx
                     frame_depth: 0
                     ret_pc: pc + 1
@@ -7737,7 +7779,11 @@ priv fn find_runnable(mut vm: Vm) -> Option<u32> {
     let fview = std.Vec.view_of(vm.fibers)
     while i < fview.len() {
         if fview[i].state == FiberState.Runnable {
-            vm.min_runnable = i.to_u16()
+            vm.min_runnable = if i < std.u16.MAX.to_u64() {
+                i.to_u16()
+            } else {
+                std.u16.MAX
+            }
             return .Some(i.to_u32())
         }
         i += 1
