@@ -3490,9 +3490,226 @@ Effect.gen(function* () {
 })"#
     match run_m1_source(dag_log, ["Console.log"], [], Limits.default_limits()) {
         M1Outcome { status: .LimitExceeded { limit, .. }, .. } => {
-            assert limit == LimitKind.Memory
+            assert limit == LimitKind.OutputBytes
         }
         _ => assert false
+    }
+}
+
+test "M2 Console.log DAG formatting is capped by remaining output budget" {
+    let dag = r#"import { Effect, Console } from "effect"
+Effect.gen(function* () {
+    let a = 1
+    for (const x of [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]) {
+        a = [a, a]
+    }
+    yield* Console.log(a)
+    return 1
+})"#
+    let zero = Limits.default_limits()
+    zero.max_output_bytes = 0
+    match run_m1_source(dag, ["Console.log"], [], zero) {
+        M1Outcome { status: .LimitExceeded { limit: .OutputBytes, logs }, .. } => {
+            assert logs.is_empty()
+        }
+        _ => assert false
+    }
+    let tiny = Limits.default_limits()
+    tiny.max_output_bytes = 1024
+    match run_m1_source(dag, ["Console.log"], [], tiny) {
+        M1Outcome { status: .LimitExceeded { limit: .OutputBytes, logs }, .. } => {
+            assert logs.is_empty()
+        }
+        _ => assert false
+    }
+    let with_pre = r#"import { Effect, Console } from "effect"
+Effect.gen(function* () {
+    yield* Console.log("pre")
+    let a = 1
+    for (const x of [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]) {
+        a = [a, a]
+    }
+    yield* Console.log(a)
+    return 1
+})"#
+    let tiny_pre = Limits.default_limits()
+    tiny_pre.max_output_bytes = 1024
+    match run_m1_source(with_pre, ["Console.log"], [], tiny_pre) {
+        M1Outcome { status: .LimitExceeded { limit: .OutputBytes, logs }, .. } => {
+            assert logs.len() == 1
+            assert logs[0] == "pre"
+        }
+        _ => assert false
+    }
+}
+
+test "M2 Console.log int formatting uses exact decimal byte length" {
+    let src = r#"import { Effect, Console } from "effect"
+Effect.gen(function* () {
+    yield* Console.log(1)
+    return 1
+})"#
+    let fail = Limits.default_limits()
+    fail.max_output_bytes = 16
+    match run_m1_source(src, ["Console.log"], [], fail) {
+        M1Outcome { status: .LimitExceeded { limit: .OutputBytes, logs }, .. } => {
+            assert logs.is_empty()
+        }
+        _ => assert false
+    }
+    let ok = Limits.default_limits()
+    ok.max_output_bytes = 17
+    match run_m1_source(src, ["Console.log"], [], ok) {
+        M1Outcome { status: .Done { logs, .. }, .. } => {
+            assert logs.len() == 1
+            assert logs[0] == "1"
+        }
+        _ => assert false
+    }
+}
+
+priv fn prewarm_string_pair_vm(p: Program) -> (Vm, u32, u32) {
+    let vm = Vm.new(p)
+    vm.limits.max_memory_bytes = std.u64.MAX
+    let a = match vm.intern_str("abcdef") {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0u32
+        }
+    }
+    let b = match vm.intern_str("ghijkl") {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0u32
+        }
+    }
+    let guard: u32 = 0
+    while vm.strings_bytes_cap.to_u64() < vm.strings.bytes.len() + 12u64
+        || vm.strings_spans_cap.to_u64() < vm.strings.spans.len() + 1u64 {
+        match vm.intern_str("x") {
+            .Ok(_) => {}
+            .Err(_) => assert false
+        }
+        guard += 1
+        assert guard < 256u32
+    }
+    (vm, a, b)
+}
+
+test "M2 shared string concat budget and intern_str_pair reallocation" {
+    match compile_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1)", [], []) {
+        .Ok(p) => {
+            let (vm1, a1, b1) = prewarm_string_pair_vm(p)
+            let base1 = vm1.memory_bytes
+            let bytes_before1 = vm1.strings.bytes.len()
+            let spans_before1 = vm1.strings.spans.len()
+            vm1.limits.max_memory_bytes = base1 + 11u64
+            match eval_add(mut vm1, Value.Str { idx: a1 }, Value.Str { idx: b1 }) {
+                .Err(.Limit { kind }) => assert kind == LimitKind.Memory
+                _ => assert false
+            }
+            assert vm1.memory_bytes == base1
+            assert vm1.strings.bytes.len() == bytes_before1
+            assert vm1.strings.spans.len() == spans_before1
+            vm1.limits.max_memory_bytes = base1 + 12u64
+            match eval_add(mut vm1, Value.Str { idx: a1 }, Value.Str { idx: b1 }) {
+                .Ok(v) => match v {
+                    .Str { idx } => {
+                        assert vm1.get_str(idx) == .Some("abcdefghijkl")
+                        assert vm1.memory_bytes == base1
+                    }
+                    _ => assert false
+                }
+                .Err(_) => assert false
+            }
+            let (vm2, a2, b2) = prewarm_string_pair_vm(p)
+            let base2 = vm2.memory_bytes
+            vm2.limits.max_memory_bytes = base2 + 11u64
+            match eval_binary(mut vm2, .StrConcat, Value.Str { idx: a2 }, Value.Str { idx: b2 }) {
+                .Err(.Limit { kind }) => assert kind == LimitKind.Memory
+                _ => assert false
+            }
+            assert vm2.memory_bytes == base2
+            vm2.limits.max_memory_bytes = base2 + 12u64
+            match eval_binary(mut vm2, .StrConcat, Value.Str { idx: a2 }, Value.Str { idx: b2 }) {
+                .Ok(v) => match v {
+                    .Str { idx } => {
+                        assert vm2.get_str(idx) == .Some("abcdefghijkl")
+                        assert vm2.memory_bytes == base2
+                    }
+                    _ => assert false
+                }
+                .Err(_) => assert false
+            }
+            let vm3 = Vm.new(p)
+            vm3.limits.max_memory_bytes = std.u64.MAX
+            let alpha = match vm3.intern_str("alpha") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let beta = match vm3.intern_str("beta") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let guard: u32 = 0
+            while vm3.strings.bytes.len() < vm3.strings_bytes_cap.to_u64() {
+                match vm3.intern_str("x") {
+                    .Ok(_) => {}
+                    .Err(_) => assert false
+                }
+                guard += 1
+                assert guard < 256u32
+            }
+            let a_view = match vm3.get_str(alpha) {
+                .Some(s) => s
+                .None => ""
+            }
+            let b_view = match vm3.get_str(beta) {
+                .Some(s) => s
+                .None => ""
+            }
+            let bytes_before = vm3.strings.bytes.len()
+            let spans_before = vm3.strings.spans.len()
+            assert bytes_before == vm3.strings_bytes_cap.to_u64()
+            match vm3.intern_str_pair(a_view, b_view) {
+                .Ok(idx) => {
+                    assert vm3.strings.bytes.len() == bytes_before + 9u64
+                    assert vm3.strings.spans.len() == spans_before + 1u64
+                    assert vm3.get_str(idx) == .Some("alphabeta")
+                    assert vm3.get_str(alpha) == .Some("alpha")
+                    assert vm3.get_str(beta) == .Some("beta")
+                }
+                .Err(_) => assert false
+            }
+            let (vm4, a4, _b4) = prewarm_string_pair_vm(p)
+            let base4 = vm4.memory_bytes
+            vm4.limits.max_memory_bytes = base4 + 6u64
+            match eval_add(mut vm4, Value.Str { idx: a4 }, Value.Int { value: 1 }) {
+                .Err(.Limit { kind }) => assert kind == LimitKind.Memory
+                _ => assert false
+            }
+            assert vm4.memory_bytes == base4
+            vm4.limits.max_memory_bytes = base4 + 7u64
+            match eval_add(mut vm4, Value.Str { idx: a4 }, Value.Int { value: 1 }) {
+                .Ok(v) => match v {
+                    .Str { idx } => {
+                        assert vm4.get_str(idx) == .Some("abcdef1")
+                        assert vm4.memory_bytes == base4
+                    }
+                    _ => assert false
+                }
+                .Err(_) => assert false
+            }
+        }
+        .Err(_) => assert false
     }
 }
 
