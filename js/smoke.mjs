@@ -1894,14 +1894,23 @@ assertEqual(
   "op run need_tools double drop rejected",
 );
 
-const leakClient = await loadBloodEffect(wasmBytes);
+const leakCompiled = await WebAssembly.compile(wasmBytes);
+const leakInstance = await WebAssembly.instantiate(leakCompiled, {});
+const leakMemory = leakInstance.exports.memory;
+const leakClient = await loadBloodEffect(leakInstance);
 const leakSource = `import { Effect } from "effect"
 Effect.succeed(1)`;
-const leakBefore = leakClient.compile(leakSource);
-assertEqual(leakBefore.ok, true, "leak baseline compile succeeds");
-const leakSlot = leakBefore.handle & 0xffffn;
-assertEqual(leakClient.drop(leakBefore.handle).ok, true, "leak baseline drop succeeds");
-for (let i = 0; i < 200; i += 1) {
+for (let i = 0; i < 5; i += 1) {
+  const pure = leakClient.dispatch({
+    v: 1,
+    op: "run",
+    source: leakSource,
+    registry: { services: [], tools: [] },
+  });
+  assertEqual(pure.status, "done", `op run warmup iteration ${i}`);
+}
+const leakBaselineBytes = leakMemory.buffer.byteLength;
+for (let i = 5; i < 1050; i += 1) {
   const pure = leakClient.dispatch({
     v: 1,
     op: "run",
@@ -1910,9 +1919,13 @@ for (let i = 0; i < 200; i += 1) {
   });
   assertEqual(pure.status, "done", `op run pure iteration ${i}`);
 }
+assertEqual(
+  leakMemory.buffer.byteLength,
+  leakBaselineBytes,
+  "1050 pure op run calls do not grow Wasm linear memory",
+);
 const leakAfter = leakClient.compile(leakSource);
 assertEqual(leakAfter.ok, true, "leak post-compile succeeds");
-assertEqual(leakAfter.handle & 0xffffn, leakSlot, "200 pure op run calls leak no handles");
 assertEqual(leakClient.drop(leakAfter.handle).ok, true, "leak post-compile drop succeeds");
 
 const runSignalController = new AbortController();
@@ -1932,11 +1945,51 @@ try {
 }
 assertEqual(runPreAbortError, "run-pre-abort", "client.run pre-abort rejects with reason");
 
-const abortDropClient = await loadBloodEffect(wasmBytes);
-const abortDropBase = abortDropClient.compile(leakSource);
-assertEqual(abortDropBase.ok, true, "abort-drop baseline compile succeeds");
-const abortDropSlot = abortDropBase.handle & 0xffffn;
-assertEqual(abortDropClient.drop(abortDropBase.handle).ok, true, "abort-drop baseline drop succeeds");
+const abortCompiled = await WebAssembly.compile(wasmBytes);
+const abortInstance = await WebAssembly.instantiate(abortCompiled, {});
+const abortRawExports = abortInstance.exports;
+const abortMemory = abortRawExports.memory;
+let pendingRunResponse = null;
+let capturedAbortHandle = null;
+const abortClientExports = Object.assign({}, abortRawExports);
+abortClientExports.blood_effect_dispatch = (ptr, len) => {
+  let op = null;
+  if (ptr !== 0 && len > 0) {
+    const requestText = decoder.decode(new Uint8Array(abortMemory.buffer, ptr, len).slice());
+    try {
+      op = JSON.parse(requestText).op;
+    } catch {
+      op = null;
+    }
+  }
+  const responseHandle = abortRawExports.blood_effect_dispatch(ptr, len);
+  if (op === "run") {
+    pendingRunResponse = responseHandle;
+  }
+  return responseHandle;
+};
+abortClientExports.blood_effect_response_copy = (handle, outPtr, len) => {
+  const copied = abortRawExports.blood_effect_response_copy(handle, outPtr, len);
+  if (copied > 0 && handle === pendingRunResponse) {
+    const responseText = decoder.decode(
+      new Uint8Array(abortMemory.buffer, outPtr, copied).slice(),
+    );
+    if (responseText.includes("\"status\":\"need_tools\"")) {
+      const match = responseText.match(/"handle":([0-9]+)/);
+      if (match !== null) {
+        capturedAbortHandle = BigInt(match[1]);
+      }
+    }
+    pendingRunResponse = null;
+  }
+  return copied;
+};
+const abortClientInstance = Object.create(WebAssembly.Instance.prototype);
+Object.defineProperty(abortClientInstance, "exports", {
+  value: abortClientExports,
+  enumerable: true,
+});
+const abortDropClient = await loadBloodEffect(abortClientInstance);
 const abortAfterToolsController = new AbortController();
 let abortAfterToolsError;
 try {
@@ -1959,14 +2012,21 @@ assertEqual(
   "after-need-tools",
   "client.run abort after need_tools rejects with reason",
 );
-const abortDropAfter = abortDropClient.compile(leakSource);
-assertEqual(abortDropAfter.ok, true, "abort-drop post-compile succeeds");
+assert(
+  typeof capturedAbortHandle === "bigint" && capturedAbortHandle !== 0n,
+  "abort-drop captured run need_tools handle",
+);
+const abortDropResult = abortDropClient.drop(capturedAbortHandle);
 assertEqual(
-  abortDropAfter.handle & 0xffffn,
-  abortDropSlot,
+  abortDropResult.status,
+  "rejected",
   "client.run abort after need_tools drops derived handle",
 );
-assertEqual(abortDropClient.drop(abortDropAfter.handle).ok, true, "abort-drop post-compile drop succeeds");
+assertEqual(
+  abortDropResult.error?.code,
+  "E_BAD_HANDLE",
+  "dropped abort handle reports E_BAD_HANDLE",
+);
 
 // ---------------------------------------------------------------------------
 // parseJsonExact fast path parity: V8 JSON.parse for safe-payload responses,

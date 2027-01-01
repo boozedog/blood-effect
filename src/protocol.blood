@@ -3258,38 +3258,40 @@ test "protocol run op returns pure terminal statuses without handles" {
     assert !overflow_limits_resp.contains("\"handle\"")
 
     let simple_compile = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nEffect.succeed(1)","registry":{"services":[],"tools":[]}}"#
-    let slot_a: u64 = 0
-    let before_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(simple_compile)).view_of())
-    let before_handle: u64 = 0
-    match try { before_resp.find("\"handle\":")? } {
-        .Ok(pos) => {
-            let i = pos + 9
-            let parsing = true
-            while i < before_resp.len() && parsing {
-                let b = before_resp.byte(i)
-                if b >= '0' && b <= '9' {
-                    before_handle = before_handle * 10u64 + (b - 48).to_u64()
-                    i += 1
-                } else {
-                    parsing = false
+    let ri: u64 = 0
+    while ri < 1030 {
+        let pure_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(done_req)).view_of())
+        assert pure_resp.contains("\"status\":\"done\"")
+        assert !pure_resp.contains("\"handle\"")
+        ri += 1
+    }
+
+    // Directly pin terminal drop semantics (execute_run drops on keep=false); full Wasm table-cap exhaustion lives in js/smoke.mjs and js/adversarial.mjs #119.
+    let terminal_src = r#"import { Effect } from "effect"
+Effect.succeed(1)"#
+    match compile_m1_source(terminal_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new_verified(p)
+            match std.hot.try_box_new<Vm>(move vm) {
+                .Ok(handle) => {
+                    let keep = match std.hot.try_with_box_mut<Vm, bool>(handle, |mut vm: Vm| -> bool {
+                        let buf = std.bytes.Bytes.new()
+                        run_boxed_step(mut buf, mut vm, Limits.default_limits(), handle)
+                    }) {
+                        .Some(k) => k
+                        .None => {
+                            assert false
+                            true
+                        }
+                    }
+                    assert !keep
+                    assert std.hot.try_box_drop<Vm>(handle)
+                    assert !std.hot.try_box_drop<Vm>(handle)
                 }
+                .Err(_) => assert false
             }
         }
         .Err(_) => assert false
-    }
-    assert before_handle != 0
-    slot_a = before_handle - (before_handle / 65536u64) * 65536u64
-    let drop_before = std.text.with_capacity(80)
-    drop_before.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
-    drop_before.push_u64(before_handle)
-    drop_before.push("}")
-    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_before)).view_of()).contains("\"ok\":true")
-
-    let ri: u64 = 0
-    while ri < 32 {
-        let pure_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(done_req)).view_of())
-        assert pure_resp.contains("\"status\":\"done\"")
-        ri += 1
     }
 
     let after_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(simple_compile)).view_of())
@@ -3311,7 +3313,6 @@ test "protocol run op returns pure terminal statuses without handles" {
         .Err(_) => assert false
     }
     assert after_handle != 0
-    assert slot_a == after_handle - (after_handle / 65536u64) * 65536u64
     let drop_after = std.text.with_capacity(80)
     drop_after.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
     drop_after.push_u64(after_handle)
@@ -3399,32 +3400,6 @@ test "protocol run op auto-drops on response cap fallback" {
     run_req.push_str(",\"registry\":{\"services\":[],\"tools\":[{\"name\":\"take\"}]}}")
 
     let simple_compile = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nEffect.succeed(1)","registry":{"services":[],"tools":[]}}"#
-    let before_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(simple_compile)).view_of())
-    let before_handle: u64 = 0
-    match try { before_resp.find("\"handle\":")? } {
-        .Ok(pos) => {
-            let i = pos + 9
-            let parsing = true
-            while i < before_resp.len() && parsing {
-                let b = before_resp.byte(i)
-                if b >= '0' && b <= '9' {
-                    before_handle = before_handle * 10u64 + (b - 48).to_u64()
-                    i += 1
-                } else {
-                    parsing = false
-                }
-            }
-        }
-        .Err(_) => assert false
-    }
-    assert before_handle != 0
-    let slot_a = before_handle - (before_handle / 65536u64) * 65536u64
-    let drop_before = std.text.with_capacity(80)
-    drop_before.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
-    drop_before.push_u64(before_handle)
-    drop_before.push("}")
-    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_before)).view_of()).contains("\"ok\":true")
-
     let run_resp = dispatch_bytes(run_req.view_of())
     assert run_resp.len() < 1024
     let run_text = std.text.from_utf8_lossy(run_resp.view_of())
@@ -3432,6 +3407,36 @@ test "protocol run op auto-drops on response cap fallback" {
     assert run_text.contains("\"limit\":\"memory\"")
     assert !run_text.contains("\"batch\"")
     assert !run_text.contains("\"handle\"")
+
+    // Directly pin cap-overflow drop semantics (execute_run drops on keep=false); full Wasm table-cap exhaustion lives in js/smoke.mjs and js/adversarial.mjs #119.
+    match compile_m1_source(batch_src, [], ["take"]) {
+        .Ok(p) => {
+            let vm = Vm.new_verified(p)
+            match std.hot.try_box_new<Vm>(move vm) {
+                .Ok(handle) => {
+                    let keep = match std.hot.try_with_box_mut<Vm, bool>(handle, |mut vm: Vm| -> bool {
+                        let buf = std.bytes.Bytes.new()
+                        let kept = run_boxed_step(mut buf, mut vm, Limits.default_limits(), handle)
+                        let fb = std.text.from_utf8_lossy(buf.view_of())
+                        assert fb.contains("\"status\":\"limit_exceeded\"")
+                        assert fb.contains("\"limit\":\"memory\"")
+                        kept
+                    }) {
+                        .Some(k) => k
+                        .None => {
+                            assert false
+                            true
+                        }
+                    }
+                    assert !keep
+                    assert std.hot.try_box_drop<Vm>(handle)
+                    assert !std.hot.try_box_drop<Vm>(handle)
+                }
+                .Err(_) => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
 
     let after_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(simple_compile)).view_of())
     let after_handle: u64 = 0
@@ -3452,7 +3457,6 @@ test "protocol run op auto-drops on response cap fallback" {
         .Err(_) => assert false
     }
     assert after_handle != 0
-    assert slot_a == after_handle - (after_handle / 65536u64) * 65536u64
     let drop_after = std.text.with_capacity(80)
     drop_after.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
     drop_after.push_u64(after_handle)

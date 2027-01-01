@@ -2569,11 +2569,6 @@ await probe("#119 run op does not leak handles on pure, failed, limited, or reje
   const fresh = await freshClient();
   const pureSource = `import { Effect } from "effect"
 Effect.succeed(1)`;
-  const base = fresh.client.compile(pureSource);
-  assertEqual(base.ok, true, "#119 leak baseline compile");
-  const baselineSlot = base.handle & 0xffffn;
-  assertEqual(fresh.client.drop(base.handle).ok, true, "#119 leak baseline drop");
-
   const overflowSource = `import { Effect } from "effect"
 import { take } from "tools"
 Effect.gen(function* () {
@@ -2581,7 +2576,7 @@ Effect.gen(function* () {
     return yield* Effect.all([
 ${Array.from({ length: 20 }, () => "        take(big),\n").join("")}    ])
 })`;
-  for (let i = 0; i < 20; i += 1) {
+  for (let i = 0; i < 1030; i += 1) {
     const pure = fresh.client.dispatch({
       v: 1,
       op: "run",
@@ -2589,7 +2584,8 @@ ${Array.from({ length: 20 }, () => "        take(big),\n").join("")}    ])
       registry: { services: [], tools: [] },
     });
     assertEqual(pure.status, "done", `#119 leak pure ${i}`);
-
+  }
+  for (let i = 0; i < 20; i += 1) {
     const limited = fresh.client.dispatch({
       v: 1,
       op: "run",
@@ -2638,9 +2634,126 @@ Effect.gen(function* () {
     assertEqual(overflow.status, "limit_exceeded", `#119 leak overflow ${i}`);
   }
 
+  // Near-cap headroom: exhaust the Wasm std.hot table, then drop exactly 2
+  // pinned handles (Vm + ResponseBox slots). Every run path must leave both
+  // free or the next compile can no longer allocate its handle pair.
+  const headroom = await freshClient();
+  const pinned = [];
+  try {
+    let exhaustion = null;
+    try {
+      for (;;) {
+        const compiled = headroom.client.compile(pureSource);
+        if (compiled.ok !== true) {
+          exhaustion = compiled;
+          break;
+        }
+        pinned.push(compiled.handle);
+      }
+    } catch (error) {
+      exhaustion = error;
+    }
+    assert(exhaustion !== null, "#119 headroom table reaches exhaustion");
+    assert(pinned.length >= 2, "#119 headroom pinned handles recorded");
+    assertEqual(headroom.client.drop(pinned.pop()).ok, true, "#119 headroom drop first pinned");
+    assertEqual(headroom.client.drop(pinned.pop()).ok, true, "#119 headroom drop second pinned");
+
+    const assertHeadroomCompile = (label) => {
+      let compiled = null;
+      try {
+        compiled = headroom.client.compile(pureSource);
+      } catch (error) {
+        assert(
+          false,
+          `${label} left two free std.hot slots for compile: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      assert(compiled !== null && compiled.ok === true, `${label} headroom compile`);
+      if (compiled !== null && compiled.ok === true) {
+        assertEqual(headroom.client.drop(compiled.handle).ok, true, `${label} headroom drop`);
+      }
+    };
+    assertHeadroomCompile("#119 headroom baseline");
+
+    const headroomPaths = [
+      {
+        label: "pure",
+        request: { v: 1, op: "run", source: pureSource, registry: { services: [], tools: [] } },
+        check: (result) => assertEqual(result.status, "done", "#119 headroom pure status"),
+      },
+      {
+        label: "limited",
+        request: {
+          v: 1,
+          op: "run",
+          source: pureSource,
+          registry: { services: [], tools: [] },
+          limits: { fuel: 0 },
+        },
+        check: (result) => assertEqual(result.status, "limit_exceeded", "#119 headroom limited status"),
+      },
+      {
+        label: "failed",
+        request: {
+          v: 1,
+          op: "run",
+          source: `import { Effect } from "effect"
+Effect.fail("boom")`,
+          registry: { services: [], tools: [] },
+        },
+        check: (result) => assertEqual(result.status, "failed", "#119 headroom failed status"),
+      },
+      {
+        label: "compileError",
+        request: {
+          v: 1,
+          op: "run",
+          source: `import { Effect } from "effect"
+Effect.gen(function* () {
+    while (true) {}
+})`,
+          registry: { services: [], tools: [] },
+        },
+        check: (result) => assertEqual(result.ok, false, "#119 headroom compile error"),
+      },
+      {
+        label: "rejected",
+        request: {
+          v: 1,
+          op: "run",
+          source: pureSource,
+          registry: { services: [], tools: [] },
+          limits: { fuel: -1 },
+        },
+        check: (result) => assertEqual(result.status, "rejected", "#119 headroom rejected status"),
+      },
+      {
+        label: "overflow",
+        request: {
+          v: 1,
+          op: "run",
+          source: overflowSource,
+          registry: { services: [], tools: [{ name: "take" }] },
+        },
+        check: (result) => {
+          assertEqual(result.status, "limit_exceeded", "#119 headroom overflow status");
+          assertEqual(result.limit, "memory", "#119 headroom overflow limit");
+        },
+      },
+    ];
+    for (const path of headroomPaths) {
+      path.check(headroom.client.dispatch(path.request));
+      assertHeadroomCompile(`#119 headroom after ${path.label}`);
+    }
+  } finally {
+    for (const handle of pinned) {
+      headroom.client.drop(handle);
+    }
+  }
+  assertMemoryBounded(headroom, 20 * 1024 * 1024, "#119 headroom handle cleanup");
+
   const after = fresh.client.compile(pureSource);
   assertEqual(after.ok, true, "#119 leak post-compile");
-  assertEqual(after.handle & 0xffffn, baselineSlot, "#119 run op leaks no handles");
   assertEqual(fresh.client.drop(after.handle).ok, true, "#119 leak post-drop");
   assertMemoryBounded(fresh, 20 * 1024 * 1024, "#119 run op handle cleanup");
 });

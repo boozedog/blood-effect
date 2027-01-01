@@ -9890,7 +9890,7 @@ test "discard_active_state and interrupt_fiber retain cleared stack capacities" 
         interrupted: false
         resume_failure: .None
         wake_at: 0
-        wait_kind: .None
+        wait_kind: .Idle
         waiting_on: std.u32.MAX
         waiting_dst: 0
         race_gid: std.u32.MAX
