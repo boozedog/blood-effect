@@ -29,11 +29,11 @@ priv fn fuzz_program() -> Program {
     // fn0 [0, 33), fn1 [33, 35) param 3, fn2 [35, 37) param 2,
     // fn3 [37, 39) param 1, fn4 [39, 40) param 0.
     let functions: Vec<FuncMeta> = Vec.new()
-    functions.push(FuncMeta { entry_pc: 0, reg_count: 8, param_count: 0, max_handler_depth: 2 })
-    functions.push(FuncMeta { entry_pc: 33, reg_count: 4, param_count: 3, max_handler_depth: 0 })
-    functions.push(FuncMeta { entry_pc: 35, reg_count: 4, param_count: 2, max_handler_depth: 0 })
-    functions.push(FuncMeta { entry_pc: 37, reg_count: 2, param_count: 1, max_handler_depth: 0 })
-    functions.push(FuncMeta { entry_pc: 39, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    functions.push(FuncMeta { entry_pc: 0, reg_count: 8, param_count: 0, max_handler_depth: 2, capture_count: 0 })
+    functions.push(FuncMeta { entry_pc: 33, reg_count: 4, param_count: 3, max_handler_depth: 0, capture_count: 0 })
+    functions.push(FuncMeta { entry_pc: 35, reg_count: 4, param_count: 2, max_handler_depth: 0, capture_count: 0 })
+    functions.push(FuncMeta { entry_pc: 37, reg_count: 2, param_count: 1, max_handler_depth: 0, capture_count: 0 })
+    functions.push(FuncMeta { entry_pc: 39, reg_count: 2, param_count: 0, max_handler_depth: 0, capture_count: 0 })
 
     let code: Vec<Inst> = Vec.new()
     code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
@@ -136,6 +136,11 @@ priv fn set_fn_regs(mut p: Program, idx: u64, regs: u16, params: u16) {
 priv fn set_fn_depth(mut p: Program, idx: u64, depth: u16) {
     let view = std.Vec.view_of_mut(mut p.functions)
     view[idx].max_handler_depth = depth
+}
+
+priv fn set_fn_captures(mut p: Program, idx: u64, count: u16) {
+    let view = std.Vec.view_of_mut(mut p.functions)
+    view[idx].capture_count = count
 }
 
 priv fn set_const(mut p: Program, idx: u64, value: Value) {
@@ -269,13 +274,19 @@ priv fn fuzz_mutate_once(mut p: Program, mut rng: std.rand.Rng) -> u64 {
             }
         }
         10u64 => {
-            if rng.below(4u64) == 0 {
-                p.functions.truncate(3u64)
-            } else {
-                let pcs: Vec<u64> = [17u64, 18u64, 21u64, 22u64, 23u64, 24u64, 26u64, 27u64]
-                let pc = pcs[rng.below(pcs.len())]
-                let bad = if rng.below(2u64) == 0 { 5u32 } else { 4294967295u32 }
-                set_imm(mut p, pc, bad)
+            match rng.below(5u64) {
+                0u64 => {
+                    p.functions.truncate(3u64)
+                }
+                1u64 => {
+                    set_fn_captures(mut p, 0u64, 65535u16)
+                }
+                _ => {
+                    let pcs: Vec<u64> = [17u64, 18u64, 21u64, 22u64, 23u64, 24u64, 26u64, 27u64]
+                    let pc = pcs[rng.below(pcs.len())]
+                    let bad = if rng.below(2u64) == 0 { 5u32 } else { 4294967295u32 }
+                    set_imm(mut p, pc, bad)
+                }
             }
         }
         11u64 => {
@@ -367,7 +378,14 @@ priv fn fuzz_any_op(index: u64) -> Op {
         12u64 => .MoveLdConst
         13u64 => .LdConstMove
         14u64 => .MoveMove
-        _ => .ArrPush2
+        15u64 => .ArrPush2
+        16u64 => .ForOfNext
+        17u64 => .JmpIfNotEq
+        18u64 => .JmpIfNotNe
+        19u64 => .JmpIfNotLt
+        20u64 => .JmpIfNotLe
+        21u64 => .JmpIfNotGt
+        _ => .JmpIfNotGe
     }
 }
 
@@ -443,7 +461,7 @@ priv fn fuzz_coarse_mutate(mut p: Program, mut rng: std.rand.Rng) {
         _ => {
             if !p.code.is_empty() {
                 let pc = rng.below(p.code.len())
-                let op = fuzz_any_op(rng.below(16u64))
+                let op = fuzz_any_op(rng.below(23u64))
                 let view = std.Vec.view_of_mut(mut p.code)
                 view[pc].op = op
             }
@@ -453,7 +471,7 @@ priv fn fuzz_coarse_mutate(mut p: Program, mut rng: std.rand.Rng) {
 
 priv fn fused_probe_program() -> Program {
     let funcs: Vec<FuncMeta> = Vec.new()
-    funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0, capture_count: 0 })
     let pool: Vec<Value> = Vec.new()
     pool.push(Value.Int { value: 7 })
     let code: Vec<Inst> = Vec.new()
@@ -494,6 +512,79 @@ test "verify_program validates fused superinstruction operands" {
     let bad_push = fused_probe_program()
     set_inst(mut bad_push, 3u64, Inst { op: .ArrPush2, a: 0, b: 0, c: 3, imm: 0 })
     assert_invalid_program(bad_push)
+}
+
+priv fn branch_capture_probe_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 7 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ForOfNext, a: 0, b: 1, c: 2, imm: 3 })
+    code.push(Inst { op: .JmpIfNotEq, a: 0, b: 2, c: 0, imm: 4 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .JmpIfNotLt, a: 3, b: 4, c: 0, imm: 6 })
+    code.push(Inst { op: .Ret, a: 3, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 4, param_count: 0, max_handler_depth: 0, capture_count: 0 })
+    funcs.push(FuncMeta { entry_pc: 5, reg_count: 5, param_count: 3, max_handler_depth: 0, capture_count: 1 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "verify_program validates ForOfNext compare branches and capture_count" {
+    match verify_program(branch_capture_probe_program()) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let bad_for_reg = branch_capture_probe_program()
+    set_a(mut bad_for_reg, 2u64, 4u16)
+    assert_invalid_program(bad_for_reg)
+    let bad_for_target = branch_capture_probe_program()
+    set_imm(mut bad_for_target, 2u64, 7u32)
+    assert_invalid_program(bad_for_target)
+    let bad_cmp_a = branch_capture_probe_program()
+    set_a(mut bad_cmp_a, 3u64, 4u16)
+    assert_invalid_program(bad_cmp_a)
+    let bad_cmp_b = branch_capture_probe_program()
+    set_b(mut bad_cmp_b, 3u64, 4u16)
+    assert_invalid_program(bad_cmp_b)
+    let bad_cmp_target = branch_capture_probe_program()
+    set_imm(mut bad_cmp_target, 3u64, 5u32)
+    assert_invalid_program(bad_cmp_target)
+
+    let bad_cap_span = branch_capture_probe_program()
+    set_fn_captures(mut bad_cap_span, 1u64, 3u16)
+    assert_invalid_program(bad_cap_span)
+    let bad_cap_param = branch_capture_probe_program()
+    set_fn_regs(mut bad_cap_param, 1u64, 5u16, 2u16)
+    assert_invalid_program(bad_cap_param)
+    let bad_write_a = branch_capture_probe_program()
+    set_inst(mut bad_write_a, 5u64, Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 0 })
+    assert_invalid_program(bad_write_a)
+    let bad_write_c = branch_capture_probe_program()
+    set_inst(mut bad_write_c, 5u64, Inst { op: .MoveLdConst, a: 0, b: 1, c: 3, imm: 0 })
+    assert_invalid_program(bad_write_c)
+    let bad_write_b = branch_capture_probe_program()
+    set_inst(mut bad_write_b, 5u64, Inst { op: .LdConstMove, a: 0, b: 3, c: 1, imm: 0 })
+    assert_invalid_program(bad_write_b)
+    let bad_move_move = branch_capture_probe_program()
+    set_inst(mut bad_move_move, 5u64, Inst { op: .MoveMove, a: 0, b: 1, c: 3, imm: 1 })
+    assert_invalid_program(bad_move_move)
+    let bad_for_next = branch_capture_probe_program()
+    set_inst(mut bad_for_next, 5u64, Inst { op: .ForOfNext, a: 3, b: 0, c: 1, imm: 6 })
+    assert_invalid_program(bad_for_next)
+    let bad_arr_map = branch_capture_probe_program()
+    set_inst(mut bad_arr_map, 5u64, Inst { op: .ArrMap, a: 3, b: 0, c: 1, imm: 1 })
+    assert_invalid_program(bad_arr_map)
 }
 
 test "verify_program accepts the fuzz base program" {
@@ -539,7 +630,7 @@ test "verify_program fuzz rejects deterministic bytecode mutations" {
 test "verify_program fuzz rejects unbalanced handler and callback arity" {
     // Ret inside a pushed handler with declared depth 1.
     let funcs: Vec<FuncMeta> = Vec.new()
-    funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 1 })
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 1, capture_count: 0 })
     let code: Vec<Inst> = Vec.new()
     code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 2 })
     code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
@@ -557,7 +648,7 @@ test "verify_program fuzz rejects unbalanced handler and callback arity" {
     // Inconsistent handler depth at a join: the handler pc is both depth 0
     // (PUSH_HANDLER target) and depth 1 (fallthrough jumps to it).
     let join_funcs: Vec<FuncMeta> = Vec.new()
-    join_funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 2 })
+    join_funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 2, capture_count: 0 })
     let join_code: Vec<Inst> = Vec.new()
     join_code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 2 })
     join_code.push(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 2 })
@@ -574,8 +665,8 @@ test "verify_program fuzz rejects unbalanced handler and callback arity" {
 
     // Multi-function program whose only defect is a callback arity mismatch.
     let ar_funcs: Vec<FuncMeta> = Vec.new()
-    ar_funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
-    ar_funcs.push(FuncMeta { entry_pc: 4, reg_count: 3, param_count: 2, max_handler_depth: 0 })
+    ar_funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0, capture_count: 0 })
+    ar_funcs.push(FuncMeta { entry_pc: 4, reg_count: 3, param_count: 2, max_handler_depth: 0, capture_count: 0 })
     let ar_code: Vec<Inst> = Vec.new()
     ar_code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
     ar_code.push(Inst { op: .LdConst, a: 1, b: 0, c: 0, imm: 0 })
@@ -657,6 +748,7 @@ test "verify_program verifies many functions and rejects bad entry PCs" {
             reg_count: 4
             param_count: 0
             max_handler_depth: 0
+            capture_count: 0
         })
         code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
         code.push(Inst { op: .Move, a: 1, b: 0, c: 0, imm: 0 })
@@ -713,9 +805,9 @@ test "verify_program finds true next entry for unsorted functions" {
     // Unsorted entries [4, 0, 2]; each body must end at the true next entry
     // PC greater than its start, independent of metadata order.
     let funcs: Vec<FuncMeta> = Vec.new()
-    funcs.push(FuncMeta { entry_pc: 4, reg_count: 2, param_count: 0, max_handler_depth: 0 })
-    funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
-    funcs.push(FuncMeta { entry_pc: 2, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 4, reg_count: 2, param_count: 0, max_handler_depth: 0, capture_count: 0 })
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0, capture_count: 0 })
+    funcs.push(FuncMeta { entry_pc: 2, reg_count: 1, param_count: 0, max_handler_depth: 0, capture_count: 0 })
     let pool: Vec<Value> = Vec.new()
     pool.push(Value.Int { value: 7 })
     let code: Vec<Inst> = Vec.new()

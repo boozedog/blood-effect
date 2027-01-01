@@ -96,6 +96,17 @@ pub enum Op {
     MoveMove
     /// Fused same-array `ArrPush; ArrPush` (a=array, b=first value, c=second value).
     ArrPush2
+    /// Fused `for..of` iteration step (a=var dst, b=array, c=index in/out,
+    /// imm=loop exit PC).
+    ForOfNext
+    /// Fused comparison false-branch (a=lhs, b=rhs, imm=exit PC). Names are
+    /// the original condition: jump when `!(condition)` holds.
+    JmpIfNotEq
+    JmpIfNotNe
+    JmpIfNotLt
+    JmpIfNotLe
+    JmpIfNotGt
+    JmpIfNotGe
 }
 
 /// One flat instruction. `a`, `b`, `c` are frame-relative register indices;
@@ -124,6 +135,9 @@ pub struct FuncMeta {
     pub reg_count: u16
     pub param_count: u16
     pub max_handler_depth: u16
+    /// Number of callback capture slots preloaded at registers 3..3+count.
+    /// Uses the two bytes that were previously tail padding; size stays 12 B.
+    pub capture_count: u16
 }
 
 /// Validated flat program emitted by the compiler.
@@ -152,6 +166,34 @@ priv fn span_ok(count: u16, idx: u16) -> bool {
 
 priv fn call_args_ok(count: u16, base: u16, argc: u16) -> bool {
     base.to_u64() + argc.to_u64() <= count.to_u64()
+}
+
+priv fn reg_in_capture_range(f: FuncMeta, reg: u16) -> bool {
+    let r = reg.to_u64()
+    r >= 3u64 && r < 3u64 + f.capture_count.to_u64()
+}
+
+/// Register slots written by an instruction (bit 1=a, 2=b, 4=c). Used to
+/// enforce read-only callback capture slots.
+priv fn written_reg_mask(op: Op) -> u8 {
+    match op {
+        .LdConst | .Move | .Neg | .Not | .Add | .Sub | .Mul | .Div | .Mod
+        | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .StrConcat | .CallFn | .CallSvc
+        | .CallTool | .Catch | .ForkAll | .AwaitAll | .ForEach | .ArrNew
+        | .ArrAlloc | .ArrLen | .ArrGet | .ArrSlice | .ArrMap | .ArrFilter
+        | .ArrFind | .ObjNew | .ObjGet | .ObjHas | .ObjKeys | .ObjEntries
+        | .StrLen | .StrIncludes | .StrTrim | .StrSplit | .RefNew | .RefGet
+        | .RefUpdate | .FiberFork | .FiberJoin | .Race | .Timeout
+        | .ScheduleRecurs | .ScheduleSpaced | .ScheduleExponential
+        | .ScheduleNext | .SchemaDecode => 1u8
+        .LdConstMove => 3u8
+        .MoveLdConst | .MoveMove | .ForOfNext => 5u8
+        .Jmp | .JmpIfFalse | .JmpIfTrue | .Ret | .Succeed | .Fail
+        | .PushHandler | .PopHandler | .ArrSet | .ArrPush | .ObjSet
+        | .RefSet | .FiberInterrupt | .Sleep | .Halt | .ArrPush2
+        | .JmpIfNotEq | .JmpIfNotNe | .JmpIfNotLt | .JmpIfNotLe
+        | .JmpIfNotGt | .JmpIfNotGe => 0u8
+    }
 }
 
 priv fn target_in_function(target: u32, start: u64, end: u64) -> bool {
@@ -230,6 +272,12 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
         }
         if f.param_count > f.reg_count {
             return .Err(invalid_program("function parameters exceed register count"))
+        }
+        if f.capture_count > 0 && f.capture_count.to_u64() + 3u64 > f.reg_count.to_u64() {
+            return .Err(invalid_program("function capture slots exceed register count"))
+        }
+        if f.capture_count > 0 && f.param_count != 3 {
+            return .Err(invalid_program("capturing callback must take three parameters"))
         }
         let ep = f.entry_pc.to_u64()
         let seen = match entry_state.get_cloned(ep) {
@@ -327,6 +375,14 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                     if !span_ok(f.reg_count, inst.a)
                         || !target_in_function(inst.imm, start, mut_end) {
                         return .Err(invalid_program("conditional jump operand out of bounds"))
+                    }
+                }
+                .JmpIfNotEq | .JmpIfNotNe | .JmpIfNotLt | .JmpIfNotLe
+                | .JmpIfNotGt | .JmpIfNotGe => {
+                    if !span_ok(f.reg_count, inst.a)
+                        || !span_ok(f.reg_count, inst.b)
+                        || !target_in_function(inst.imm, start, mut_end) {
+                        return .Err(invalid_program("comparison branch operand out of bounds"))
                     }
                 }
                 .CallFn => {
@@ -601,6 +657,23 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                         return .Err(invalid_program("fused array push instruction operand out of bounds"))
                     }
                 }
+                .ForOfNext => {
+                    if !span_ok(f.reg_count, inst.a)
+                        || !span_ok(f.reg_count, inst.b)
+                        || !span_ok(f.reg_count, inst.c)
+                        || !target_in_function(inst.imm, start, mut_end) {
+                        return .Err(invalid_program("for..of next instruction operand out of bounds"))
+                    }
+                }
+            }
+            if f.capture_count > 0 {
+                let wm = written_reg_mask(inst.op)
+                let bad_a = (wm & 1u8) != 0u8 && reg_in_capture_range(f, inst.a)
+                let bad_b = (wm & 2u8) != 0u8 && reg_in_capture_range(f, inst.b)
+                let bad_c = (wm & 4u8) != 0u8 && reg_in_capture_range(f, inst.c)
+                if bad_a || bad_b || bad_c {
+                    return .Err(invalid_program("callback body writes a read-only capture slot"))
+                }
             }
             pc += 1
         }
@@ -675,7 +748,9 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                                 }
                                 mut_done = true
                             }
-                            .JmpIfFalse | .JmpIfTrue => {
+                            .JmpIfFalse | .JmpIfTrue | .ForOfNext
+                            | .JmpIfNotEq | .JmpIfNotNe | .JmpIfNotLt | .JmpIfNotLe
+                            | .JmpIfNotGt | .JmpIfNotGe => {
                                 let target = inst.imm.to_u64()
                                 match set_handler_depth(mut depths, start, target, depth) {
                                     .Ok(c) => if c { changed = true }
@@ -726,7 +801,7 @@ test "verify_program accepts a minimal program" {
     code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
     code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
     let funcs: Vec<FuncMeta> = Vec.new()
-    funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0, capture_count: 0 })
     let pool: Vec<Value> = Vec.new()
     pool.push(Value.Int { value: 7 })
     let p = Program {
@@ -746,7 +821,7 @@ test "verify_program accepts a minimal program" {
 
 test "verify_program validates handler stack ops and metadata depth" {
     let ok_funcs: Vec<FuncMeta> = Vec.new()
-    ok_funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 1 })
+    ok_funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 1, capture_count: 0 })
     let ok_code: Vec<Inst> = Vec.new()
     ok_code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 3 })
     ok_code.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
@@ -800,7 +875,7 @@ test "verify_program validates handler stack ops and metadata depth" {
     }
 
     let depth_funcs: Vec<FuncMeta> = Vec.new()
-    depth_funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    depth_funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0, capture_count: 0 })
     let depth_code: Vec<Inst> = Vec.new()
     depth_code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 1 })
     depth_code.push(Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 })
@@ -837,7 +912,7 @@ test "verify_program validates handler stack ops and metadata depth" {
 
 test "verify_program rejects bad jump, register, const, service and tool ids" {
     let funcs: Vec<FuncMeta> = Vec.new()
-    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0, capture_count: 0 })
 
     let bad_jump: Vec<Inst> = Vec.new()
     bad_jump.push(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 9 })
@@ -922,8 +997,8 @@ test "verify_program rejects bad jump, register, const, service and tool ids" {
 
 test "verify_program enforces per-function registers, targets, ret balance and termination" {
     let funcs_per: Vec<FuncMeta> = Vec.new()
-    funcs_per.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
-    funcs_per.push(FuncMeta { entry_pc: 2, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    funcs_per.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0, capture_count: 0 })
+    funcs_per.push(FuncMeta { entry_pc: 2, reg_count: 2, param_count: 0, max_handler_depth: 0, capture_count: 0 })
     let code_per: Vec<Inst> = Vec.new()
     code_per.push(Inst { op: .Move, a: 1, b: 0, c: 0, imm: 0 })
     code_per.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
@@ -943,8 +1018,8 @@ test "verify_program enforces per-function registers, targets, ret balance and t
     }
 
     let funcs_cross: Vec<FuncMeta> = Vec.new()
-    funcs_cross.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
-    funcs_cross.push(FuncMeta { entry_pc: 2, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    funcs_cross.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0, capture_count: 0 })
+    funcs_cross.push(FuncMeta { entry_pc: 2, reg_count: 1, param_count: 0, max_handler_depth: 0, capture_count: 0 })
     let code_cross: Vec<Inst> = Vec.new()
     code_cross.push(Inst { op: .Jmp, a: 0, b: 0, c: 0, imm: 2 })
     code_cross.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
@@ -964,8 +1039,8 @@ test "verify_program enforces per-function registers, targets, ret balance and t
     }
 
     let funcs_handler_cross: Vec<FuncMeta> = Vec.new()
-    funcs_handler_cross.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 1 })
-    funcs_handler_cross.push(FuncMeta { entry_pc: 2, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    funcs_handler_cross.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 1, capture_count: 0 })
+    funcs_handler_cross.push(FuncMeta { entry_pc: 2, reg_count: 1, param_count: 0, max_handler_depth: 0, capture_count: 0 })
     let code_handler_cross: Vec<Inst> = Vec.new()
     code_handler_cross.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 2 })
     code_handler_cross.push(Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 })
@@ -985,7 +1060,7 @@ test "verify_program enforces per-function registers, targets, ret balance and t
     }
 
     let funcs_ret: Vec<FuncMeta> = Vec.new()
-    funcs_ret.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 1 })
+    funcs_ret.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 1, capture_count: 0 })
     let code_ret: Vec<Inst> = Vec.new()
     code_ret.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 2 })
     code_ret.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
@@ -1005,7 +1080,7 @@ test "verify_program enforces per-function registers, targets, ret balance and t
     }
 
     let funcs_fall: Vec<FuncMeta> = Vec.new()
-    funcs_fall.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    funcs_fall.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0, capture_count: 0 })
     let pool_fall: Vec<Value> = Vec.new()
     pool_fall.push(Value.Int { value: 7 })
     let code_fall: Vec<Inst> = Vec.new()
@@ -1027,7 +1102,7 @@ test "verify_program enforces per-function registers, targets, ret balance and t
 
 test "M2 verifier validates concurrency opcodes and ArrLen immediate" {
     let funcs: Vec<FuncMeta> = Vec.new()
-    funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0, capture_count: 0 })
     let pool: Vec<Value> = Vec.new()
     pool.push(Value.Int { value: 0 })
 
@@ -1115,8 +1190,8 @@ test "M2 verifier validates concurrency opcodes and ArrLen immediate" {
     fe_code.push(Inst { op: .Succeed, a: 2, b: 0, c: 0, imm: 0 })
     fe_code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
     let bad_fe_funcs: Vec<FuncMeta> = Vec.new()
-    bad_fe_funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
-    bad_fe_funcs.push(FuncMeta { entry_pc: 4, reg_count: 3, param_count: 2, max_handler_depth: 0 })
+    bad_fe_funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0, capture_count: 0 })
+    bad_fe_funcs.push(FuncMeta { entry_pc: 4, reg_count: 3, param_count: 2, max_handler_depth: 0, capture_count: 0 })
     let p_bad_fe = Program {
         const_pool: pool.clone()
         strings: Vec.new()
@@ -1132,8 +1207,8 @@ test "M2 verifier validates concurrency opcodes and ArrLen immediate" {
     }
 
     let ok_fe_funcs: Vec<FuncMeta> = Vec.new()
-    ok_fe_funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
-    ok_fe_funcs.push(FuncMeta { entry_pc: 4, reg_count: 3, param_count: 3, max_handler_depth: 0 })
+    ok_fe_funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0, capture_count: 0 })
+    ok_fe_funcs.push(FuncMeta { entry_pc: 4, reg_count: 3, param_count: 3, max_handler_depth: 0, capture_count: 0 })
     let p_ok_fe = Program {
         const_pool: pool
         strings: Vec.new()
@@ -1152,7 +1227,7 @@ test "M2 verifier validates concurrency opcodes and ArrLen immediate" {
 
 test "verify_program rejects SchemaDecode with non-string descriptor constant" {
     let funcs: Vec<FuncMeta> = Vec.new()
-    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0, capture_count: 0 })
     let pool: Vec<Value> = Vec.new()
     pool.push(Value.Int { value: 1 })
     let code: Vec<Inst> = Vec.new()
@@ -1191,7 +1266,7 @@ test "verify_program rejects SchemaDecode with non-string descriptor constant" {
 
 test "verify_program validates object enumeration operand bounds" {
     let funcs: Vec<FuncMeta> = Vec.new()
-    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0, capture_count: 0 })
     let code: Vec<Inst> = Vec.new()
     code.push(Inst { op: .ObjKeys, a: 0, b: 1, c: 0, imm: 0 })
     code.push(Inst { op: .ObjEntries, a: 1, b: 0, c: 0, imm: 0 })
@@ -1245,7 +1320,7 @@ test "verify_program validates object enumeration operand bounds" {
 
 test "verify_program rejects SchemaDecode with out-of-bounds string span index" {
     let funcs: Vec<FuncMeta> = Vec.new()
-    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0, capture_count: 0 })
     let pool: Vec<Value> = Vec.new()
     pool.push(Value.Str { idx: 0 })
     let code: Vec<Inst> = Vec.new()

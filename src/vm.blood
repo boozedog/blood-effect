@@ -636,9 +636,11 @@ priv fn inst_reg_mask(op: Op) -> u8 {
         .Move | .Neg | .Not | .Add | .Sub | .Mul | .Div | .Mod | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .StrConcat => 7u8
         .Jmp | .PopHandler | .PushHandler | .Halt => 0u8
         .JmpIfFalse | .JmpIfTrue | .Ret | .Succeed | .Fail | .Catch | .ArrNew | .ObjNew | .FiberInterrupt | .Sleep => 1u8
+        .JmpIfNotEq | .JmpIfNotNe | .JmpIfNotLt | .JmpIfNotLe | .JmpIfNotGt | .JmpIfNotGe => 3u8
         .CallFn | .CallSvc => 17u8
         .CallTool => 3u8
         .ForkAll | .ForEach | .ArrMap | .ArrFilter | .ArrFind | .ArrGet | .ArrSet | .ObjGet | .ObjSet | .ObjHas | .StrIncludes | .StrSplit | .RefUpdate | .Race | .Timeout | .ScheduleExponential | .ScheduleNext => 7u8
+        .ForOfNext => 7u8
         .AwaitAll | .ArrAlloc | .ArrLen | .StrLen | .StrTrim | .ObjKeys | .ObjEntries | .RefNew | .RefGet | .RefSet | .FiberFork | .FiberJoin | .ScheduleRecurs | .ScheduleSpaced | .SchemaDecode => 3u8
         .ArrPush => 3u8
         .ArrSlice => 17u8
@@ -906,7 +908,9 @@ priv fn compute_ref_env_range(
             has_cand = true
         }
         match inst.op {
-            .Jmp | .JmpIfFalse | .JmpIfTrue | .PushHandler => {
+            .Jmp | .JmpIfFalse | .JmpIfTrue | .PushHandler | .ForOfNext
+            | .JmpIfNotEq | .JmpIfNotNe | .JmpIfNotLt | .JmpIfNotLe
+            | .JmpIfNotGt | .JmpIfNotGe => {
                 let t = inst.imm.to_u64()
                 if t >= start && t < end {
                     jump_targets.push(inst.imm)
@@ -1141,17 +1145,18 @@ priv fn compute_ref_env_reuse(p: Program) -> Vec<u8> {
 /// the first `step`; string payloads may be interned before that with default
 /// limits.
 pub fn Vm.new(program: Program) -> Vm {
-    vm_from_program(program, false)
+    vm_from_program(program.clone(), false)
 }
 
 /// Internal constructor for programs that already passed `verify_program`.
 pub fn Vm.new_verified(move program: Program) -> Vm {
-    let vm = Vm.new(program)
-    vm.program_verified = true
-    vm
+    if program.functions.is_empty() || program.code.is_empty() {
+        return Vm.new(program)
+    }
+    vm_from_program(program, true)
 }
 
-priv fn vm_from_program(program: Program, program_verified: bool) -> Vm {
+priv fn vm_from_program(move program: Program, program_verified: bool) -> Vm {
     let bytes: Vec<u8> = Vec.with_capacity(program.strings.len())
     for b in program.strings {
         bytes.push(b)
@@ -1194,7 +1199,7 @@ priv fn vm_from_program(program: Program, program_verified: bool) -> Vm {
     let strings_spans_cap = program.string_spans.len().to_u32()
     let ref_env_reuse = compute_ref_env_reuse(program)
     Vm {
-        program: program.clone()
+        program: program
         strings: StrArena { bytes, spans }
         errors: ErrorArena { entries: Vec.new() }
         refs: RefArena { cells: Vec.new() }
@@ -4816,6 +4821,42 @@ priv fn discard_active_state(mut vm: Vm) {
     vm.active_fiber = std.u32.MAX
 }
 
+/// Unpacks `env[0..count]` into callback registers 3..3+count once. Missing
+/// entries, out-of-range offsets, and non-array env values become Unit.
+priv fn preload_capture_env(mut vm: Vm, base: u32, env: Value, count: u16) {
+    if count == 0 {
+        return
+    }
+    let valid = false
+    let off: u64 = 0
+    let len: u64 = 0
+    match env {
+        .Array { idx } => match vm.arrays.spans.get_cloned(idx.to_u64()) {
+            .Some(sp) => {
+                valid = true
+                off = sp.off.to_u64()
+                len = sp.len.to_u64()
+            }
+            .None => {}
+        }
+        _ => {}
+    }
+    let i: u16 = 0
+    while i < count {
+        let v: Value = if valid && i.to_u64() < len {
+            let at = off + i.to_u64()
+            match vm.arrays.elems.get_cloned(at) {
+                .Some(elem) => elem
+                .None => Value.Unit
+            }
+        } else {
+            Value.Unit
+        }
+        write_reg(mut vm, base, 3u16 + i, v)
+        i += 1
+    }
+}
+
 priv fn zero_regs_from(mut vm: Vm, base: u32, start: u16, count: u16) {
     if start >= count {
         return
@@ -4879,6 +4920,7 @@ priv fn push_sync_callback_frame(
     write_reg(mut vm, new_base, 0, item)
     write_reg(mut vm, new_base, 1, Value.Int { value: index.to_i64() })
     write_reg(mut vm, new_base, 2, env)
+    preload_capture_env(mut vm, new_base, env, callee.capture_count)
     vm.frames.push(Frame {
         fn_id
         ret_pc
@@ -6163,6 +6205,18 @@ priv struct HotSlice {
     fuel: u64
 }
 
+priv fn hot_truthy(v: Value) -> Option<bool> {
+    match v {
+        .Unit => .Some(false)
+        .Null => .Some(false)
+        .Bool { value } => .Some(value)
+        .Int { value } => .Some(value != 0)
+        .Float { value } => .Some(value != 0.0 && !std.f64.is_nan(value))
+        .Str { .. } => .None
+        _ => .Some(true)
+    }
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn run_hot_slice(
@@ -6170,7 +6224,11 @@ priv fn run_hot_slice(
     consts: [Value],
     mut regs: [Value],
     arr_spans: [SpanRange],
-    arr_elems: [Value],
+    mut arr_elems: [Value],
+    funcs: [FuncMeta],
+    frames: [Frame],
+    mut array_ops: [ArrayOpState],
+    handlers_len: u64,
     base: u32,
     pc_in: u32,
     fuel_in: u64,
@@ -6640,6 +6698,205 @@ priv fn run_hot_slice(
                     pc += 1
                 }
             }
+            .JmpIfNotEq | .JmpIfNotNe | .JmpIfNotLt | .JmpIfNotLe
+            | .JmpIfNotGt | .JmpIfNotGe => {
+                let lhs_at = base.to_u64() + inst.a.to_u64()
+                let rhs_at = base.to_u64() + inst.b.to_u64()
+                let lhs = if lhs_at < regs.len() {
+                    regs[lhs_at]
+                } else {
+                    Value.Unit
+                }
+                let rhs = if rhs_at < regs.len() {
+                    regs[rhs_at]
+                } else {
+                    Value.Unit
+                }
+                let a = match lhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                let b = match rhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                if fuel < 2u64 {
+                    fuel -= 1u64
+                    return HotSlice { pc, fuel }
+                }
+                fuel -= 2u64
+                let holds = match inst.op {
+                    .JmpIfNotEq => a == b
+                    .JmpIfNotNe => a != b
+                    .JmpIfNotLt => a < b
+                    .JmpIfNotLe => a <= b
+                    .JmpIfNotGt => a > b
+                    _ => a >= b
+                }
+                if holds {
+                    pc += 1
+                } else {
+                    pc = inst.imm
+                }
+            }
+            .ForOfNext => {
+                let arr_at = base.to_u64() + inst.b.to_u64()
+                let idx_at = base.to_u64() + inst.c.to_u64()
+                let arr_v = if arr_at < regs.len() {
+                    regs[arr_at]
+                } else {
+                    Value.Unit
+                }
+                let idx_v = if idx_at < regs.len() {
+                    regs[idx_at]
+                } else {
+                    Value.Unit
+                }
+                let arr_idx = match arr_v {
+                    .Array { idx } => idx
+                    _ => return HotSlice { pc, fuel }
+                }
+                let idx_i = match idx_v {
+                    .Int { value } => {
+                        if value >= 0 {
+                            value
+                        } else {
+                            return HotSlice { pc, fuel }
+                        }
+                    }
+                    _ => return HotSlice { pc, fuel }
+                }
+                if arr_idx.to_u64() >= arr_spans.len() {
+                    return HotSlice { pc, fuel }
+                }
+                let sp = arr_spans[arr_idx.to_u64()]
+                let pos = idx_i.to_u64()
+                if pos >= sp.len.to_u64() {
+                    fuel -= 1
+                    pc = inst.imm
+                } else {
+                    let elem_at = sp.off.to_u64() + pos
+                    if elem_at >= arr_elems.len() {
+                        return HotSlice { pc, fuel }
+                    }
+                    let elem = arr_elems[elem_at]
+                    fuel -= 1
+                    let a_at = base.to_u64() + inst.a.to_u64()
+                    if a_at < regs.len() {
+                        regs[a_at] = elem
+                    }
+                    let c_at = base.to_u64() + inst.c.to_u64()
+                    if c_at < regs.len() {
+                        regs[c_at] = Value.Int { value: idx_i + 1 }
+                    }
+                    pc += 1
+                }
+            }
+            .Ret => {
+                let depth = frames.len()
+                if depth < 2u64 {
+                    return HotSlice { pc, fuel }
+                }
+                let finished = frames[depth - 1u64]
+                if finished.base != base || !finished.sync_cb || finished.ref_update {
+                    return HotSlice { pc, fuel }
+                }
+                let nops = array_ops.len()
+                if nops == 0u64 {
+                    return HotSlice { pc, fuel }
+                }
+                let state = array_ops[nops - 1u64]
+                if state.kind == .ForEach
+                    || state.entry_pc == std.u32.MAX
+                    || state.frame_depth.to_u64() != depth
+                    || state.fn_id != finished.fn_id
+                    || state.ret_pc != finished.ret_pc
+                    || state.ret_dst != finished.ret_dst
+                    || handlers_len != finished.handler_base.to_u64() {
+                    return HotSlice { pc, fuel }
+                }
+                let cur_index = state.next_index
+                let next_index = cur_index + 1u32
+                if next_index >= state.arr_len {
+                    return HotSlice { pc, fuel }
+                }
+                let value_at = base.to_u64() + inst.a.to_u64()
+                let value = if value_at < regs.len() {
+                    regs[value_at]
+                } else {
+                    Value.Unit
+                }
+                let result_at: u64 = 0
+                let needs_result = state.kind == .Map
+                if needs_result {
+                    let res_i = state.result_idx.to_u64()
+                    if res_i >= arr_spans.len() {
+                        return HotSlice { pc, fuel }
+                    }
+                    let rsp = arr_spans[res_i]
+                    if cur_index.to_u64() >= rsp.len.to_u64() {
+                        return HotSlice { pc, fuel }
+                    }
+                    result_at = rsp.off.to_u64() + cur_index.to_u64()
+                    if result_at >= arr_elems.len() {
+                        return HotSlice { pc, fuel }
+                    }
+                } else {
+                    match hot_truthy(value) {
+                        .Some(v) => if v {
+                            return HotSlice { pc, fuel }
+                        }
+                        .None => return HotSlice { pc, fuel }
+                    }
+                }
+                let src_i = state.arr_idx.to_u64()
+                if src_i >= arr_spans.len() {
+                    return HotSlice { pc, fuel }
+                }
+                let ssp = arr_spans[src_i]
+                if next_index.to_u64() >= ssp.len.to_u64() {
+                    return HotSlice { pc, fuel }
+                }
+                let next_at = ssp.off.to_u64() + next_index.to_u64()
+                if next_at >= arr_elems.len() {
+                    return HotSlice { pc, fuel }
+                }
+                let next_item = arr_elems[next_at]
+                let fn_i = finished.fn_id.to_u64()
+                if fn_i >= funcs.len() {
+                    return HotSlice { pc, fuel }
+                }
+                let keep = 3u64 + funcs[fn_i].capture_count.to_u64()
+                if keep > finished.reg_count.to_u64() {
+                    return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                if needs_result {
+                    arr_elems[result_at] = value
+                }
+                array_ops[nops - 1u64].next_index = next_index
+                let zi = keep
+                while zi < finished.reg_count.to_u64() {
+                    let at = base.to_u64() + zi
+                    if at < regs.len() {
+                        regs[at] = Value.Unit
+                    }
+                    zi += 1
+                }
+                let at0 = base.to_u64()
+                if at0 < regs.len() {
+                    regs[at0] = next_item
+                }
+                let at1 = base.to_u64() + 1u64
+                if at1 < regs.len() {
+                    regs[at1] = Value.Int { value: next_index.to_i64() }
+                }
+                let at2 = base.to_u64() + 2u64
+                if at2 < regs.len() {
+                    regs[at2] = state.env
+                }
+                pc = state.entry_pc
+            }
             .ArrLen => {
                 let src_at = base.to_u64() + inst.b.to_u64()
                 let v = if src_at < regs.len() {
@@ -6721,13 +6978,21 @@ priv fn run(mut vm: Vm) -> VmStatus {
             let hot = {
                 let regs_view = std.Vec.view_of_mut(mut vm.regs)
                 let spans_view = std.Vec.view_of(vm.arrays.spans)
-                let elems_view = std.Vec.view_of(vm.arrays.elems)
+                let elems_view = std.Vec.view_of_mut(mut vm.arrays.elems)
+                let funcs_view = std.Vec.view_of(vm.program.functions)
+                let frames_view = std.Vec.view_of(vm.frames)
+                let ops_view = std.Vec.view_of_mut(mut vm.array_ops)
+                let handlers_len = vm.handlers.len()
                 run_hot_slice(
                     code_view,
                     const_view,
                     mut regs_view,
                     spans_view,
-                    elems_view,
+                    mut elems_view,
+                    funcs_view,
+                    frames_view,
+                    mut ops_view,
+                    handlers_len,
                     vm.frame_base,
                     pc,
                     vm.fuel_remaining,
@@ -6889,6 +7154,15 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 }
                 continue(true, pc + 1)
             }
+            .JmpIfNotEq | .JmpIfNotNe | .JmpIfNotLt | .JmpIfNotLe
+            | .JmpIfNotGt | .JmpIfNotGe => match exec_cmp_branch(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
+            }
+            .ForOfNext => match exec_for_of_next(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
+            }
             .CallFn => match exec_call_fn(mut vm, inst, base, pc) {
                 .Continue { target } => continue(true, target)
                 .Stop { status } => return status
@@ -6996,6 +7270,97 @@ priv fn run(mut vm: Vm) -> VmStatus {
             }
         }
     }
+}
+
+priv fn exec_cmp_branch(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    let lhs = read_reg(vm, base, inst.a)
+    let rhs = read_reg(vm, base, inst.b)
+    let holds: bool = if inst.op == .JmpIfNotEq {
+        eval_equality(vm, lhs, rhs)
+    } else if inst.op == .JmpIfNotNe {
+        !eval_equality(vm, lhs, rhs)
+    } else {
+        let cmp_op: Op = if inst.op == .JmpIfNotLt {
+            .Lt
+        } else if inst.op == .JmpIfNotLe {
+            .Le
+        } else if inst.op == .JmpIfNotGt {
+            .Gt
+        } else {
+            .Ge
+        }
+        match eval_compare(mut vm, cmp_op, lhs, rhs) {
+            .Ok(Value.Bool { value }) => value
+            .Ok(_) => false
+            .Err(failure) => match route_op_fail(mut vm, failure) {
+                .Handler { target } => return .Continue { target }
+                .Failed { error } => return stop_failed(mut vm, error, pc)
+                .Limit { kind } => return stop_limit(mut vm, kind, pc)
+            }
+        }
+    }
+    if vm.fuel_remaining == 0 {
+        return stop_limit(mut vm, .Fuel, pc)
+    }
+    vm.fuel_remaining -= 1
+    if holds {
+        .Continue { target: pc + 1 }
+    } else {
+        .Continue { target: inst.imm }
+    }
+}
+
+priv fn exec_for_of_next(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    let arr_v = read_reg(vm, base, inst.b)
+    let idx_v = read_reg(vm, base, inst.c)
+    let arr_idx = match arr_v {
+        .Array { idx } => idx
+        _ => match route_message_outcome(mut vm, "TypeError: for..of requires an array", pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    let arr_len = match vm.array_len(arr_idx) {
+        .Some(len) => len.to_u64()
+        .None => match route_message_outcome(mut vm, "TypeError: invalid array handle", pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    let pos = match idx_v {
+        .Int { value } => {
+            if value >= 0 {
+                value.to_u64()
+            } else {
+                match route_message_outcome(
+                    mut vm,
+                    "TypeError: array index must be a non-negative integer",
+                    pc,
+                ) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+        }
+        _ => match route_message_outcome(
+            mut vm,
+            "TypeError: array index must be a non-negative integer",
+            pc,
+        ) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    if pos >= arr_len {
+        return .Continue { target: inst.imm }
+    }
+    let item = match vm.array_get(arr_idx, pos) {
+        .Some(v) => v
+        .None => Value.Unit
+    }
+    write_reg(mut vm, base, inst.a, item)
+    write_reg(mut vm, base, inst.c, Value.Int { value: pos.to_i64() + 1i64 })
+    .Continue { target: pc + 1 }
 }
 
 priv fn exec_neg_not(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
@@ -7509,7 +7874,11 @@ priv fn exec_ret(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
             && state.ret_dst == finished.ret_dst
             && vm.handlers.len() == finished.handler_base.to_u64()
         if reusable {
-            zero_regs_from(mut vm, finished.base, 3u16, finished.reg_count)
+            let capture_count: u16 = match vm.program.functions.get_cloned(finished.fn_id.to_u64()) {
+                .Some(f) => f.capture_count
+                .None => 0u16
+            }
+            zero_regs_from(mut vm, finished.base, 3u16 + capture_count, finished.reg_count)
             write_reg(mut vm, finished.base, 0, next_item)
             write_reg(mut vm, finished.base, 1, Value.Int { value: next_index.to_i64() })
             write_reg(mut vm, finished.base, 2, state.env)

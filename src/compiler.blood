@@ -27,6 +27,7 @@ priv struct LiftTask {
     param_count: u16
     is_effect: bool
     is_ref_update: bool
+    is_array_callback: bool
 }
 
 priv const HASH_NONE: u32 = std.u32.MAX
@@ -64,14 +65,20 @@ priv fn Compiler.mark_target(mut c: Compiler, target: u32) {
     c.code_targets.push(target)
 }
 
+priv fn is_jump_op(op: Op) -> bool {
+    match op {
+        .Jmp | .JmpIfFalse | .JmpIfTrue | .PushHandler | .ForOfNext
+        | .JmpIfNotEq | .JmpIfNotNe | .JmpIfNotLt | .JmpIfNotLe
+        | .JmpIfNotGt | .JmpIfNotGe => true
+        _ => false
+    }
+}
+
 priv fn Compiler.emit(mut c: Compiler, inst: Inst) -> u32 {
     let pc = c.code.len().to_u32()
     c.code.push(inst)
-    if inst.imm != 0 {
-        match inst.op {
-            .Jmp | .JmpIfFalse | .JmpIfTrue | .PushHandler => c.mark_target(inst.imm)
-            _ => {}
-        }
+    if inst.imm != 0 && is_jump_op(inst.op) {
+        c.mark_target(inst.imm)
     }
     pc
 }
@@ -1213,6 +1220,47 @@ priv fn compile_binary_op(
 }
 
 @inline(never)
+priv fn emit_if_false_jump(
+    mut c: Compiler,
+    ast: ProgramAst,
+    cond: u32,
+) -> Result<u32, Diagnostic> {
+    let branch_op: Option<Op> = match ast.exprs.get_cloned(cond.to_u64()) {
+        .Some(expr) => match expr.kind {
+            .Binary { op, lhs, rhs } => {
+                let bop: Option<Op> = match op {
+                    .Eq => .Some(.JmpIfNotEq)
+                    .Ne => .Some(.JmpIfNotNe)
+                    .Lt => .Some(.JmpIfNotLt)
+                    .Le => .Some(.JmpIfNotLe)
+                    .Gt => .Some(.JmpIfNotGt)
+                    .Ge => .Some(.JmpIfNotGe)
+                    _ => .None
+                }
+                match bop {
+                    .Some(opcode) => {
+                        let lhs_reg = compile_expr(mut c, ast, lhs)?
+                        let rhs_reg = compile_expr(mut c, ast, rhs)?
+                        return .Ok(c.emit(Inst {
+                            op: opcode
+                            a: lhs_reg
+                            b: rhs_reg
+                            c: 0
+                            imm: 0
+                        }))
+                    }
+                    .None => .None
+                }
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+    let _ = branch_op
+    let cond_reg = compile_expr(mut c, ast, cond)?
+    .Ok(c.emit_jmp_if_false(cond_reg))
+}
+
 priv fn compile_short_circuit(
     mut c: Compiler,
     ast: ProgramAst,
@@ -1610,6 +1658,7 @@ priv fn push_function(mut c: Compiler, param_count: u16) -> u32 {
         reg_count: 0
         param_count
         max_handler_depth: 0
+        capture_count: 0
     })
     fn_id
 }
@@ -1624,6 +1673,7 @@ priv fn push_lift_task(
     param_count: u16,
     is_effect: bool,
     is_ref_update: bool,
+    is_array_callback: bool,
 ) {
     c.lift_tasks.push(LiftTask {
         fn_id
@@ -1633,6 +1683,7 @@ priv fn push_lift_task(
         param_count
         is_effect
         is_ref_update
+        is_array_callback
     })
 }
 
@@ -1684,7 +1735,7 @@ priv fn compile_array_callback(
     check_array_callback_captures(ast, callback, caps)?
     let fn_id = push_function(mut c, 3)
     let env_reg = build_capture_env(mut c, ast, caps)?
-    push_lift_task(mut c, fn_id, callback, 0, caps, 3, false, false)
+    push_lift_task(mut c, fn_id, callback, 0, caps, 3, false, false, true)
     let dst = c.alloc_reg()?
     c.emit_abc_imm(opcode, dst, base_reg, env_reg, fn_id)
     .Ok(dst)
@@ -1752,7 +1803,7 @@ priv fn compile_all_effect(
         c.emit_abc(.ArrPush, job_reg, env_reg, 0)
         let idx_reg = c.load_const(Value.Int { value: i.to_i64() })?
         c.emit_abc(.ArrSet, jobs_reg, idx_reg, job_reg)
-        push_lift_task(mut c, fn_id, 0, element_idx, caps, 1, true, false)
+        push_lift_task(mut c, fn_id, 0, element_idx, caps, 1, true, false, false)
         i += 1
     }
     compile_jobs_await(mut c, ast, e, jobs_reg)
@@ -1793,7 +1844,7 @@ priv fn compile_for_each_effect(
     check_for_each_callback_captures(ast, cb_idx, caps)?
     let fn_id = push_function(mut c, 3)
     let env_reg = build_capture_env(mut c, ast, caps)?
-    push_lift_task(mut c, fn_id, cb_idx, 0, caps, 3, false, false)
+    push_lift_task(mut c, fn_id, cb_idx, 0, caps, 3, false, false, false)
     if e.has_concurrency && expr_is_literal_one(ast, e.concurrency_expr) {
         let dst = c.alloc_reg()?
         c.emit_abc_imm(.ForEach, dst, array_reg, env_reg, fn_id)
@@ -1942,7 +1993,7 @@ priv fn lift_effect_fn(
 ) -> Result<(u32, u16), Diagnostic> {
     let fn_id = push_function(mut c, 1)
     let env_reg = build_capture_env(mut c, ast, caps)?
-    push_lift_task(mut c, fn_id, 0, effect_idx, caps, 1, true, false)
+    push_lift_task(mut c, fn_id, 0, effect_idx, caps, 1, true, false, false)
     .Ok((fn_id, env_reg))
 }
 
@@ -2169,7 +2220,7 @@ priv fn compile_effect_node(
             )?
             let fn_id = push_function(mut c, 2)
             let env_reg = build_capture_env(mut c, ast, caps)?
-            push_lift_task(mut c, fn_id, cb_idx, 0, caps, 2, false, true)
+            push_lift_task(mut c, fn_id, cb_idx, 0, caps, 2, false, true, false)
             let dst = c.alloc_reg()?
             c.emit_abc_imm(.RefUpdate, dst, ref_reg, env_reg, fn_id)
             .Ok(dst)
@@ -2540,8 +2591,7 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
             c.emit_return(r)
         }
         .If { cond, then_start, then_len, else_start, else_len } => {
-            let cond_reg = compile_expr(mut c, ast, cond)?
-            let false_jump = c.emit_jmp_if_false(cond_reg)
+            let false_jump = emit_if_false_jump(mut c, ast, cond)?
             compile_block(mut c, ast, then_start, then_len)?
             if else_len > 0 {
                 let end_jump = c.emit_jmp(0)
@@ -2562,16 +2612,19 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
         }
         .ForOf { name_idx, mutable, iterable, body_start, body_len } => {
             let arr_reg = compile_expr(mut c, ast, iterable)?
-            let idx_reg = c.load_const_fresh(Value.Int { value: 0 })?
-            let one_reg = c.load_const_prologue_unique(Value.Int { value: 1 })?
-            let len_reg = c.alloc_reg()?
-            c.emit_abc_imm(.ArrLen, len_reg, arr_reg, 0, 1)
-            let loop_start = c.code.len().to_u32()
-            let cond_reg = c.alloc_reg()?
-            c.emit_abc(.Lt, cond_reg, idx_reg, len_reg)
-            let end_jump = c.emit_jmp_if_false(cond_reg)
+            let idx_reg = c.alloc_reg()?
+            c.emit_abc_imm(.ArrLen, idx_reg, arr_reg, 0, 1)
+            let zero_imm = c.intern_const(Value.Int { value: 0 })
+            let _ = c.emit(Inst { op: .LdConst, a: idx_reg, b: 0, c: 0, imm: zero_imm })
             let var_reg = c.alloc_reg()?
-            c.emit_abc(.ArrGet, var_reg, arr_reg, idx_reg)
+            let loop_start = c.code.len().to_u32()
+            let end_jump = c.emit(Inst {
+                op: .ForOfNext
+                a: var_reg
+                b: arr_reg
+                c: idx_reg
+                imm: 0
+            })
             let before_mark = c.locals.len()
             c.push_binding(name_idx, var_reg, mutable)
             let mark = LoopMark {
@@ -2580,8 +2633,7 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
             }
             c.loop_marks.push(mark)
             compile_block(mut c, ast, body_start, body_len)?
-            let cont_pc = c.code.len().to_u32()
-            c.emit_abc(.Add, idx_reg, idx_reg, one_reg)
+            let cont_pc = loop_start
             c.emit_jmp(loop_start)
             let end_pc = c.code.len().to_u32()
             c.patch_imm(end_jump, end_pc)
@@ -2684,22 +2736,37 @@ priv fn compile_lifted_body(
     if !task.is_ref_update && cb.param_count >= 2 {
         c.push_binding(cb.param_name2_idx, 1, false)
     }
-    // Ref.update carries its hidden env in parameter 1; array callbacks and
-    // Effect.forEach carry it in parameter 2. The env is read-only in the body,
-    // so use the parameter slot directly (no alias copy that would defeat the
-    // non-escaping env proof).
-    let env_reg: u16 = if task.is_ref_update { 1 } else { 2 }
-    let ci: u64 = 0
-    while ci < task.captures.len() {
-        let spec = match task.captures.get_cloned(ci) {
-            .Some(s) => s
-            .None => CaptureSpec { name_idx: 0, mutable: false }
+    if task.is_array_callback {
+        // Array callback captures are preloaded by the VM into registers
+        // 3..3+capture_count before element 0 and preserved across reuse.
+        let ci: u64 = 0
+        while ci < task.captures.len() {
+            let spec = match task.captures.get_cloned(ci) {
+                .Some(s) => s
+                .None => CaptureSpec { name_idx: 0, mutable: false }
+            }
+            let cap_reg = c.alloc_reg()?
+            c.push_binding(spec.name_idx, cap_reg, spec.mutable)
+            ci += 1
         }
-        let cap_reg = c.alloc_reg()?
-        let idx_reg = c.load_const(Value.Int { value: ci.to_i64() })?
-        c.emit_abc(.ArrGet, cap_reg, env_reg, idx_reg)
-        c.push_binding(spec.name_idx, cap_reg, spec.mutable)
-        ci += 1
+    } else {
+        // Ref.update carries its hidden env in parameter 1; Effect.forEach
+        // carries it in parameter 2. The env is read-only in the body, so use
+        // the parameter slot directly (no alias copy that would defeat the
+        // non-escaping env proof).
+        let env_reg: u16 = if task.is_ref_update { 1 } else { 2 }
+        let ci: u64 = 0
+        while ci < task.captures.len() {
+            let spec = match task.captures.get_cloned(ci) {
+                .Some(s) => s
+                .None => CaptureSpec { name_idx: 0, mutable: false }
+            }
+            let cap_reg = c.alloc_reg()?
+            let idx_reg = c.load_const(Value.Int { value: ci.to_i64() })?
+            c.emit_abc(.ArrGet, cap_reg, env_reg, idx_reg)
+            c.push_binding(spec.name_idx, cap_reg, spec.mutable)
+            ci += 1
+        }
     }
     if cb.body_kind == CallbackBodyKind.Expr {
         let res: u16 = if cb.effect_body {
@@ -3051,16 +3118,15 @@ priv fn insert_const_prologues(
             .Some(i) => i
             .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
         }
-        let rewritten = match inst.op {
-            .Jmp | .JmpIfFalse | .JmpIfTrue | .PushHandler => {
-                let t = inst.imm.to_u64()
-                let nt = match mapped.get_cloned(t) {
-                    .Some(v) => v
-                    .None => inst.imm
-                }
-                Inst { op: inst.op, a: inst.a, b: inst.b, c: inst.c, imm: nt }
+        let rewritten = if is_jump_op(inst.op) {
+            let t = inst.imm.to_u64()
+            let nt = match mapped.get_cloned(t) {
+                .Some(v) => v
+                .None => inst.imm
             }
-            _ => inst
+            Inst { op: inst.op, a: inst.a, b: inst.b, c: inst.c, imm: nt }
+        } else {
+            inst
         }
         out.push(rewritten)
         pc2 += 1
@@ -3101,15 +3167,12 @@ priv fn peephole_program(move p: Program) -> Program {
     let pc: u64 = 0
     while pc < code_len {
         match p.code.get_cloned(pc) {
-            .Some(inst) => match inst.op {
-                .Jmp | .JmpIfFalse | .JmpIfTrue | .PushHandler => {
-                    let t = inst.imm.to_u64()
-                    if t < code_len {
-                        let tv = std.Vec.view_of_mut(mut targets)
-                        tv[t] = 1u8
-                    }
+            .Some(inst) => if is_jump_op(inst.op) {
+                let t = inst.imm.to_u64()
+                if t < code_len {
+                    let tv = std.Vec.view_of_mut(mut targets)
+                    tv[t] = 1u8
                 }
-                _ => {}
             },
             .None => {}
         }
@@ -3219,17 +3282,14 @@ priv fn peephole_program(move p: Program) -> Program {
     let ci: u64 = 0
     while ci < out.len() {
         match out.get_cloned(ci) {
-            .Some(inst) => match inst.op {
-                .Jmp | .JmpIfFalse | .JmpIfTrue | .PushHandler => {
-                    let old = inst.imm.to_u64()
-                    let new_t = match map.get_cloned(old) {
-                        .Some(v) => v
-                        .None => inst.imm
-                    }
-                    let ov = std.Vec.view_of_mut(mut out)
-                    ov[ci].imm = new_t
+            .Some(inst) => if is_jump_op(inst.op) {
+                let old = inst.imm.to_u64()
+                let new_t = match map.get_cloned(old) {
+                    .Some(v) => v
+                    .None => inst.imm
                 }
-                _ => {}
+                let ov = std.Vec.view_of_mut(mut out)
+                ov[ci].imm = new_t
             },
             .None => {}
         }
@@ -3278,6 +3338,7 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
             reg_count: c.max_reg
             param_count: 0
             max_handler_depth: c.max_handler_depth
+            capture_count: 0
         }
         let fview = std.Vec.view_of_mut(mut c.functions)
         fview[0] = root_meta
@@ -3294,6 +3355,7 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
                 param_count: 1
                 is_effect: false
                 is_ref_update: false
+                is_array_callback: false
             }
         }
         let entry_pc = c.code.len().to_u32()
@@ -3313,11 +3375,17 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
         compile_lifted_body(mut c, ast, task)?
         c.flush_const_prologue(entry_pc)
         {
+            let capture_count: u16 = if task.is_array_callback {
+                task.captures.len().to_u16()
+            } else {
+                0u16
+            }
             let meta = FuncMeta {
                 entry_pc
                 reg_count: c.max_reg
                 param_count: task.param_count
                 max_handler_depth: c.max_handler_depth
+                capture_count
             }
             let fview = std.Vec.view_of_mut(mut c.functions)
             fview[task.fn_id.to_u64()] = meta
@@ -3651,7 +3719,7 @@ test "const_prologue caps hoisted constants at 32 and falls back" {
     }
 }
 
-test "compile_lifted_body loads captures directly without Move" {
+test "array callback captures are preloaded via FuncMeta.capture_count" {
     let src = r#"import { Effect } from "effect"
 Effect.gen(function* () {
     const xs = [1, 2, 3, 4]
@@ -3660,28 +3728,32 @@ Effect.gen(function* () {
 })"#
     match compile_m1_source(src, [], []) {
         .Ok(p) => {
-            let saw_capture_get = false
-            let i: u64 = 0
+            assert p.functions.len() == 2
+            assert p.functions[1].capture_count == 1
+            let cb_start = p.functions[1].entry_pc.to_u64()
+            let i = cb_start
             while i < p.code.len() {
                 let inst = match p.code.get_cloned(i) {
                     .Some(x) => x
                     .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
                 }
-                if inst.op == .ArrGet && inst.b == 2 {
-                    saw_capture_get = true
-                    if i + 1 < p.code.len() {
-                        let next = match p.code.get_cloned(i + 1) {
-                            .Some(x) => x
-                            .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
-                        }
-                        if next.op == .Move && next.b == inst.a {
-                            assert false
-                        }
-                    }
-                }
+                assert inst.op != .ArrGet
                 i += 1
             }
-            assert saw_capture_get
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    match vm.array_get(idx, 0) {
+                        .Some(.Int { value: n }) => assert n == 4
+                        _ => assert false
+                    }
+                    match vm.array_get(idx, 3) {
+                        .Some(.Int { value: n }) => assert n == 7
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
         }
         .Err(_) => assert false
     }
