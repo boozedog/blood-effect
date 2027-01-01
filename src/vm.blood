@@ -1615,11 +1615,10 @@ pub fn Vm.array_set_checked(mut vm: Vm, idx: u32, pos: u64, value: Value) -> Res
 /// allocation. Provably non-escaping callbacks only read captured values from
 /// the env and never expose its handle to user code, so if no later array was
 /// allocated the env span can be truncated away. ArrFind allocates no result
-/// array and therefore reclaims normally; ArrMap/ArrFilter allocate their
-/// result array after the env, so the top-of-arena check keeps them intact
-/// (the env is not top-of-arena) and only the env-reuse static flag is set.
-/// Charged arena capacity is intentionally retained as a high-water mark, so
-/// a later reuse at the same depth does not double-charge `memory_bytes`.
+/// array and therefore reclaims normally; ArrMap/ArrFilter use
+/// `reclaim_ref_env_result` to move their result down over the env. Charged
+/// arena capacity is intentionally retained as a high-water mark, so a later
+/// reuse at the same depth does not double-charge `memory_bytes`.
 priv fn reclaim_ref_env(mut vm: Vm, env_idx: u32) {
     if env_idx == std.u32.MAX {
         return
@@ -1639,6 +1638,83 @@ priv fn reclaim_ref_env(mut vm: Vm, env_idx: u32) {
     }
     vm.arrays.elems.truncate(off)
     vm.arrays.spans.truncate(idx)
+}
+
+/// Finishes an ArrMap/ArrFilter result whose allocation sits directly above
+/// the dead capture env at the top of the array arena. The result elements
+/// are copied down over the env's element range, the env span is rewritten as
+/// the result span, and the result span is popped. Returns the handle the
+/// caller should receive (`env_idx` on compaction, `result_idx` otherwise).
+/// Both allocations are fresh and internal until this point, so neither
+/// handle is observable elsewhere when the static reuse proof holds.
+priv fn reclaim_ref_env_result(mut vm: Vm, env_idx: u32, result_idx: u32) -> u32 {
+    if env_idx == std.u32.MAX || result_idx == std.u32.MAX {
+        return result_idx
+    }
+    let env_i = env_idx.to_u64()
+    let res_i = result_idx.to_u64()
+    if res_i != env_i + 1u64 || res_i + 1u64 != vm.arrays.spans.len() {
+        return result_idx
+    }
+    let env_sp = match vm.arrays.spans.get_cloned(env_i) {
+        .Some(s) => s
+        .None => return result_idx
+    }
+    let res_sp = match vm.arrays.spans.get_cloned(res_i) {
+        .Some(s) => s
+        .None => return result_idx
+    }
+    let env_off = env_sp.off.to_u64()
+    let env_end = env_off + env_sp.len.to_u64()
+    let res_off = res_sp.off.to_u64()
+    let res_len = res_sp.len.to_u64()
+    let res_end = res_off + res_len
+    if env_end != res_off || res_end != vm.arrays.elems.len() {
+        return result_idx
+    }
+    // Forward copy is safe: env_end == res_off implies env_off <= res_off.
+    if env_off < res_off {
+        let i: u64 = 0
+        while i < res_len {
+            let v = match vm.arrays.elems.get_cloned(res_off + i) {
+                .Some(v) => v
+                .None => Value.Unit
+            }
+            let view = std.Vec.view_of_mut(mut vm.arrays.elems)
+            view[env_off + i] = v
+            i += 1
+        }
+    }
+    let sview = std.Vec.view_of_mut(mut vm.arrays.spans)
+    sview[env_i].off = env_sp.off
+    sview[env_i].len = res_sp.len
+    vm.arrays.spans.truncate(env_i + 1u64)
+    vm.arrays.elems.truncate(env_off + res_len)
+    env_idx
+}
+
+/// Failure/limit unwind for an in-progress ArrMap/ArrFilter: drops the
+/// abandoned result array if it is still top-of-arena, then reclaims the dead
+/// capture env. Env-only callers (ArrFind/Ref.update) pass `result_idx` as
+/// `std.u32.MAX` or call `reclaim_ref_env` directly.
+priv fn reclaim_ref_env_with_result(mut vm: Vm, env_idx: u32, result_idx: u32) {
+    if result_idx != std.u32.MAX {
+        let res_i = result_idx.to_u64()
+        if res_i + 1u64 == vm.arrays.spans.len() {
+            match vm.arrays.spans.get_cloned(res_i) {
+                .Some(sp) => {
+                    let off = sp.off.to_u64()
+                    let end = off + sp.len.to_u64()
+                    if end == vm.arrays.elems.len() {
+                        vm.arrays.elems.truncate(off)
+                        vm.arrays.spans.truncate(res_i)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    reclaim_ref_env(mut vm, env_idx)
 }
 
 pub fn Vm.object_new(mut vm: Vm) -> Result<u32, LimitKind> {
@@ -3197,7 +3273,10 @@ priv fn dispatch_failure(mut vm: Vm, payload: Value) -> Option<u32> {
                     }
                 }
                 if st.frame_depth.to_u64() > target_depth {
-                    reclaim_ref_env(mut vm, st.env_idx)
+                    match st.kind {
+                        .Map | .Filter => reclaim_ref_env_with_result(mut vm, st.env_idx, st.result_idx)
+                        _ => reclaim_ref_env(mut vm, st.env_idx)
+                    }
                     vm.array_ops.truncate(n - 1)
                 } else {
                     clean_ops = false
@@ -6288,7 +6367,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                                         vm.frames.truncate(depth - 1)
                                         vm.frame_base = callee_frame.base
                                         vm.array_ops.truncate(nops - 1)
-                                        reclaim_ref_env(mut vm, state.env_idx)
+                                        reclaim_ref_env_with_result(mut vm, state.env_idx, state.result_idx)
                                         return limit_status_at(mut vm, kind, pc)
                                     }
                                 }
@@ -6322,7 +6401,14 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         vm.frames.truncate(depth - 1)
                         vm.frame_base = callee_frame.base
                         vm.array_ops.truncate(nops - 1)
-                        reclaim_ref_env(mut vm, state.env_idx)
+                        match state.kind {
+                            .Map | .Filter => {
+                                let idx = reclaim_ref_env_result(mut vm, state.env_idx, state.result_idx)
+                                mut_result = Value.Array { idx }
+                            }
+                            .Find => reclaim_ref_env(mut vm, state.env_idx)
+                            .ForEach => {}
+                        }
                         write_reg(mut vm, callee_frame.base, state.ret_dst, mut_result)
                         vm.pc = state.ret_pc
                         continue(state.ret_pc)
@@ -6395,7 +6481,11 @@ priv fn run(mut vm: Vm) -> VmStatus {
                                 }
                                 .Err(failure) => {
                                     vm.array_ops.truncate(nops - 1)
-                                    reclaim_ref_env(mut vm, state.env_idx)
+                                    match state.kind {
+                                        .Map | .Filter => reclaim_ref_env_with_result(mut vm, state.env_idx, state.result_idx)
+                                        .Find => reclaim_ref_env(mut vm, state.env_idx)
+                                        .ForEach => {}
+                                    }
                                     match route_op_fail(mut vm, failure) {
                                         .Handler { target } => continue(target),
                                         .Failed { error } => {
@@ -6950,7 +7040,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     .Find
                 }
                 let result_idx: u32 = if kind == .Find {
-                    0
+                    std.u32.MAX
                 } else if kind == .Map {
                     match vm.array_alloc(arr_len) {
                         .Ok(i) => i
@@ -6968,11 +7058,12 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 }
                 if arr_len == 0 {
                     let result = if kind == .Find {
+                        reclaim_ref_env(mut vm, env_idx)
                         Value.Unit
                     } else {
-                        Value.Array { idx: result_idx }
+                        let idx = reclaim_ref_env_result(mut vm, env_idx, result_idx)
+                        Value.Array { idx }
                     }
-                    reclaim_ref_env(mut vm, env_idx)
                     write_reg(mut vm, base, inst.a, result)
                     continue(pc + 1)
                 }
@@ -6991,8 +7082,13 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 }
                 match push_array_op_charged(mut vm, state) {
                     .Ok(_) => {}
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
+                    .Err(lim) => {
+                        if kind == .Find {
+                            reclaim_ref_env(mut vm, env_idx)
+                        } else {
+                            reclaim_ref_env_with_result(mut vm, env_idx, result_idx)
+                        }
+                        return limit_status_at(mut vm, lim, pc)
                     }
                 }
                 let first_item = match vm.array_get(arr_idx, 0) {
@@ -7013,7 +7109,11 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         if nops > 0 {
                             vm.array_ops.truncate(nops - 1)
                         }
-                        reclaim_ref_env(mut vm, env_idx)
+                        if kind == .Find {
+                            reclaim_ref_env(mut vm, env_idx)
+                        } else {
+                            reclaim_ref_env_with_result(mut vm, env_idx, result_idx)
+                        }
                         match route_failure_outcome(mut vm, failure, pc) {
                             .Continue { target } => continue(target),
                             .Stop { status } => return status,
