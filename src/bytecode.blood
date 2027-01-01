@@ -86,6 +86,14 @@ pub enum Op {
     ScheduleNext
     SchemaDecode
     Halt
+    /// Fused `Move; LdConst` (a=move dst, b=move src, c=const dst, imm=const idx).
+    MoveLdConst
+    /// Fused `LdConst; Move` (a=const dst, b=move dst, c=move src, imm=const idx).
+    LdConstMove
+    /// Fused `Move; Move` (a=dst1, b=src1, c=dst2, imm=src2).
+    MoveMove
+    /// Fused same-array `ArrPush; ArrPush` (a=array, b=first value, c=second value).
+    ArrPush2
 }
 
 /// One flat instruction. `a`, `b`, `c` are frame-relative register indices;
@@ -522,6 +530,21 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                     }
                 }
                 .Halt => {}
+                .MoveLdConst | .LdConstMove => {
+                    if !a_ok || !b_ok || !c_ok || !imm_const {
+                        return .Err(invalid_program("fused move/const instruction operand out of bounds"))
+                    }
+                }
+                .MoveMove => {
+                    if !a_ok || !b_ok || !c_ok || inst.imm.to_u64() >= f.reg_count.to_u64() {
+                        return .Err(invalid_program("fused move instruction operand out of bounds"))
+                    }
+                }
+                .ArrPush2 => {
+                    if !a_ok || !b_ok || !c_ok {
+                        return .Err(invalid_program("fused array push instruction operand out of bounds"))
+                    }
+                }
             }
             pc += 1
         }
@@ -640,7 +663,8 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
 
 test "value and instruction sizes stay within the 16-byte budget" {
     assert std.mem.size_of<Value>() <= 16
-    assert std.mem.size_of<Inst>() <= 16
+    assert std.mem.size_of<Inst>() == 12
+    assert std.mem.size_of<FuncMeta>() == 12
     assert std.mem.size_of<Op>() <= 1
 }
 

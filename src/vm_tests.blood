@@ -476,6 +476,49 @@ Effect.gen(function* () {
     }
 }
 
+test "fused superinstructions charge exact multi-op fuel" {
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .MoveLdConst, a: 0, b: 1, c: 2, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 2, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 3, param_count: 0, max_handler_depth: 0 })
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 7 })
+    let p = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code: code
+    }
+
+    let d3 = Limits.default_limits()
+    d3.fuel = 3
+    let vm3 = Vm.new(p)
+    match vm3.step(d3) {
+        .Done { value: .Int { value: n }, .. } => assert n == 7
+        _ => assert false
+    }
+
+    let d2 = Limits.default_limits()
+    d2.fuel = 2
+    let vm2 = Vm.new(p)
+    match vm2.step(d2) {
+        .LimitExceeded { limit: .Fuel, .. } => assert vm2.pc == 1
+        _ => assert false
+    }
+
+    let d1 = Limits.default_limits()
+    d1.fuel = 1
+    let vm1 = Vm.new(p)
+    match vm1.step(d1) {
+        .LimitExceeded { limit: .Fuel, .. } => assert vm1.pc == 0
+        _ => assert false
+    }
+}
+
 test "fuel and tool call limits terminate cleanly and persist across resume" {
     let ok = "import { Effect } from \"effect\"\nEffect.succeed(1)"
     let d = Limits.default_limits()
@@ -6340,6 +6383,197 @@ priv fn run_crafted_schema_descriptor(desc: str, input: str) -> Result<(), str> 
     }
 }
 
+priv fn schema_capacity_program(use_decode: bool) -> Program {
+    let desc = r#"{"type":"object","fields":{"k":{"type":"string","optional":false}}}"#
+    let input = r#"{"k":"v"}"#
+    let spans: Vec<StrSpan> = Vec.new()
+    spans.push(StrSpan { off: 0, len: input.len().to_u32() })
+    spans.push(StrSpan { off: input.len().to_u32(), len: desc.len().to_u32() })
+    let bytes: Vec<u8> = Vec.new()
+    std.Vec.push_str(mut bytes, input)
+    std.Vec.push_str(mut bytes, desc)
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Str { idx: 0 })
+    pool.push(Value.Str { idx: 1 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    if use_decode {
+        code.push(Inst { op: .SchemaDecode, a: 1, b: 0, c: 0, imm: 1 })
+    } else {
+        code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    }
+    code.push(Inst { op: .Succeed, a: 1, b: 0, c: 0, imm: 0 })
+    Program {
+        const_pool: pool
+        strings: bytes
+        string_spans: spans
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+priv fn schema_two_field_capacity_program(use_decode: bool) -> Program {
+    let desc = r#"{"type":"object","fields":{"a":{"type":"string","optional":false},"b":{"type":"string","optional":false}}}"#
+    let input = r#"{"a":"x","b":"y"}"#
+    let spans: Vec<StrSpan> = Vec.new()
+    spans.push(StrSpan { off: 0, len: input.len().to_u32() })
+    spans.push(StrSpan { off: input.len().to_u32(), len: desc.len().to_u32() })
+    let bytes: Vec<u8> = Vec.new()
+    std.Vec.push_str(mut bytes, input)
+    std.Vec.push_str(mut bytes, desc)
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Str { idx: 0 })
+    pool.push(Value.Str { idx: 1 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    if use_decode {
+        code.push(Inst { op: .SchemaDecode, a: 1, b: 0, c: 0, imm: 1 })
+    } else {
+        code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    }
+    code.push(Inst { op: .Succeed, a: 1, b: 0, c: 0, imm: 0 })
+    Program {
+        const_pool: pool
+        strings: bytes
+        string_spans: spans
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+priv fn prepare_schema_capacity_vm(p: Program, objects: u64, strings: u64) -> Vm {
+    let vm = Vm.new(p)
+    let oi: u64 = 0
+    while oi < objects {
+        match vm.object_new() {
+            .Ok(idx) => {
+                match vm.object_set_checked(idx, 0u32, Value.Int { value: 0 }) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+        oi += 1
+    }
+    let si: u64 = 0
+    while si < strings {
+        match vm.intern_str("x") {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        si += 1
+    }
+    vm
+}
+
+test "M3 Schema.decode charges real arena capacity growth and rolls back failures" {
+    // Prewarmed arenas have spare span/entry/string capacity, so the actual
+    // decode growth cost is zero; the old flat estimate would have charged 46
+    // extra bytes and rejected this exact limit.
+    let control = prepare_schema_capacity_vm(schema_capacity_program(false), 7, 3)
+    match control.step(Limits.default_limits()) {
+        .Done { .. } => {}
+        _ => assert false
+    }
+    let exact = control.memory_bytes
+    let decode_vm = prepare_schema_capacity_vm(schema_capacity_program(true), 7, 3)
+    let d = Limits.default_limits()
+    d.max_memory_bytes = exact
+    match decode_vm.step(d) {
+        .Done { value: .Object { idx }, .. } => {
+            assert decode_vm.memory_bytes == exact
+            assert decode_vm.object_len(idx) == .Some(1)
+            match obj_field(decode_vm, idx, "k") {
+                .Some(.Str { idx: sidx }) => assert decode_vm.get_str(sidx) == .Some("v")
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    // Mid-decode failure after real growth: with 4 prewarmed objects, the
+    // decode grows object spans, string bytes/spans, and object entries before
+    // failing on the second field's key.
+    let control2 = prepare_schema_capacity_vm(schema_two_field_capacity_program(false), 4, 0)
+    match control2.step(Limits.default_limits()) {
+        .Done { .. } => {}
+        _ => assert false
+    }
+    let base = control2.memory_bytes
+    let probe = prepare_schema_capacity_vm(schema_two_field_capacity_program(true), 4, 0)
+    let probe_before = probe.memory_bytes
+    let probe_obj = match probe.object_new() {
+        .Ok(v) => v
+        .Err(_) => std.u32.MAX
+    }
+    let probe_key = match probe.intern_str("a") {
+        .Ok(v) => v
+        .Err(_) => std.u32.MAX
+    }
+    match probe.intern_str("x") {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match probe.object_set_checked(probe_obj, probe_key, Value.Unit) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let delta = probe.memory_bytes - probe_before
+    assert delta > 0u64
+    let fail_vm = prepare_schema_capacity_vm(schema_two_field_capacity_program(true), 4, 0)
+    let before_obj_spans = fail_vm.objects.spans.len()
+    let before_obj_entries = fail_vm.objects.entries.len()
+    let before_str_spans = fail_vm.strings.spans.len()
+    let before_str_bytes = fail_vm.strings.bytes.len()
+    let tight = Limits.default_limits()
+    tight.max_memory_bytes = base + delta
+    match fail_vm.step(tight) {
+        .LimitExceeded { limit: .Memory, .. } => {}
+        _ => assert false
+    }
+    assert fail_vm.memory_bytes <= tight.max_memory_bytes
+    assert fail_vm.objects.spans.len() == before_obj_spans
+    assert fail_vm.objects.entries.len() == before_obj_entries
+    assert fail_vm.strings.spans.len() == before_str_spans
+    assert fail_vm.strings.bytes.len() == before_str_bytes
+    // The failed build actually grew all four arenas; the tracked high-water
+    // caps stay above the rolled-back lengths.
+    assert fail_vm.strings_bytes_cap.to_u64() > fail_vm.strings.bytes.len()
+    assert fail_vm.strings_spans_cap.to_u64() > fail_vm.strings.spans.len()
+    assert fail_vm.objects_entries_cap.to_u64() > fail_vm.objects.entries.len()
+    assert fail_vm.objects_spans_cap.to_u64() > fail_vm.objects.spans.len()
+    let charged = fail_vm.memory_bytes
+    // Repeating the same allocations inside the retained capacity charges 0.
+    let again_obj = match fail_vm.object_new() {
+        .Ok(v) => v
+        .Err(_) => std.u32.MAX
+    }
+    assert fail_vm.memory_bytes == charged
+    let again_key = match fail_vm.intern_str("a") {
+        .Ok(v) => v
+        .Err(_) => std.u32.MAX
+    }
+    assert fail_vm.memory_bytes == charged
+    match fail_vm.intern_str("x") {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    assert fail_vm.memory_bytes == charged
+    match fail_vm.object_set_checked(again_obj, again_key, Value.Unit) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    assert fail_vm.memory_bytes == charged
+}
+
 test "M3 Schema.decode primitives optional and inline struct" {
     let src = r#"import { Effect, Schema } from "effect"
 Effect.gen(function* () {
@@ -7177,6 +7411,328 @@ priv fn run_hot_dispatch_zero_alloc(mut vm: Vm) -> bool {
     match run(mut vm) {
         .Done { value: .Int { value: n }, .. } => n == 69 && vm.handlers.is_empty()
         _ => false
+    }
+}
+
+priv fn cap_invariant_vm() -> Vm {
+    let vm = Vm.new(schema_capacity_program(false))
+    std.Vec.reserve(mut vm.frames, 4)
+    vm.frames_cap = 4
+    vm.frames.push(Frame {
+        fn_id: 0
+        ret_pc: 0
+        ret_dst: 0
+        base: 0
+        reg_count: 0
+        handler_base: 0
+        sync_cb: false
+        ref_update: false
+    })
+    std.Vec.reserve(mut vm.handlers, 4)
+    vm.handlers_cap = 4
+    vm.handlers.push(HandlerEntry { handler_pc: 0, frame_depth: 0, handler_depth: 0 })
+    std.Vec.reserve(mut vm.array_ops, 4)
+    vm.array_ops_cap = 4
+    vm.array_ops.push(ArrayOpState {
+        kind: .Map
+        arr_idx: 0
+        arr_len: 0
+        next_index: 0
+        result_idx: 0
+        env: Value.Unit
+        fn_id: 0
+        found_val: Value.Unit
+        frame_depth: 0
+        ret_pc: 0
+        ret_dst: 0
+    })
+    std.Vec.reserve(mut vm.ref_updates, 4)
+    vm.ref_updates_cap = 4
+    vm.ref_updates.push(RefUpdateState { ref_idx: 0, frame_depth: 0, env_idx: 0 })
+    vm
+}
+
+test "discard_active_state and interrupt_fiber retain cleared stack capacities" {
+    let vm = cap_invariant_vm()
+    discard_active_state(mut vm)
+    assert vm.frames.len() == 0 && vm.frames_cap == 4
+    assert vm.handlers.len() == 0 && vm.handlers_cap == 4
+    assert vm.array_ops.len() == 0 && vm.array_ops_cap == 4
+    assert vm.ref_updates.len() == 0 && vm.ref_updates_cap == 4
+    match vec_growth_plan(vm.frames_cap.to_u64(), 1u64, mem_size_of_frame(), 1u64) {
+        .Ok(p) => assert p.cost == 0
+        .Err(_) => assert false
+    }
+    match vec_growth_plan(vm.handlers_cap.to_u64(), 1u64, mem_size_of_handler_entry(), 2u64) {
+        .Ok(p) => assert p.cost == 0
+        .Err(_) => assert false
+    }
+    match vec_growth_plan(vm.array_ops_cap.to_u64(), 1u64, mem_size_of_array_op(), 1u64) {
+        .Ok(p) => assert p.cost == 0
+        .Err(_) => assert false
+    }
+    match vec_growth_plan(vm.ref_updates_cap.to_u64(), 1u64, mem_size_of_ref_update(), 1u64) {
+        .Ok(p) => assert p.cost == 0
+        .Err(_) => assert false
+    }
+
+    let vm2 = cap_invariant_vm()
+    vm2.fibers.push(Fiber {
+        state: .Runnable
+        fn_id: 0
+        parent: std.u32.MAX
+        children: Vec.new()
+        regs: Vec.new()
+        frames: Vec.new()
+        handlers: Vec.new()
+        array_ops: Vec.new()
+        pending_error: .None
+        frame_base: 0
+        pc: 0
+        pending_call_id: 0
+        pending_dst: 0
+        pending_tool_id: 0
+        pending_args: Value.Unit
+        await_group: std.u32.MAX
+        owner_group: std.u32.MAX
+        job_index: 0
+        result: Value.Unit
+        error_pending: false
+        interrupted: false
+        resume_failure: .None
+        wake_at: 0
+        wait_kind: .None
+        waiting_on: std.u32.MAX
+        waiting_dst: 0
+        race_gid: std.u32.MAX
+        timeout_deadline: 0
+        timeout_has_deadline: false
+        joiners: Vec.new()
+        ref_updates: Vec.new()
+        frames_cap: 0
+        handlers_cap: 0
+        array_ops_cap: 0
+        ref_updates_cap: 0
+    })
+    {
+        let fview = std.Vec.view_of_mut(mut vm2.fibers)
+        std.Vec.reserve(mut fview[0].frames, 2)
+        fview[0].frames_cap = 2
+        fview[0].frames.push(Frame {
+            fn_id: 0
+            ret_pc: 0
+            ret_dst: 0
+            base: 0
+            reg_count: 0
+            handler_base: 0
+            sync_cb: false
+            ref_update: false
+        })
+        std.Vec.reserve(mut fview[0].handlers, 2)
+        fview[0].handlers_cap = 2
+        fview[0].handlers.push(HandlerEntry { handler_pc: 0, frame_depth: 0, handler_depth: 0 })
+        std.Vec.reserve(mut fview[0].array_ops, 2)
+        fview[0].array_ops_cap = 2
+        fview[0].array_ops.push(ArrayOpState {
+            kind: .Map
+            arr_idx: 0
+            arr_len: 0
+            next_index: 0
+            result_idx: 0
+            env: Value.Unit
+            fn_id: 0
+            found_val: Value.Unit
+            frame_depth: 0
+            ret_pc: 0
+            ret_dst: 0
+        })
+        std.Vec.reserve(mut fview[0].ref_updates, 2)
+        fview[0].ref_updates_cap = 2
+        fview[0].ref_updates.push(RefUpdateState { ref_idx: 0, frame_depth: 0, env_idx: 0 })
+    }
+    vm2.active_fiber = 0u32
+    match interrupt_fiber(mut vm2, 0u32) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    assert vm2.frames.len() == 0 && vm2.frames_cap == 4
+    assert vm2.handlers.len() == 0 && vm2.handlers_cap == 4
+    assert vm2.array_ops.len() == 0 && vm2.array_ops_cap == 4
+    assert vm2.ref_updates.len() == 0 && vm2.ref_updates_cap == 4
+    let fview = std.Vec.view_of(vm2.fibers)
+    assert fview[0].state == FiberState.Interrupted
+    assert fview[0].frames.len() == 0 && fview[0].frames_cap == 2
+    assert fview[0].handlers.len() == 0 && fview[0].handlers_cap == 2
+    assert fview[0].array_ops.len() == 0 && fview[0].array_ops_cap == 2
+    assert fview[0].ref_updates.len() == 0 && fview[0].ref_updates_cap == 2
+}
+
+priv fn ref_env_range_probe(op: Op, base: u16, count: u16, env_reg: u16) -> u8 {
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .ArrNew, a: env_reg, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: env_reg, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op, a: 0, b: base, c: count, imm: 1 })
+    code.push(Inst { op: .RefUpdate, a: 1, b: 2, c: env_reg, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let cb_pc = code.len().to_u32()
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 64, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: cb_pc, reg_count: 2, param_count: 2, max_handler_depth: 0 })
+    let prog = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(prog)
+    match vm.ref_env_reuse.get_cloned(3u64) {
+        .Some(v) => v
+        .None => 9u8
+    }
+}
+
+priv fn check_ref_env_range_op(op: Op) {
+    assert ref_env_range_probe(op, 6u16, 3u16, 5u16) == 1u8
+    assert ref_env_range_probe(op, 6u16, 3u16, 6u16) == 0u8
+    assert ref_env_range_probe(op, 6u16, 3u16, 8u16) == 0u8
+    assert ref_env_range_probe(op, 6u16, 3u16, 9u16) == 1u8
+    assert ref_env_range_probe(op, 20u16, 0u16, 19u16) == 1u8
+    assert ref_env_range_probe(op, 20u16, 0u16, 20u16) == 1u8
+    assert ref_env_range_probe(op, 20u16, 0u16, 21u16) == 1u8
+}
+
+test "Ref.update reuse range mention boundaries for CallFn CallSvc and ArrSlice" {
+    check_ref_env_range_op(.CallFn)
+    check_ref_env_range_op(.CallSvc)
+    check_ref_env_range_op(.ArrSlice)
+}
+
+priv fn ref_env_jump_probe(op: Op, target: u32) -> u8 {
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .ArrNew, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op, a: 0, b: 0, c: 0, imm: target })
+    code.push(Inst { op: .RefUpdate, a: 1, b: 2, c: 4, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let cb_pc = code.len().to_u32()
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 8, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: cb_pc, reg_count: 2, param_count: 2, max_handler_depth: 0 })
+    let prog = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(prog)
+    match vm.ref_env_reuse.get_cloned(3u64) {
+        .Some(v) => v
+        .None => 9u8
+    }
+}
+
+priv fn check_ref_env_jump_op(op: Op) {
+    // arr_new_pc=0, site=3: target == arr_new_pc and site+1 are allowed;
+    // target == site is inside (arr_new_pc, site].
+    assert ref_env_jump_probe(op, 0u32) == 1u8
+    assert ref_env_jump_probe(op, 3u32) == 0u8
+    assert ref_env_jump_probe(op, 4u32) == 1u8
+}
+
+test "Ref.update reuse jump target boundaries" {
+    check_ref_env_jump_op(.Jmp)
+    check_ref_env_jump_op(.JmpIfFalse)
+    check_ref_env_jump_op(.JmpIfTrue)
+    check_ref_env_jump_op(.PushHandler)
+}
+
+test "Ref.update reuse handles unsorted duplicate functions and OOB fn ids" {
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .ArrNew, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefUpdate, a: 1, b: 2, c: 4, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    // Callback is function 0 at a later PC; root is function 1 at PC 0, with a
+    // duplicate callback entry after it.
+    funcs.push(FuncMeta { entry_pc: 4, reg_count: 2, param_count: 2, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 8, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 4, reg_count: 2, param_count: 2, max_handler_depth: 0 })
+    let prog = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(prog)
+    assert vm.ref_env_reuse.get_cloned(2u64) == .Some(1u8)
+
+    let oob_code: Vec<Inst> = Vec.new()
+    oob_code.push(Inst { op: .ArrNew, a: 4, b: 0, c: 0, imm: 0 })
+    oob_code.push(Inst { op: .ArrPush, a: 4, b: 0, c: 0, imm: 0 })
+    oob_code.push(Inst { op: .RefUpdate, a: 1, b: 2, c: 4, imm: 99 })
+    oob_code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let oob_funcs: Vec<FuncMeta> = Vec.new()
+    oob_funcs.push(FuncMeta { entry_pc: 0, reg_count: 8, param_count: 0, max_handler_depth: 0 })
+    let oob_prog = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: oob_funcs
+        code: oob_code
+    }
+    let oob_vm = Vm.new(oob_prog)
+    assert oob_vm.ref_env_reuse.get_cloned(2u64) == .Some(0u8)
+}
+
+test "Ref.update reuse analysis handles many call sites in one function" {
+    let n: u64 = 1200
+    let code: Vec<Inst> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        let env_reg = (i + 3u64).to_u16()
+        code.push(Inst { op: .ArrNew, a: env_reg, b: 0, c: 0, imm: 0 })
+        code.push(Inst { op: .ArrPush, a: env_reg, b: 0, c: 0, imm: 0 })
+        code.push(Inst { op: .RefUpdate, a: 1, b: 2, c: env_reg, imm: 1 })
+        i += 1
+    }
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let cb_pc = code.len().to_u32()
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: (n + 3u64).to_u16(), param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: cb_pc, reg_count: 2, param_count: 2, max_handler_depth: 0 })
+    let prog = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(prog)
+    let j: u64 = 0
+    while j < n {
+        let site = j * 3u64 + 2u64
+        assert vm.ref_env_reuse.get_cloned(site) == .Some(1u8)
+        assert vm.ref_env_reuse.get_cloned(j * 3u64) == .Some(0u8)
+        assert vm.ref_env_reuse.get_cloned(j * 3u64 + 1u64) == .Some(0u8)
+        j += 1
     }
 }
 

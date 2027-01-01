@@ -2812,6 +2812,176 @@ priv fn check_array_callback_captures(
     }
 }
 
+/// Fuses hot adjacent instruction pairs into superinstructions while preserving
+/// jump targets, handler targets, function entries, and exact multi-op fuel
+/// semantics. Any pair whose second instruction is a control-flow target is
+/// left unfused.
+priv fn peephole_program(move p: Program) -> Program {
+    let code_len = p.code.len()
+    if code_len < 2 {
+        return p
+    }
+    let targets: Vec<u8> = Vec.with_capacity(code_len)
+    let ti: u64 = 0
+    while ti < code_len {
+        targets.push(0u8)
+        ti += 1
+    }
+    let fi: u64 = 0
+    while fi < p.functions.len() {
+        match p.functions.get_cloned(fi) {
+            .Some(f) => {
+                let ep = f.entry_pc.to_u64()
+                if ep < code_len {
+                    let tv = std.Vec.view_of_mut(mut targets)
+                    tv[ep] = 1u8
+                }
+            }
+            .None => {}
+        }
+        fi += 1
+    }
+    let pc: u64 = 0
+    while pc < code_len {
+        match p.code.get_cloned(pc) {
+            .Some(inst) => match inst.op {
+                .Jmp | .JmpIfFalse | .JmpIfTrue | .PushHandler => {
+                    let t = inst.imm.to_u64()
+                    if t < code_len {
+                        let tv = std.Vec.view_of_mut(mut targets)
+                        tv[t] = 1u8
+                    }
+                }
+                _ => {}
+            },
+            .None => {}
+        }
+        pc += 1
+    }
+    let map: Vec<u32> = Vec.with_capacity(code_len)
+    let mi: u64 = 0
+    while mi < code_len {
+        map.push(0u32)
+        mi += 1
+    }
+    let out: Vec<Inst> = Vec.with_capacity(code_len)
+    let cur: u64 = 0
+    while cur < code_len {
+        let first = match p.code.get_cloned(cur) {
+            .Some(i) => i
+            .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
+        }
+        let out_pc = out.len().to_u32()
+        {
+            let mv = std.Vec.view_of_mut(mut map)
+            mv[cur] = out_pc
+        }
+        let next_is_target = match targets.get_cloned(cur + 1) {
+            .Some(t) => t != 0u8
+            .None => true
+        }
+        let mut_fused = false
+        if cur + 1 < code_len && !next_is_target {
+            let second = match p.code.get_cloned(cur + 1) {
+                .Some(i) => i
+                .None => first
+            }
+            match (first.op, second.op) {
+                (.Move, .LdConst) => {
+                    out.push(Inst {
+                        op: .MoveLdConst
+                        a: first.a
+                        b: first.b
+                        c: second.a
+                        imm: second.imm
+                    })
+                    mut_fused = true
+                }
+                (.LdConst, .Move) => {
+                    out.push(Inst {
+                        op: .LdConstMove
+                        a: first.a
+                        b: second.a
+                        c: second.b
+                        imm: first.imm
+                    })
+                    mut_fused = true
+                }
+                (.Move, .Move) => {
+                    out.push(Inst {
+                        op: .MoveMove
+                        a: first.a
+                        b: first.b
+                        c: second.a
+                        imm: second.b.to_u32()
+                    })
+                    mut_fused = true
+                }
+                (.ArrPush, .ArrPush) => {
+                    if first.a == second.a {
+                        out.push(Inst {
+                            op: .ArrPush2
+                            a: first.a
+                            b: first.b
+                            c: second.b
+                            imm: 0
+                        })
+                        mut_fused = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        if mut_fused {
+            {
+                let mv = std.Vec.view_of_mut(mut map)
+                mv[cur + 1] = out_pc
+            }
+            cur += 2
+        } else {
+            out.push(first)
+            cur += 1
+        }
+    }
+    let fni: u64 = 0
+    while fni < p.functions.len() {
+        match p.functions.get_cloned(fni) {
+            .Some(f) => {
+                let old = f.entry_pc.to_u64()
+                let new_ep = match map.get_cloned(old) {
+                    .Some(v) => v
+                    .None => f.entry_pc
+                }
+                let fv = std.Vec.view_of_mut(mut p.functions)
+                fv[fni].entry_pc = new_ep
+            }
+            .None => {}
+        }
+        fni += 1
+    }
+    let ci: u64 = 0
+    while ci < out.len() {
+        match out.get_cloned(ci) {
+            .Some(inst) => match inst.op {
+                .Jmp | .JmpIfFalse | .JmpIfTrue | .PushHandler => {
+                    let old = inst.imm.to_u64()
+                    let new_t = match map.get_cloned(old) {
+                        .Some(v) => v
+                        .None => inst.imm
+                    }
+                    let ov = std.Vec.view_of_mut(mut out)
+                    ov[ci].imm = new_t
+                }
+                _ => {}
+            },
+            .None => {}
+        }
+        ci += 1
+    }
+    p.code = out
+    p
+}
+
 /// Lowers a validated AST to verified register bytecode.
 pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
     let c = Compiler {
@@ -2918,8 +3088,9 @@ pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
         functions: std.mem.take(mut c.functions)
         code: std.mem.take(mut c.code)
     }
-    match verify_program(p) {
-        .Ok(_) => .Ok(p)
+    let pf = peephole_program(p)
+    match verify_program(pf) {
+        .Ok(_) => .Ok(pf)
         .Err(d) => .Err(d)
     }
 }

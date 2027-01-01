@@ -145,14 +145,14 @@ growth and before growing a fiber stack or pending tool batch. Accounting uses
 deterministic vector capacity growth so native and wasm report identical
 numbers: backing vectors start empty (or at their preallocated program length)
 and double their requested slot capacity as needed, charging only the new
-capacity increment at the element's fixed layout size (`VALUE=16`, `INST=16`,
-`FRAME=24`, `HANDLER_ENTRY=12`, `SPAN=8`, object entry = 24, ref = 16, error
-entry = 16), while fiber stacks, frames, handlers, array operations, and ref
-updates grow lazily and charge their exact struct/capacity growth. Program
-memory is `code.len()*16` + `const_pool.len()*16` + string bytes +
-`services/tools/functions` metadata; logs charge log-vector capacity growth plus
-UTF-8 bytes. Exceeding `max_memory_bytes` fails with `LimitExceeded(Memory)`;
-no partial mutation is visible. The sealed stdlib exposes no wasm32
+capacity increment at the element's fixed layout size (`VALUE=16`, `INST=12`,
+`FUNC_META=12`, `FRAME=24`, `HANDLER_ENTRY=12`, `SPAN=8`, object entry = 24,
+ref = 16, error entry = 16), while fiber stacks, frames, handlers, array
+operations, and ref updates grow lazily and charge their exact struct/capacity
+growth. Program memory is `code.len()*12` + `const_pool.len()*16` +
+`functions.len()*12` + string bytes + `services/tools` metadata; logs charge
+log-vector capacity growth plus UTF-8 bytes. Exceeding `max_memory_bytes`
+fails with `LimitExceeded(Memory)`; no partial mutation is visible. The sealed stdlib exposes no wasm32
 `memory.size` primitive, so bounds are enforced by capacity-increment
 accounting rather than a host linear-memory probe.
 
@@ -226,7 +226,7 @@ pub struct Inst {
 
 - `a`, `b`, `c` are frame-relative register indices; `imm` is an unsigned
   table index or absolute instruction PC. `Op` fits in `u8` (<256 opcodes);
-  target `size_of::<Inst>() <= 16` (assert in tests).
+  `size_of::<Inst>() == 12` and `size_of::<FuncMeta>() == 12` (assert in tests).
 - All PCs (jumps, handler PCs) are absolute indices into `Program.code`; next
   PC is `pc + 1` unless control flow changes it.
 - Registers are per-frame, untyped `Value` slots. Out-of-range register access
@@ -829,7 +829,7 @@ differences are intentional and documented.
   `@derive(Copy)`. Use `@repr(u8)` for fieldless `Op` and `@repr(C)` for
   `Inst`. Never use recursive enums for bytecode values; store all variable-size
   data in the index arenas of §2.3. Use `size_of` assertions in tests for
-  `Value <= 16` and `Inst <= 16`.
+  `Value <= 16`, `Inst == 12`, and `FuncMeta == 12`.
 - **Dispatch loop**: implement execution as a flat `loop` over `code` using
   `continue(next_pc)` for instruction transitions. Do not use recursive
   `fn` calls, tail-call assumptions, or per-instruction closures. Keep frame

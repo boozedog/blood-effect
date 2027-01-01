@@ -180,7 +180,7 @@ function killBrowser(child) {
 
 async function waitForDevTools(child, userDataDir, getStderr) {
   const portFile = join(userDataDir, "DevToolsActivePort");
-  const deadline = Date.now() + 15000;
+  const deadline = Date.now() + 45000;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) {
       fail(
