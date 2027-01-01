@@ -989,6 +989,7 @@ priv fn write_status_body(
     status: VmStatus,
     mut logs_capture: Vec<str>,
     mut budget: WireBudget,
+    handle: Option<u64>,
 ) -> Result<(), WireError> {
     match status {
         .Done { value, logs } => {
@@ -1025,7 +1026,15 @@ priv fn write_status_body(
         }
         .NeedTools { batch, logs } => {
             copy_logs(logs, mut logs_capture)
-            wire_put_str(mut out, budget, "{\"v\":1,\"status\":\"need_tools\",\"batch\":")?
+            wire_put_str(mut out, budget, "{\"v\":1,\"status\":\"need_tools\"")?
+            match handle {
+                .Some(h) => {
+                    wire_put_str(mut out, budget, ",\"handle\":")?
+                    wire_put_u64(mut out, budget, h)?
+                }
+                .None => {}
+            }
+            wire_put_str(mut out, budget, ",\"batch\":")?
             push_batch(mut out, vm, batch, mut budget)?
             push_logs(mut out, budget, logs)?
             wire_put_str(mut out, budget, "}")?
@@ -1034,11 +1043,16 @@ priv fn write_status_body(
     }
 }
 
-priv fn write_status(mut out: std.bytes.Bytes, mut vm: Vm, status: VmStatus) {
+priv fn write_status_inner(
+    mut out: std.bytes.Bytes,
+    mut vm: Vm,
+    status: VmStatus,
+    handle: Option<u64>,
+) -> bool {
     let logs_capture: Vec<str> = Vec.new()
     let budget = wire_budget_for(vm)
-    match write_status_body(mut out, vm, status, mut logs_capture, mut budget) {
-        .Ok(_) => {}
+    match write_status_body(mut out, vm, status, mut logs_capture, mut budget, handle) {
+        .Ok(_) => true,
         .Err(err) => {
             let fallback_budget = wire_budget_for(vm)
             out.clear()
@@ -1070,8 +1084,22 @@ priv fn write_status(mut out: std.bytes.Bytes, mut vm: Vm, status: VmStatus) {
                     out.push_str("}")
                 }
             }
+            false
         }
     }
+}
+
+priv fn write_status(mut out: std.bytes.Bytes, mut vm: Vm, status: VmStatus) {
+    let _ = write_status_inner(mut out, mut vm, status, .None)
+}
+
+priv fn write_status_with_handle(
+    mut out: std.bytes.Bytes,
+    mut vm: Vm,
+    status: VmStatus,
+    handle: u64,
+) -> bool {
+    write_status_inner(mut out, mut vm, status, .Some(handle))
 }
 
 priv fn write_rejected(mut out: std.bytes.Bytes, d: Diagnostic) {
@@ -1538,6 +1566,69 @@ priv fn execute_compile(mut out: std.bytes.Bytes, move req: CompileRequest) {
     }
 }
 
+priv fn execute_run_need_tools(
+    mut out: std.bytes.Bytes,
+    move vm: Vm,
+    move batch: Vec<ToolRequest>,
+    move logs: Vec<str>,
+) {
+    match std.hot.try_box_new<Vm>(move vm) {
+        .Ok(handle) => {
+            let status = VmStatus.NeedTools { batch, logs }
+            let staged = std.hot.try_with_box_mut<Vm, (Vec<u8>, bool)>(
+                handle,
+                |mut vm: Vm| -> (Vec<u8>, bool) {
+                    let buf = std.bytes.Bytes.new()
+                    let ok = write_status_with_handle(mut buf, mut vm, status, handle)
+                    (buf.into_vec(), ok)
+                },
+            )
+            match staged {
+                .Some(entry) => {
+                    let (bytes, ok) = entry
+                    if !ok {
+                        let _ = std.hot.try_box_drop<Vm>(handle)
+                    }
+                    out.push_bytes(bytes.view_of())
+                }
+                .None => {
+                    let _ = std.hot.try_box_drop<Vm>(handle)
+                    write_rejected(mut out, bad_handle_diagnostic())
+                }
+            }
+        }
+        .Err(_) => {
+            write_compile_error(
+                mut out,
+                diag(
+                    .HandleState,
+                    "cannot allocate VM handle",
+                    "drop unused program handles and retry",
+                    zero_span(),
+                ),
+            )
+        }
+    }
+}
+
+priv fn execute_run(mut out: std.bytes.Bytes, move req: CompileRequest, limits: Limits) {
+    let program = match compile_m1_source(req.source, req.services, req.tools) {
+        .Ok(p) => p
+        .Err(d) => {
+            write_compile_error(mut out, d)
+            return
+        }
+    }
+    let vm = Vm.new_verified(move program)
+    let status = vm.step(limits)
+    match status {
+        .NeedTools { batch, logs } => {
+            execute_run_need_tools(mut out, move vm, move batch, move logs)
+        }
+        other => write_status(mut out, mut vm, other)
+    }
+}
+
 priv fn execute_step(mut out: std.bytes.Bytes, req: StepRequest) {
     let handle = req.handle
     let limits = req.limits
@@ -1627,6 +1718,24 @@ priv fn handle_request(mut out: std.bytes.Bytes, request: [u8]) {
             .Ok(req) => execute_compile(mut out, move req)
             .Err(d) => write_compile_error(mut out, d)
         }
+        return
+    }
+    if op == "run" {
+        let req = match decode_compile_request(root) {
+            .Ok(req) => req
+            .Err(d) => {
+                write_compile_error(mut out, d)
+                return
+            }
+        }
+        let limits = match decode_limits(root) {
+            .Ok(l) => l
+            .Err(d) => {
+                write_rejected(mut out, d)
+                return
+            }
+        }
+        execute_run(mut out, move req, limits)
         return
     }
     if op == "step" {
@@ -3086,4 +3195,256 @@ test "resume rejects cumulative wire node and result count ceilings" {
     assert result_text.contains("\"status\":\"rejected\"")
     assert result_text.contains("\"code\":\"E_PROTOCOL\"")
     assert result_text.contains("results exceeds 256")
+}
+
+test "protocol run op returns pure terminal statuses without handles" {
+    let done_req = r#"{"v":1,"op":"run","source":"import { Effect, Console } from \"effect\"\nEffect.gen(function* () {\n    yield* Console.log(\"hi\")\n    return 41 + 1\n})","registry":{"services":["Console.log"],"tools":[]}}"#
+    let done_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(done_req)).view_of())
+    assert done_resp.contains("\"v\":1,\"status\":\"done\"")
+    assert done_resp.contains("\"value\":42")
+    assert done_resp.contains("\"logs\":[\"hi\"]")
+    assert !done_resp.contains("\"handle\"")
+
+    let fail_req = r#"{"v":1,"op":"run","source":"import { Effect } from \"effect\"\nEffect.fail(\"boom\")","registry":{"services":[],"tools":[]}}"#
+    let fail_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(fail_req)).view_of())
+    assert fail_resp.contains("\"status\":\"failed\"")
+    assert fail_resp.contains("\"error\":\"boom\"")
+    assert !fail_resp.contains("\"handle\"")
+
+    let limit_req = r#"{"v":1,"op":"run","source":"import { Effect } from \"effect\"\nEffect.succeed(1)","registry":{"services":[],"tools":[]},"limits":{"fuel":0}}"#
+    let limit_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(limit_req)).view_of())
+    assert limit_resp.contains("\"status\":\"limit_exceeded\"")
+    assert limit_resp.contains("\"limit\":\"fuel\"")
+    assert !limit_resp.contains("\"handle\"")
+
+    let bad_src = r#"import { Effect } from "effect"\nEffect.gen(function* () {\n    while (true) {}\n})"#
+    let bad_run_req = std.bytes.Bytes.with_capacity(512)
+    bad_run_req.push_str("{\"v\":1,\"op\":\"run\",\"source\":")
+    push_json_string(mut bad_run_req, bad_src)
+    bad_run_req.push_str(",\"registry\":{\"services\":[],\"tools\":[]}}")
+    let bad_run_resp = std.text.from_utf8_lossy(dispatch_bytes(bad_run_req.view_of()).view_of())
+    assert bad_run_resp.contains("\"v\":1,\"ok\":false")
+    assert bad_run_resp.contains("\"code\":\"E_UNSUPPORTED_SYNTAX\"")
+    assert !bad_run_resp.contains("\"handle\"")
+    let bad_compile_req = std.bytes.Bytes.with_capacity(512)
+    bad_compile_req.push_str("{\"v\":1,\"op\":\"compile\",\"source\":")
+    push_json_string(mut bad_compile_req, bad_src)
+    bad_compile_req.push_str(",\"registry\":{\"services\":[],\"tools\":[]}}")
+    let bad_compile_resp = std.text.from_utf8_lossy(dispatch_bytes(bad_compile_req.view_of()).view_of())
+    assert bad_run_resp == bad_compile_resp
+
+    let invalid_limits_req = r#"{"v":1,"op":"run","source":"import { Effect } from \"effect\"\nimport { take } from \"tools\"\nEffect.gen(function* () {\n    return yield* take(\"x\")\n})","registry":{"services":[],"tools":[{"name":"take"}]},"limits":{"fuel":-1}}"#
+    let invalid_limits_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(invalid_limits_req)).view_of())
+    assert invalid_limits_resp.contains("\"status\":\"rejected\"")
+    assert invalid_limits_resp.contains("\"code\":\"E_PROTOCOL\"")
+    assert !invalid_limits_resp.contains("\"handle\"")
+    assert !invalid_limits_resp.contains("\"batch\"")
+
+    let overflow_limits_req = r#"{"v":1,"op":"run","source":"import { Effect } from \"effect\"\nEffect.succeed(1)","registry":{"services":[],"tools":[]},"limits":{"max_fibers":4294967296}}"#
+    let overflow_limits_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(overflow_limits_req)).view_of())
+    assert overflow_limits_resp.contains("\"status\":\"rejected\"")
+    assert overflow_limits_resp.contains("\"code\":\"E_PROTOCOL\"")
+    assert !overflow_limits_resp.contains("\"handle\"")
+
+    let simple_compile = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nEffect.succeed(1)","registry":{"services":[],"tools":[]}}"#
+    let slot_a: u64 = 0
+    let before_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(simple_compile)).view_of())
+    let before_handle: u64 = 0
+    match try { before_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            let parsing = true
+            while i < before_resp.len() && parsing {
+                let b = before_resp.byte(i)
+                if b >= '0' && b <= '9' {
+                    before_handle = before_handle * 10u64 + (b - 48).to_u64()
+                    i += 1
+                } else {
+                    parsing = false
+                }
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert before_handle != 0
+    slot_a = before_handle - (before_handle / 65536u64) * 65536u64
+    let drop_before = std.text.with_capacity(80)
+    drop_before.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    drop_before.push_u64(before_handle)
+    drop_before.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_before)).view_of()).contains("\"ok\":true")
+
+    let ri: u64 = 0
+    while ri < 32 {
+        let pure_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(done_req)).view_of())
+        assert pure_resp.contains("\"status\":\"done\"")
+        ri += 1
+    }
+
+    let after_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(simple_compile)).view_of())
+    let after_handle: u64 = 0
+    match try { after_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            let parsing = true
+            while i < after_resp.len() && parsing {
+                let b = after_resp.byte(i)
+                if b >= '0' && b <= '9' {
+                    after_handle = after_handle * 10u64 + (b - 48).to_u64()
+                    i += 1
+                } else {
+                    parsing = false
+                }
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert after_handle != 0
+    assert slot_a == after_handle - (after_handle / 65536u64) * 65536u64
+    let drop_after = std.text.with_capacity(80)
+    drop_after.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    drop_after.push_u64(after_handle)
+    drop_after.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_after)).view_of()).contains("\"ok\":true")
+}
+
+test "protocol run op suspends with handle and resumes to completion" {
+    let run_req = r#"{"v":1,"op":"run","source":"import { Effect, Console } from \"effect\"\nimport { search } from \"tools\"\nEffect.gen(function* () {\n    yield* Console.log(\"before\")\n    const r = yield* search(\"alpha\")\n    yield* Console.log(\"after\")\n    return r\n})","registry":{"services":["Console.log"],"tools":[{"name":"search","description":"lookup"}]}}"#
+    let run_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(run_req)).view_of())
+    assert run_resp.contains("\"status\":\"need_tools\"")
+    assert run_resp.contains("\"handle\":")
+    assert run_resp.contains("\"call_id\":1")
+    assert run_resp.contains("\"tool\":\"search\"")
+    assert run_resp.contains("\"args\":\"alpha\"")
+    assert run_resp.contains("\"logs\":[\"before\"]")
+    assert !run_resp.contains("after")
+    let handle: u64 = 0
+    match try { run_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            let parsing = true
+            while i < run_resp.len() && parsing {
+                let b = run_resp.byte(i)
+                if b >= '0' && b <= '9' {
+                    handle = handle * 10u64 + (b - 48).to_u64()
+                    i += 1
+                } else {
+                    parsing = false
+                }
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert handle != 0
+
+    let resume_req = std.text.with_capacity(128)
+    resume_req.push("{\"v\":1,\"op\":\"resume\",\"handle\":")
+    resume_req.push_u64(handle)
+    resume_req.push(",\"results\":[{\"call_id\":1,\"ok\":true,\"value\":\"beta\"}]}")
+    let resume_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(resume_req)).view_of())
+    assert resume_resp.contains("\"status\":\"done\"")
+    assert resume_resp.contains("\"value\":\"beta\"")
+    assert resume_resp.contains("\"logs\":[\"after\"]")
+    assert !resume_resp.contains("before")
+
+    let drop_req = std.text.with_capacity(80)
+    drop_req.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    drop_req.push_u64(handle)
+    drop_req.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_req)).view_of()) == "{\"v\":1,\"ok\":true}"
+    let double_drop = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_req)).view_of())
+    assert double_drop.contains("\"status\":\"rejected\"")
+    assert double_drop.contains("\"code\":\"E_BAD_HANDLE\"")
+}
+
+test "protocol run op auto-drops on response cap fallback" {
+    let chunk = std.text.with_capacity(256)
+    let ci: u64 = 0
+    while ci < 256 {
+        chunk.push("a")
+        ci += 1
+    }
+    let batch_src = std.text.with_capacity(310_000)
+    batch_src.push("import { Effect } from \"effect\"\nimport { take } from \"tools\"\nEffect.gen(function* () {\n    const big = \"")
+    let batch_rem: u64 = 300_000
+    while batch_rem >= 256 {
+        batch_src.push(chunk)
+        batch_rem -= 256
+    }
+    while batch_rem > 0 {
+        batch_src.push("a")
+        batch_rem -= 1
+    }
+    batch_src.push("\"\n    return yield* Effect.all([\n")
+    let bi: u64 = 0
+    while bi < 20 {
+        batch_src.push("        take(big),\n")
+        bi += 1
+    }
+    batch_src.push("    ])\n})")
+    let run_req = std.bytes.Bytes.with_capacity(batch_src.len() + 300)
+    run_req.push_str("{\"v\":1,\"op\":\"run\",\"source\":")
+    push_json_string(mut run_req, batch_src)
+    run_req.push_str(",\"registry\":{\"services\":[],\"tools\":[{\"name\":\"take\"}]}}")
+
+    let simple_compile = r#"{"v":1,"op":"compile","source":"import { Effect } from \"effect\"\nEffect.succeed(1)","registry":{"services":[],"tools":[]}}"#
+    let before_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(simple_compile)).view_of())
+    let before_handle: u64 = 0
+    match try { before_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            let parsing = true
+            while i < before_resp.len() && parsing {
+                let b = before_resp.byte(i)
+                if b >= '0' && b <= '9' {
+                    before_handle = before_handle * 10u64 + (b - 48).to_u64()
+                    i += 1
+                } else {
+                    parsing = false
+                }
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert before_handle != 0
+    let slot_a = before_handle - (before_handle / 65536u64) * 65536u64
+    let drop_before = std.text.with_capacity(80)
+    drop_before.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    drop_before.push_u64(before_handle)
+    drop_before.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_before)).view_of()).contains("\"ok\":true")
+
+    let run_resp = dispatch_bytes(run_req.view_of())
+    assert run_resp.len() < 1024
+    let run_text = std.text.from_utf8_lossy(run_resp.view_of())
+    assert run_text.contains("\"status\":\"limit_exceeded\"")
+    assert run_text.contains("\"limit\":\"memory\"")
+    assert !run_text.contains("\"batch\"")
+    assert !run_text.contains("\"handle\"")
+
+    let after_resp = std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(simple_compile)).view_of())
+    let after_handle: u64 = 0
+    match try { after_resp.find("\"handle\":")? } {
+        .Ok(pos) => {
+            let i = pos + 9
+            let parsing = true
+            while i < after_resp.len() && parsing {
+                let b = after_resp.byte(i)
+                if b >= '0' && b <= '9' {
+                    after_handle = after_handle * 10u64 + (b - 48).to_u64()
+                    i += 1
+                } else {
+                    parsing = false
+                }
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert after_handle != 0
+    assert slot_a == after_handle - (after_handle / 65536u64) * 65536u64
+    let drop_after = std.text.with_capacity(80)
+    drop_after.push("{\"v\":1,\"op\":\"drop\",\"handle\":")
+    drop_after.push_u64(after_handle)
+    drop_after.push("}")
+    assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_after)).view_of()).contains("\"ok\":true")
 }

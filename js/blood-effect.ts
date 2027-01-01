@@ -838,7 +838,7 @@ function bindInstance(instance: WebAssembly.Instance): BloodEffectClient {
     return parsed as Record<string, unknown>;
   }
 
-  function compile(source: string, registry: RegistryInput = {}): CompileResult {
+  function encodeRegistry(registry: RegistryInput = {}): Record<string, unknown> {
     const services = registry.services ?? [];
     const tools = (registry.tools ?? []).map((tool) => {
       if (typeof tool === "string") {
@@ -848,11 +848,15 @@ function bindInstance(instance: WebAssembly.Instance): BloodEffectClient {
         ? { name: tool.name }
         : { name: tool.name, description: tool.description };
     });
+    return { services, tools };
+  }
+
+  function compile(source: string, registry: RegistryInput = {}): CompileResult {
     const response = dispatchRaw({
       v: 1,
       op: "compile",
       source,
-      registry: { services, tools },
+      registry: encodeRegistry(registry),
     });
     if (response.ok === true) {
       return { v: 1, ok: true, handle: toBigInt(response.handle, "program handle") };
@@ -895,20 +899,32 @@ function bindInstance(instance: WebAssembly.Instance): BloodEffectClient {
   async function run(source: string, options: RunOptions = {}): Promise<RunResult> {
     const signal = options.signal ?? undefined;
     throwIfAborted(signal);
-    const compiled = compile(source, { services: options.services, tools: options.tools });
-    if (!compiled.ok) {
-      return compiled;
+    const request: Record<string, unknown> = {
+      v: 1,
+      op: "run",
+      source,
+      registry: encodeRegistry(options),
+    };
+    if (options.limits !== undefined) {
+      request.limits = options.limits;
     }
-    const handle = compiled.handle;
-    try {
-      const logs: string[] = [];
-      throwIfAborted(signal);
-      let status: Status = step(handle, options.limits);
-      if (Array.isArray(status.logs)) {
-        for (const line of status.logs) {
-          logs.push(line);
-        }
+    const response = dispatchRaw(request);
+    if (response.ok === false) {
+      return response as unknown as CompileErr;
+    }
+    const logs: string[] = [];
+    let status: Status = decodeStatus(response);
+    if (Array.isArray(status.logs)) {
+      for (const line of status.logs) {
+        logs.push(line);
       }
+    }
+    if (status.status !== "need_tools") {
+      return logs.length > 0 ? { ...status, logs } : status;
+    }
+    const handle = toBigInt(response.handle, "program handle");
+    try {
+      throwIfAborted(signal);
       while (status.status === "need_tools") {
         const batch = status.batch;
         const activeSignal = signal;

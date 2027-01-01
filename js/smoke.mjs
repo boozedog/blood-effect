@@ -1778,6 +1778,197 @@ for (const [label, value] of [
 }
 
 // ---------------------------------------------------------------------------
+// Issue #119: single-shot protocol op "run".
+// ---------------------------------------------------------------------------
+const runPureSource = `import { Effect, Console } from "effect"
+Effect.gen(function* () {
+    yield* Console.log("hi")
+    return 41 + 1
+})`;
+const runDoneResponse = client.dispatch({
+  v: 1,
+  op: "run",
+  source: runPureSource,
+  registry: { services: ["Console.log"], tools: [] },
+});
+assertEqual(runDoneResponse.v, 1, "op run done response version");
+assertEqual(runDoneResponse.status, "done", "op run pure program completes in one request");
+assertEqual(runDoneResponse.value, 42, "op run pure value");
+assertDeepEqual(runDoneResponse.logs, ["hi"], "op run pure logs");
+assert(!("handle" in runDoneResponse), "op run pure done omits handle");
+assert(!("ok" in runDoneResponse), "op run pure done uses status discriminator");
+
+const runFailedResponse = client.dispatch({
+  v: 1,
+  op: "run",
+  source: `import { Effect } from "effect"
+Effect.fail("boom")`,
+  registry: { services: [], tools: [] },
+});
+assertEqual(runFailedResponse.status, "failed", "op run failed terminal status");
+assertEqual(runFailedResponse.error, "boom", "op run failed payload");
+assert(!("handle" in runFailedResponse), "op run failed omits handle");
+
+const runLimitedResponse = client.dispatch({
+  v: 1,
+  op: "run",
+  source: `import { Effect } from "effect"
+Effect.succeed(1)`,
+  registry: { services: [], tools: [] },
+  limits: { fuel: 0 },
+});
+assertEqual(runLimitedResponse.status, "limit_exceeded", "op run limit status");
+assertEqual(runLimitedResponse.limit, "fuel", "op run limit kind");
+assert(!("handle" in runLimitedResponse), "op run limit_exceeded omits handle");
+
+const runCompileErrorResponse = client.dispatch({
+  v: 1,
+  op: "run",
+  source: `import { Effect } from "effect"
+Effect.gen(function* () {
+    while (true) {}
+})`,
+  registry: { services: [], tools: [] },
+});
+assertEqual(runCompileErrorResponse.ok, false, "op run compile error uses ok:false");
+assertEqual(
+  runCompileErrorResponse.error.code,
+  "E_UNSUPPORTED_SYNTAX",
+  "op run compile error code",
+);
+assert(!("handle" in runCompileErrorResponse), "op run compile error omits handle");
+
+const runInvalidLimitsResponse = client.dispatch({
+  v: 1,
+  op: "run",
+  source: `import { Effect } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    return yield* search("x")
+})`,
+  registry: { services: [], tools: [{ name: "search" }] },
+  limits: { fuel: -1 },
+});
+assertEqual(runInvalidLimitsResponse.status, "rejected", "op run invalid limits rejected");
+assertEqual(
+  runInvalidLimitsResponse.error.code,
+  "E_PROTOCOL",
+  "op run invalid limits diagnostic code",
+);
+assert(!("handle" in runInvalidLimitsResponse), "op run invalid limits omits handle");
+
+const runToolSource = `import { Effect, Console } from "effect"
+import { search } from "tools"
+Effect.gen(function* () {
+    yield* Console.log("before")
+    const r = yield* search("alpha")
+    yield* Console.log("after")
+    return r
+})`;
+const runToolResponse = client.dispatch({
+  v: 1,
+  op: "run",
+  source: runToolSource,
+  registry: {
+    services: ["Console.log"],
+    tools: [{ name: "search", description: "lookup" }],
+  },
+});
+assertEqual(runToolResponse.status, "need_tools", "op run suspends on tools");
+assertEqual(typeof runToolResponse.handle, "bigint", "op run need_tools includes bigint handle");
+assert(runToolResponse.handle !== 0n, "op run need_tools handle is nonzero");
+assertDeepEqual(runToolResponse.logs, ["before"], "op run need_tools log delta");
+assertEqual(runToolResponse.batch.length, 1, "op run need_tools batch length");
+assertEqual(runToolResponse.batch[0].tool, "search", "op run need_tools batch tool");
+assertDeepEqual(runToolResponse.batch[0].args, "alpha", "op run need_tools batch args");
+const runResumed = client.resume(runToolResponse.handle, [
+  { call_id: runToolResponse.batch[0].call_id, ok: true, value: "beta" },
+]);
+assertEqual(runResumed.status, "done", "op run need_tools handle resumes to done");
+assertEqual(runResumed.value, "beta", "op run need_tools resume value");
+assertDeepEqual(runResumed.logs, ["after"], "op run need_tools resume log delta");
+assertEqual(client.drop(runToolResponse.handle).ok, true, "op run need_tools handle drops");
+assertEqual(
+  client.drop(runToolResponse.handle).status,
+  "rejected",
+  "op run need_tools double drop rejected",
+);
+
+const leakClient = await loadBloodEffect(wasmBytes);
+const leakSource = `import { Effect } from "effect"
+Effect.succeed(1)`;
+const leakBefore = leakClient.compile(leakSource);
+assertEqual(leakBefore.ok, true, "leak baseline compile succeeds");
+const leakSlot = leakBefore.handle & 0xffffn;
+assertEqual(leakClient.drop(leakBefore.handle).ok, true, "leak baseline drop succeeds");
+for (let i = 0; i < 200; i += 1) {
+  const pure = leakClient.dispatch({
+    v: 1,
+    op: "run",
+    source: leakSource,
+    registry: { services: [], tools: [] },
+  });
+  assertEqual(pure.status, "done", `op run pure iteration ${i}`);
+}
+const leakAfter = leakClient.compile(leakSource);
+assertEqual(leakAfter.ok, true, "leak post-compile succeeds");
+assertEqual(leakAfter.handle & 0xffffn, leakSlot, "200 pure op run calls leak no handles");
+assertEqual(leakClient.drop(leakAfter.handle).ok, true, "leak post-compile drop succeeds");
+
+const runSignalController = new AbortController();
+const signalledPureRun = await client.run(leakSource, {
+  signal: runSignalController.signal,
+});
+assertEqual(signalledPureRun.status, "done", "client.run with active signal completes");
+assertEqual(signalledPureRun.value, 1, "client.run with active signal value");
+
+const runPreAbortController = new AbortController();
+runPreAbortController.abort("run-pre-abort");
+let runPreAbortError;
+try {
+  await client.run(leakSource, { signal: runPreAbortController.signal });
+} catch (error) {
+  runPreAbortError = error;
+}
+assertEqual(runPreAbortError, "run-pre-abort", "client.run pre-abort rejects with reason");
+
+const abortDropClient = await loadBloodEffect(wasmBytes);
+const abortDropBase = abortDropClient.compile(leakSource);
+assertEqual(abortDropBase.ok, true, "abort-drop baseline compile succeeds");
+const abortDropSlot = abortDropBase.handle & 0xffffn;
+assertEqual(abortDropClient.drop(abortDropBase.handle).ok, true, "abort-drop baseline drop succeeds");
+const abortAfterToolsController = new AbortController();
+let abortAfterToolsError;
+try {
+  await abortDropClient.run(runToolSource, {
+    services: ["Console.log"],
+    tools: ["search"],
+    handlers: {
+      search: () => {
+        abortAfterToolsController.abort("after-need-tools");
+        return "beta";
+      },
+    },
+    signal: abortAfterToolsController.signal,
+  });
+} catch (error) {
+  abortAfterToolsError = error;
+}
+assertEqual(
+  abortAfterToolsError,
+  "after-need-tools",
+  "client.run abort after need_tools rejects with reason",
+);
+const abortDropAfter = abortDropClient.compile(leakSource);
+assertEqual(abortDropAfter.ok, true, "abort-drop post-compile succeeds");
+assertEqual(
+  abortDropAfter.handle & 0xffffn,
+  abortDropSlot,
+  "client.run abort after need_tools drops derived handle",
+);
+assertEqual(abortDropClient.drop(abortDropAfter.handle).ok, true, "abort-drop post-compile drop succeeds");
+
+// ---------------------------------------------------------------------------
 // parseJsonExact fast path parity: V8 JSON.parse for safe-payload responses,
 // exact BigInt fallback for 16+ digit runs and overflow-prone exponents.
 // Exercises the unexported parser through loadBloodEffect with a mock

@@ -2449,6 +2449,202 @@ await probe("#82 cumulative resume wire nodes and result count ceilings reject c
   assertMemoryBounded(resultsFresh, 8 * 1024 * 1024, "#82 resume result count ceiling");
 });
 
+await probe("#119 run op enforces ingress caps, byte cap, and malformed limits", async () => {
+  const pureSource = `import { Effect } from "effect"
+Effect.succeed(1)`;
+
+  const requestFresh = await freshClient();
+  const hugeRequest = `{"v":1,"op":"run","source":${JSON.stringify(pureSource)},"registry":{"services":[],"tools":[]},"pad":"${"x".repeat(4 * 1024 * 1024)}"}`;
+  assertRejected(
+    requestFresh.client.dispatch(hugeRequest),
+    "E_PROTOCOL",
+    "#119 run oversized request",
+    "request exceeds 4 MiB",
+  );
+  assertMemoryBounded(requestFresh, 12 * 1024 * 1024, "#119 run oversized request");
+
+  const sourceFresh = await freshClient();
+  const bigSource = "a".repeat(524289);
+  assertCompileRejected(
+    sourceFresh.client.dispatch({
+      v: 1,
+      op: "run",
+      source: bigSource,
+      registry: { services: [], tools: [] },
+    }),
+    "E_PROTOCOL",
+    "#119 run oversized source",
+    "source exceeds 512 KiB",
+  );
+  assertMemoryBounded(sourceFresh, 8 * 1024 * 1024, "#119 run oversized source");
+
+  const registryFresh = await freshClient();
+  assertCompileRejected(
+    registryFresh.client.dispatch({
+      v: 1,
+      op: "run",
+      source: pureSource,
+      registry: { services: Array(257).fill("Console.log"), tools: [] },
+    }),
+    "E_PROTOCOL",
+    "#119 run oversized services registry",
+    "registry.services exceeds 256",
+  );
+  assertCompileRejected(
+    registryFresh.client.dispatch({
+      v: 1,
+      op: "run",
+      source: pureSource,
+      registry: {
+        services: [],
+        tools: Array.from({ length: 257 }, (_, i) => ({ name: `t${i}` })),
+      },
+    }),
+    "E_PROTOCOL",
+    "#119 run oversized tools registry",
+    "registry.tools exceeds 256",
+  );
+  assertMemoryBounded(registryFresh, 8 * 1024 * 1024, "#119 run oversized registries");
+
+  const limitFresh = await freshClient();
+  const toolSource = `import { Effect } from "effect"
+import { take } from "tools"
+Effect.gen(function* () {
+    return yield* take("x")
+})`;
+  const malformedLimits = [
+    [{ fuel: -1 }, "limits.fuel"],
+    [{ max_memory_bytes: 1.5 }, "limits.max_memory_bytes"],
+    [{ max_fibers: 4294967296 }, "limits.max_fibers overflows u32"],
+    [{ max_call_depth: 4294967296 }, "limits.max_call_depth overflows u32"],
+    ["bad", "limits must be a JSON object"],
+  ];
+  for (const [index, entry] of malformedLimits.entries()) {
+    const response = limitFresh.client.dispatch({
+      v: 1,
+      op: "run",
+      source: toolSource,
+      registry: { services: [], tools: [{ name: "take" }] },
+      limits: entry[0],
+    });
+    assertRejected(
+      response,
+      "E_PROTOCOL",
+      `#119 run malformed limits ${index}`,
+      entry[1],
+    );
+    assert(!("handle" in response), `#119 run malformed limits ${index}: no handle`);
+    assert(!("batch" in response), `#119 run malformed limits ${index}: no batch`);
+  }
+  assertMemoryBounded(limitFresh, 8 * 1024 * 1024, "#119 run malformed limits");
+
+  const capFresh = await freshClient();
+  const big = "a".repeat(300_000);
+  const calls = Array.from({ length: 20 }, () => "        take(big),\n").join("");
+  const overflowSource = `import { Effect } from "effect"
+import { take } from "tools"
+Effect.gen(function* () {
+    const big = "${big}"
+    return yield* Effect.all([
+${calls}    ])
+})`;
+  const overflowResponse = capFresh.client.dispatch({
+    v: 1,
+    op: "run",
+    source: overflowSource,
+    registry: { services: [], tools: [{ name: "take" }] },
+  });
+  assertStatus(overflowResponse, "limit_exceeded", "#119 run byte cap fallback");
+  assertEqual(overflowResponse.limit, "memory", "#119 run byte cap limit kind");
+  assert(!("handle" in overflowResponse), "#119 run byte cap fallback omits handle");
+  assert(!("batch" in overflowResponse), "#119 run byte cap fallback omits batch");
+  assert(
+    JSON.stringify(overflowResponse).length < 1024,
+    "#119 run byte cap fallback stays small",
+  );
+  assertMemoryBounded(capFresh, 20 * 1024 * 1024, "#119 run byte cap fallback");
+});
+
+await probe("#119 run op does not leak handles on pure, failed, limited, or rejected runs", async () => {
+  const fresh = await freshClient();
+  const pureSource = `import { Effect } from "effect"
+Effect.succeed(1)`;
+  const base = fresh.client.compile(pureSource);
+  assertEqual(base.ok, true, "#119 leak baseline compile");
+  const baselineSlot = base.handle & 0xffffn;
+  assertEqual(fresh.client.drop(base.handle).ok, true, "#119 leak baseline drop");
+
+  const overflowSource = `import { Effect } from "effect"
+import { take } from "tools"
+Effect.gen(function* () {
+    const big = "${"a".repeat(300_000)}"
+    return yield* Effect.all([
+${Array.from({ length: 20 }, () => "        take(big),\n").join("")}    ])
+})`;
+  for (let i = 0; i < 20; i += 1) {
+    const pure = fresh.client.dispatch({
+      v: 1,
+      op: "run",
+      source: pureSource,
+      registry: { services: [], tools: [] },
+    });
+    assertEqual(pure.status, "done", `#119 leak pure ${i}`);
+
+    const limited = fresh.client.dispatch({
+      v: 1,
+      op: "run",
+      source: pureSource,
+      registry: { services: [], tools: [] },
+      limits: { fuel: 0 },
+    });
+    assertEqual(limited.status, "limit_exceeded", `#119 leak limit ${i}`);
+
+    const failed = fresh.client.dispatch({
+      v: 1,
+      op: "run",
+      source: `import { Effect } from "effect"
+Effect.fail("boom")`,
+      registry: { services: [], tools: [] },
+    });
+    assertEqual(failed.status, "failed", `#119 leak failed ${i}`);
+
+    const compileError = fresh.client.dispatch({
+      v: 1,
+      op: "run",
+      source: `import { Effect } from "effect"
+Effect.gen(function* () {
+    while (true) {}
+})`,
+      registry: { services: [], tools: [] },
+    });
+    assertEqual(compileError.ok, false, `#119 leak compile error ${i}`);
+
+    const rejected = fresh.client.dispatch({
+      v: 1,
+      op: "run",
+      source: pureSource,
+      registry: { services: [], tools: [] },
+      limits: { fuel: -1 },
+    });
+    assertEqual(rejected.status, "rejected", `#119 leak rejected ${i}`);
+  }
+  for (let i = 0; i < 3; i += 1) {
+    const overflow = fresh.client.dispatch({
+      v: 1,
+      op: "run",
+      source: overflowSource,
+      registry: { services: [], tools: [{ name: "take" }] },
+    });
+    assertEqual(overflow.status, "limit_exceeded", `#119 leak overflow ${i}`);
+  }
+
+  const after = fresh.client.compile(pureSource);
+  assertEqual(after.ok, true, "#119 leak post-compile");
+  assertEqual(after.handle & 0xffffn, baselineSlot, "#119 run op leaks no handles");
+  assertEqual(fresh.client.drop(after.handle).ok, true, "#119 leak post-drop");
+  assertMemoryBounded(fresh, 20 * 1024 * 1024, "#119 run op handle cleanup");
+});
+
 // ---------------------------------------------------------------------------
 // Summary
 // ---------------------------------------------------------------------------

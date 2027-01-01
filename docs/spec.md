@@ -481,7 +481,8 @@ pub enum LimitKind {
 ## 6. Host Suspend/Resume Protocol (`NeedTools`)
 
 All messages are UTF-8 JSON with `"v": 1`. Requests use `"op"`;
-responses are discriminated by `"status"` (or `"ok"` for `compile`/`drop`).
+responses are discriminated by `"status"` (or `"ok"` for `compile`/`drop`,
+with `run` returning either a compile failure or a status).
 Field names are case-sensitive. Unknown/missing `v != 1` is rejected
 (`E_PROTOCOL`). Binary framing may later encode the same structures with
 `bind.Pack` under the same semantics and version.
@@ -512,6 +513,34 @@ Request:
   emits `Program`, verifies bytecode, and allocates an opaque handle.
 - Success: `{"v":1,"ok":true,"handle":7}`.
 - Failure: `{"v":1,"ok":false,"error":Diagnostic}` (see §7.3).
+
+**run**
+
+Request:
+```json
+{"v":1,"op":"run","source":"...","registry":{"services":["Console.log","Clock.now"],"tools":[{"name":"search","description":"..."}]},"limits":{"fuel":1000000,"max_memory_bytes":16777216,"max_fibers":64,"max_tool_calls":256,"max_output_bytes":65536,"max_call_depth":64}}
+```
+- Single-shot compile-and-step: accepts the same `source` and `registry`
+  fields as `compile` plus optional `limits` (same fields, defaults, clamping,
+  and rejection rules as `step`).
+- Source/registry decode or compilation failure: the exact `compile` failure
+  response `{"v":1,"ok":false,"error":Diagnostic}`, with no handle allocated.
+- Invalid `limits` (wrong type, negative or overflowing values): `rejected`
+  `E_PROTOCOL`, with no handle allocated.
+- On compile success the VM immediately runs one `step` with the supplied
+  limits:
+  - Terminal status (`done`, `failed`, `limit_exceeded`, `rejected`): returns
+    the §6.2 status object and drops the VM immediately; no handle is
+    allocated, returned, or leaked, so no `drop` call is needed.
+  - Suspended on tools: returns the `need_tools` status with an added
+    `"handle"` field (decimal `u64`, same encoding as `compile`):
+    `{"v":1,"status":"need_tools","handle":7,"batch":[...],"logs":[str]?}`.
+    The handle is owned by the host and must be advanced with `resume` and
+    released with `drop`.
+- Response byte ceilings and fallbacks are identical to `compile`/`step`; if
+  an oversized `need_tools` response falls back to
+  `{"v":1,"status":"limit_exceeded","limit":"memory"}`, the handle is dropped
+  and no handle is returned or leaked.
 
 **step**
 
@@ -558,6 +587,8 @@ Every `step`/`resume` response has `"v":1` and `"status"`:
 ```json
 {"v":1,"status":"need_tools","batch":[{"call_id":1,"tool_id":0,"tool":"search","args":{"q":"alpha"}}],"logs":[str]?}
 ```
+  `step` and `resume` omit `"handle"`; only `run` includes `"handle"` in a
+  `need_tools` response.
 - `logs` is optional and present only when non-empty. It is the **delta** of
   buffered console output produced since the previous response; entries are in
   emission order. Output bytes are still counted cumulatively against
@@ -567,15 +598,17 @@ Every `step`/`resume` response has `"v":1` and `"status"`:
   (`4 MiB` absolute ceiling, documented as `max_response_bytes` in
   `protocol.blood`). Serialization checks remaining room before appending any
   value, escaped string, error payload, tool batch, diagnostic, or log entry.
-  If a `step`/`resume` status body would exceed the cap, the response is
-  replaced by `{"v":1,"status":"limit_exceeded","limit":"memory"}` (logs are
-  appended only when they still fit within the cap) and the handle becomes
-  terminally `limit_exceeded`. Oversized `compile`/`rejected` diagnostics fall
-  back to a compact diagnostic with the same code.
+  If a `step`/`resume` (or `run`) status body would exceed the cap, the
+  response is replaced by
+  `{"v":1,"status":"limit_exceeded","limit":"memory"}` (logs are appended only
+  when they still fit within the cap) and the handle becomes terminally
+  `limit_exceeded`; a `run` handle is dropped and never returned. Oversized
+  `compile`/`rejected` diagnostics fall back to a compact diagnostic with the
+  same code.
 - `batch` is ordered by ascending `call_id`. All currently suspended fibers’
   calls are included, so independent tool calls execute concurrently in the
   host.
-- `rejected` from `step`/`resume`/`drop` uses a `Diagnostic` with
+- `rejected` from `step`/`resume`/`drop`/`run` uses a `Diagnostic` with
   non-source codes (`E_PROTOCOL`, `E_BAD_HANDLE`, `E_HANDLE_STATE`,
   `E_INVALID_PROGRAM`) and an all-zero span; source rejections occur at
   `compile`.
@@ -633,8 +666,9 @@ values.
 - Native and wasm share the same JSON protocol. `wasm32-unknown-unknown` cdylib
   exports:
   - `blood_effect_dispatch(request: [u8]) -> u64`: decodes one request
-    (`compile`/`step`/`resume`/`drop`), executes it, serializes the response
-    JSON into a `std.hot` response box, and returns that box’s opaque handle.
+    (`compile`/`run`/`step`/`resume`/`drop`), executes it, serializes the
+    response JSON into a `std.hot` response box, and returns that box’s opaque
+    handle.
   - `blood_effect_response_len(response_handle: u64) -> u32`.
   - `blood_effect_response_copy(response_handle: u64, mut out: [u8]) -> u32`:
     copies the staged UTF-8 response into the caller buffer and returns bytes
