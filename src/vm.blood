@@ -596,73 +596,18 @@ priv fn program_memory(p: Program) -> u64 {
     total
 }
 
-/// Sorted unique function entry PCs within the code arena.
-priv fn ref_env_sorted_entries(p: Program) -> Vec<u64> {
-    let raw: Vec<u64> = Vec.new()
-    let i: u64 = 0
-    while i < p.functions.len() {
-        match p.functions.get_cloned(i) {
-            .Some(f) => {
-                if f.entry_pc.to_u64() < p.code.len() {
-                    raw.push(f.entry_pc.to_u64())
-                }
-            }
-            .None => {}
+/// First function entry PC strictly greater than `start` (`entry_state` is
+/// nonzero at every function entry PC), or `code_len`.
+priv fn ref_env_fn_end_state(entry_state: Vec<u8>, start: u64, code_len: u64) -> u64 {
+    let q = start + 1u64
+    let view = std.Vec.view_of(entry_state)
+    while q < code_len {
+        if view[q] != 0u8 {
+            return q
         }
-        i += 1
+        q += 1u64
     }
-    raw.sort_unstable()
-    let w: u64 = 0
-    let r: u64 = 0
-    while r < raw.len() {
-        let v = match raw.get_cloned(r) {
-            .Some(x) => x
-            .None => 0
-        }
-        let unique = if w == 0 {
-            true
-        } else {
-            match raw.get_cloned(w - 1) {
-                .Some(prev) => prev != v
-                .None => true
-            }
-        }
-        if unique {
-            let view = std.Vec.view_of_mut(mut raw)
-            view[w] = v
-            w += 1
-        }
-        r += 1
-    }
-    raw.truncate(w)
-    raw
-}
-
-/// First sorted function entry strictly greater than `start`, capped at
-/// `code_len` (matches the old linear scan over `p.functions`).
-priv fn ref_env_fn_end_sorted(entries: Vec<u64>, start: u64, code_len: u64) -> u64 {
-    let lo: u64 = 0
-    let hi: u64 = entries.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let v = match entries.get_cloned(mid) {
-            .Some(x) => x
-            .None => code_len
-        }
-        if v > start {
-            hi = mid
-        } else {
-            lo = mid + 1u64
-        }
-    }
-    if lo < entries.len() {
-        match entries.get_cloned(lo) {
-            .Some(v) => v
-            .None => code_len
-        }
-    } else {
-        code_len
-    }
+    code_len
 }
 
 priv fn ref_env_range_has(base: u16, count: u16, reg: u16) -> bool {
@@ -672,33 +617,52 @@ priv fn ref_env_range_has(base: u16, count: u16, reg: u16) -> bool {
     r >= lo && r < hi
 }
 
+/// Bitmask of meaningful register operands for an opcode: 1=a, 2=b, 4=c,
+/// 8=imm (register form), 16=b..b+c register range instead of b/c slots.
+priv fn inst_reg_mask(op: Op) -> u8 {
+    match op {
+        .LdConst => 1u8
+        .Move | .Neg | .Not | .Add | .Sub | .Mul | .Div | .Mod | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .StrConcat => 7u8
+        .Jmp | .PopHandler | .PushHandler | .Halt => 0u8
+        .JmpIfFalse | .JmpIfTrue | .Ret | .Succeed | .Fail | .Catch | .ArrNew | .ObjNew | .FiberInterrupt | .Sleep => 1u8
+        .CallFn | .CallSvc => 17u8
+        .CallTool => 3u8
+        .ForkAll | .ForEach | .ArrMap | .ArrFilter | .ArrFind | .ArrGet | .ArrSet | .ObjGet | .ObjSet | .ObjHas | .StrIncludes | .StrSplit | .RefUpdate | .Race | .Timeout | .ScheduleExponential | .ScheduleNext => 7u8
+        .AwaitAll | .ArrAlloc | .ArrLen | .StrLen | .StrTrim | .RefNew | .RefGet | .RefSet | .FiberFork | .FiberJoin | .ScheduleRecurs | .ScheduleSpaced | .SchemaDecode => 3u8
+        .ArrPush => 3u8
+        .ArrSlice => 17u8
+        .MoveLdConst | .LdConstMove | .ArrPush2 => 7u8
+        .MoveMove => 15u8
+    }
+}
+
 /// True when an instruction reads, writes, or passes `reg` through any
 /// meaningful register operand (including CallFn/CallSvc/ArrSlice register
 /// ranges). Fields the VM ignores are not counted.
 priv fn inst_mentions_reg(inst: Inst, reg: u16) -> bool {
-    let a = inst.a == reg
-    let b = inst.b == reg
-    let c = inst.c == reg
-    match inst.op {
-        .LdConst => a
-        .Move | .Neg | .Not | .Add | .Sub | .Mul | .Div | .Mod | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .StrConcat => a || b || c
-        .Jmp | .PopHandler | .PushHandler | .Halt => false
-        .JmpIfFalse | .JmpIfTrue | .Ret | .Succeed | .Fail | .Catch | .ArrNew | .ObjNew | .FiberInterrupt | .Sleep => a
-        .CallFn | .CallSvc => a || ref_env_range_has(inst.b, inst.c, reg)
-        .CallTool => a || b
-        .ForkAll | .ForEach | .ArrMap | .ArrFilter | .ArrFind | .ArrGet | .ArrSet | .ObjGet | .ObjSet | .ObjHas | .StrIncludes | .StrSplit | .RefUpdate | .Race | .Timeout | .ScheduleExponential | .ScheduleNext => a || b || c
-        .AwaitAll | .ArrAlloc | .ArrLen | .StrLen | .StrTrim | .RefNew | .RefGet | .RefSet | .FiberFork | .FiberJoin | .ScheduleRecurs | .ScheduleSpaced | .SchemaDecode => a || b
-        .ArrPush => a || b
-        .ArrSlice => a || ref_env_range_has(inst.b, inst.c, reg)
-        .MoveLdConst | .LdConstMove | .ArrPush2 => a || b || c
-        .MoveMove => a || b || c || inst.imm.to_u64() == reg.to_u64()
+    let m = inst_reg_mask(inst.op)
+    if (m & 1u8) != 0u8 && inst.a == reg {
+        return true
     }
+    if (m & 16u8) != 0u8 {
+        return ref_env_range_has(inst.b, inst.c, reg)
+    }
+    if (m & 2u8) != 0u8 && inst.b == reg {
+        return true
+    }
+    if (m & 4u8) != 0u8 && inst.c == reg {
+        return true
+    }
+    if (m & 8u8) != 0u8 && inst.imm.to_u64() == reg.to_u64() {
+        return true
+    }
+    false
 }
 
 /// Static proof for a Ref.update callback body (hidden env is parameter 1):
 /// the env handle may only be read as ArrGet's array source and must never be
 /// written, moved, returned, failed, stored, or passed to a call/range.
-priv fn fn_env_non_escaping(p: Program, fn_id: u32, entries: Vec<u64>) -> bool {
+priv fn fn_env_non_escaping(p: Program, fn_id: u32, entry_state: Vec<u8>) -> bool {
     let callee = match p.functions.get_cloned(fn_id.to_u64()) {
         .Some(f) => f
         .None => return false
@@ -707,7 +671,7 @@ priv fn fn_env_non_escaping(p: Program, fn_id: u32, entries: Vec<u64>) -> bool {
         return false
     }
     let start = callee.entry_pc.to_u64()
-    let end = ref_env_fn_end_sorted(entries, start, p.code.len())
+    let end = ref_env_fn_end_state(entry_state, start, p.code.len())
     let pc = start
     while pc < end {
         let inst = match p.code.get_cloned(pc) {
@@ -727,40 +691,18 @@ priv fn fn_env_non_escaping(p: Program, fn_id: u32, entries: Vec<u64>) -> bool {
     true
 }
 
-/// Per-register summary over one function body. `a_*` counts the unique
-/// ArrNew; `p_*` covers ArrPush a==r,b!=r; `u_*` covers the candidate's own
-/// RefUpdate; `other` marks every other mention of the register; `range_diff`
-/// is a difference array for wide CallFn/CallSvc/ArrSlice register ranges.
+/// Per-register summary over one function body, indexed directly by register.
+/// `a_info`/`u_info` hold 0 (none), PC+1 (exactly one), or u32.MAX (many);
+/// `p_lo`/`p_hi` bound ArrPush a==r,b!=r mentions (p_lo==u32.MAX means none);
+/// `other` marks every other mention; `range_diff` is a difference array for
+/// wide CallFn/CallSvc/ArrSlice register ranges.
 priv struct RefEnvSummary {
-    cands: Vec<u16>
-    a_count: Vec<u32>
-    a_pc: Vec<u64>
+    a_info: Vec<u32>
+    u_info: Vec<u32>
+    p_lo: Vec<u32>
+    p_hi: Vec<u32>
     other: Vec<u8>
-    p_any: Vec<u8>
-    p_min: Vec<u64>
-    p_max: Vec<u64>
-    u_count: Vec<u32>
-    u_pc: Vec<u64>
-    range_diff: Vec<i64>
-}
-
-/// First index in sorted `cands` whose value is >= `x`.
-priv fn ref_env_lower_bound(cands: Vec<u16>, x: u64) -> u64 {
-    let lo: u64 = 0
-    let hi: u64 = cands.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let v = match cands.get_cloned(mid) {
-            .Some(c) => c.to_u64()
-            .None => 0
-        }
-        if v < x {
-            lo = mid + 1u64
-        } else {
-            hi = mid
-        }
-    }
-    lo
+    range_diff: Vec<i32>
 }
 
 priv fn ref_env_mark_mention(
@@ -771,41 +713,40 @@ priv fn ref_env_mark_mention(
     reg: u16,
 ) {
     if inst.op == .ArrNew && inst.a == reg {
-        let view = std.Vec.view_of_mut(mut s.a_count)
-        view[idx] = view[idx] + 1u32
-        if view[idx] == 1u32 {
-            let pv = std.Vec.view_of_mut(mut s.a_pc)
-            pv[idx] = pc
+        let pcu = pc.to_u32() + 1u32
+        let view = std.Vec.view_of_mut(mut s.a_info)
+        let cur = view[idx]
+        if cur == 0u32 {
+            view[idx] = pcu
+        } else if cur != pcu {
+            view[idx] = std.u32.MAX
         }
     } else if (inst.op == .ArrPush && inst.a == reg && inst.b != reg)
         || (inst.op == .ArrPush2 && inst.a == reg && inst.b != reg && inst.c != reg) {
-        let has = {
-            let pany = std.Vec.view_of(s.p_any)
-            pany[idx] != 0u8
-        }
-        if !has {
-            let pany = std.Vec.view_of_mut(mut s.p_any)
-            pany[idx] = 1u8
-            let pmin = std.Vec.view_of_mut(mut s.p_min)
-            pmin[idx] = pc
-            let pmax = std.Vec.view_of_mut(mut s.p_max)
-            pmax[idx] = pc
+        let pcu = pc.to_u32()
+        let plo = std.Vec.view_of_mut(mut s.p_lo)
+        let cur = plo[idx]
+        if cur == std.u32.MAX {
+            plo[idx] = pcu
+            let phi = std.Vec.view_of_mut(mut s.p_hi)
+            phi[idx] = pcu
         } else {
-            let pmax = std.Vec.view_of_mut(mut s.p_max)
-            if pc > pmax[idx] {
-                pmax[idx] = pc
+            if pcu < cur {
+                plo[idx] = pcu
             }
-            let pmin = std.Vec.view_of_mut(mut s.p_min)
-            if pc < pmin[idx] {
-                pmin[idx] = pc
+            let phi = std.Vec.view_of_mut(mut s.p_hi)
+            if pcu > phi[idx] {
+                phi[idx] = pcu
             }
         }
     } else if inst.op == .RefUpdate && inst.c == reg && inst.a != reg && inst.b != reg {
-        let view = std.Vec.view_of_mut(mut s.u_count)
-        view[idx] = view[idx] + 1u32
-        if view[idx] == 1u32 {
-            let pv = std.Vec.view_of_mut(mut s.u_pc)
-            pv[idx] = pc
+        let pcu = pc.to_u32() + 1u32
+        let view = std.Vec.view_of_mut(mut s.u_info)
+        let cur = view[idx]
+        if cur == 0u32 {
+            view[idx] = pcu
+        } else if cur != pcu {
+            view[idx] = std.u32.MAX
         }
     } else {
         let view = std.Vec.view_of_mut(mut s.other)
@@ -814,119 +755,53 @@ priv fn ref_env_mark_mention(
 }
 
 priv fn ref_env_mark_slot(mut s: RefEnvSummary, pc: u64, inst: Inst, reg: u16) {
-    let idx = ref_env_lower_bound(s.cands, reg.to_u64())
-    if idx < s.cands.len() {
-        let matched = match s.cands.get_cloned(idx) {
-            .Some(c) => c == reg
-            .None => false
-        }
-        if matched {
-            ref_env_mark_mention(mut s, idx, pc, inst, reg)
-        }
+    let idx = reg.to_u64()
+    if idx < s.other.len() {
+        ref_env_mark_mention(mut s, idx, pc, inst, reg)
     }
 }
 
-priv fn ref_env_mark_range_other(mut s: RefEnvSummary, base: u16, count: u16) {
+priv fn ref_env_mark_range(mut s: RefEnvSummary, base: u16, count: u16) {
     if count == 0 {
         return
     }
+    let len = s.other.len()
     let lo = base.to_u64()
     let hi = lo + count.to_u64()
-    let l = ref_env_lower_bound(s.cands, lo)
-    let r = ref_env_lower_bound(s.cands, hi)
-    if l < r {
-        let dview = std.Vec.view_of_mut(mut s.range_diff)
-        dview[l] = dview[l] + 1i64
-        dview[r] = dview[r] - 1i64
+    if lo >= len {
+        return
+    }
+    let dview = std.Vec.view_of_mut(mut s.range_diff)
+    dview[lo] = dview[lo] + 1i32
+    if hi < len {
+        dview[hi] = dview[hi] - 1i32
     }
 }
 
 priv fn ref_env_mark_inst(mut s: RefEnvSummary, pc: u64, inst: Inst) {
-    match inst.op {
-        .LdConst => {
-            ref_env_mark_slot(mut s, pc, inst, inst.a)
-        }
-        .Move | .Neg | .Not | .Add | .Sub | .Mul | .Div | .Mod | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .StrConcat => {
-            ref_env_mark_slot(mut s, pc, inst, inst.a)
+    let m = inst_reg_mask(inst.op)
+    if (m & 1u8) != 0u8 {
+        ref_env_mark_slot(mut s, pc, inst, inst.a)
+    }
+    if (m & 16u8) != 0u8 {
+        ref_env_mark_range(mut s, inst.b, inst.c)
+    } else {
+        if (m & 2u8) != 0u8 {
             ref_env_mark_slot(mut s, pc, inst, inst.b)
+        }
+        if (m & 4u8) != 0u8 {
             ref_env_mark_slot(mut s, pc, inst, inst.c)
         }
-        .Jmp | .PopHandler | .PushHandler | .Halt => {}
-        .JmpIfFalse | .JmpIfTrue | .Ret | .Succeed | .Fail | .Catch | .ArrNew | .ObjNew | .FiberInterrupt | .Sleep => {
-            ref_env_mark_slot(mut s, pc, inst, inst.a)
-        }
-        .CallFn | .CallSvc => {
-            ref_env_mark_slot(mut s, pc, inst, inst.a)
-            ref_env_mark_range_other(mut s, inst.b, inst.c)
-        }
-        .CallTool => {
-            ref_env_mark_slot(mut s, pc, inst, inst.a)
-            ref_env_mark_slot(mut s, pc, inst, inst.b)
-        }
-        .ForkAll | .ForEach | .ArrMap | .ArrFilter | .ArrFind | .ArrGet | .ArrSet | .ObjGet | .ObjSet | .ObjHas | .StrIncludes | .StrSplit | .RefUpdate | .Race | .Timeout | .ScheduleExponential | .ScheduleNext => {
-            ref_env_mark_slot(mut s, pc, inst, inst.a)
-            ref_env_mark_slot(mut s, pc, inst, inst.b)
-            ref_env_mark_slot(mut s, pc, inst, inst.c)
-        }
-        .AwaitAll | .ArrAlloc | .ArrLen | .StrLen | .StrTrim | .RefNew | .RefGet | .RefSet | .FiberFork | .FiberJoin | .ScheduleRecurs | .ScheduleSpaced | .SchemaDecode => {
-            ref_env_mark_slot(mut s, pc, inst, inst.a)
-            ref_env_mark_slot(mut s, pc, inst, inst.b)
-        }
-        .ArrPush => {
-            ref_env_mark_slot(mut s, pc, inst, inst.a)
-            ref_env_mark_slot(mut s, pc, inst, inst.b)
-        }
-        .ArrSlice => {
-            ref_env_mark_slot(mut s, pc, inst, inst.a)
-            ref_env_mark_range_other(mut s, inst.b, inst.c)
-        }
-        .MoveLdConst | .LdConstMove | .ArrPush2 => {
-            ref_env_mark_slot(mut s, pc, inst, inst.a)
-            ref_env_mark_slot(mut s, pc, inst, inst.b)
-            ref_env_mark_slot(mut s, pc, inst, inst.c)
-        }
-        .MoveMove => {
-            ref_env_mark_slot(mut s, pc, inst, inst.a)
-            ref_env_mark_slot(mut s, pc, inst, inst.b)
-            ref_env_mark_slot(mut s, pc, inst, inst.c)
-            if inst.imm <= std.u16.MAX.to_u32() {
-                ref_env_mark_slot(mut s, pc, inst, inst.imm.to_u16())
-            }
-        }
     }
-}
-
-/// True when a jump-like target lies strictly after `lo` and at or before
-/// `hi` (`jumps` sorted ascending).
-priv fn ref_env_jump_into(jumps: Vec<u64>, lo: u64, hi: u64) -> bool {
-    let l: u64 = 0
-    let h: u64 = jumps.len()
-    while l < h {
-        let mid = l + (h - l) / 2u64
-        let v = match jumps.get_cloned(mid) {
-            .Some(x) => x
-            .None => 0
-        }
-        if v <= hi {
-            l = mid + 1u64
-        } else {
-            h = mid
-        }
+    if (m & 8u8) != 0u8 && inst.imm <= std.u16.MAX.to_u32() {
+        ref_env_mark_slot(mut s, pc, inst, inst.imm.to_u16())
     }
-    if l == 0 {
-        return false
-    }
-    let last = match jumps.get_cloned(l - 1) {
-        .Some(x) => x
-        .None => 0
-    }
-    last > lo
 }
 
 priv fn ref_env_callback_ok(
     p: Program,
     fn_id: u32,
-    entries: Vec<u64>,
+    entry_state: Vec<u8>,
     mut cache: Vec<u8>,
 ) -> bool {
     let idx = fn_id.to_u64()
@@ -940,25 +815,25 @@ priv fn ref_env_callback_ok(
     if cached != 0u8 {
         return cached == 2u8
     }
-    let ok = fn_env_non_escaping(p, fn_id, entries)
+    let ok = fn_env_non_escaping(p, fn_id, entry_state)
     let view = std.Vec.view_of_mut(mut cache)
     view[idx] = if ok { 2u8 } else { 1u8 }
     ok
 }
 
-/// O(L log L) per-function proof: computes the per-register mention summary,
-/// jump-target list and callback cache once, instead of rescanning the whole
-/// function for every RefUpdate site.
+/// O(L) per-function proof: builds per-register mention summaries and a jump
+/// target prefix once, instead of rescanning the function for every site.
 priv fn compute_ref_env_range(
     p: Program,
     start: u64,
     end: u64,
-    entries: Vec<u64>,
+    entry_state: Vec<u8>,
     mut flags: Vec<u8>,
     mut fn_cache: Vec<u8>,
 ) {
-    let cands: Vec<u16> = Vec.new()
-    let jumps: Vec<u64> = Vec.new()
+    let has_cand = false
+    let max_cand: u16 = 0
+    let jump_targets: Vec<u32> = Vec.new()
     let first = start
     while first < end {
         let inst = match p.code.get_cloned(first) {
@@ -966,81 +841,49 @@ priv fn compute_ref_env_range(
             .None => return
         }
         if inst.op == .RefUpdate {
-            cands.push(inst.c)
+            if !has_cand || inst.c > max_cand {
+                max_cand = inst.c
+            }
+            has_cand = true
         }
         match inst.op {
             .Jmp | .JmpIfFalse | .JmpIfTrue | .PushHandler => {
-                jumps.push(inst.imm.to_u64())
+                let t = inst.imm.to_u64()
+                if t >= start && t < end {
+                    jump_targets.push(inst.imm)
+                }
             }
             _ => {}
         }
         first += 1
     }
-    if cands.len() == 0 {
+    if !has_cand {
         return
     }
-    cands.sort_unstable()
-    let w: u64 = 0
-    let r: u64 = 0
-    while r < cands.len() {
-        let v = match cands.get_cloned(r) {
-            .Some(x) => x
-            .None => 0u16
-        }
-        let unique = if w == 0 {
-            true
-        } else {
-            match cands.get_cloned(w - 1) {
-                .Some(prev) => prev != v
-                .None => true
-            }
-        }
-        if unique {
-            let view = std.Vec.view_of_mut(mut cands)
-            view[w] = v
-            w += 1
-        }
-        r += 1
-    }
-    cands.truncate(w)
-    jumps.sort_unstable()
-    let k = cands.len()
-    let a_count: Vec<u32> = Vec.with_capacity(k)
-    let a_pc: Vec<u64> = Vec.with_capacity(k)
+    let k = max_cand.to_u64() + 1u64
+    let a_info: Vec<u32> = Vec.with_capacity(k)
+    let u_info: Vec<u32> = Vec.with_capacity(k)
+    let p_lo: Vec<u32> = Vec.with_capacity(k)
+    let p_hi: Vec<u32> = Vec.with_capacity(k)
     let other: Vec<u8> = Vec.with_capacity(k)
-    let p_any: Vec<u8> = Vec.with_capacity(k)
-    let p_min: Vec<u64> = Vec.with_capacity(k)
-    let p_max: Vec<u64> = Vec.with_capacity(k)
-    let u_count: Vec<u32> = Vec.with_capacity(k)
-    let u_pc: Vec<u64> = Vec.with_capacity(k)
+    let range_diff: Vec<i32> = Vec.with_capacity(k + 1u64)
     let zi: u64 = 0
     while zi < k {
-        a_count.push(0u32)
-        a_pc.push(0u64)
+        a_info.push(0u32)
+        u_info.push(0u32)
+        p_lo.push(std.u32.MAX)
+        p_hi.push(0u32)
         other.push(0u8)
-        p_any.push(0u8)
-        p_min.push(std.u64.MAX)
-        p_max.push(0u64)
-        u_count.push(0u32)
-        u_pc.push(0u64)
+        range_diff.push(0i32)
         zi += 1
     }
-    let range_diff: Vec<i64> = Vec.with_capacity(k + 1u64)
-    let di: u64 = 0
-    while di < k + 1u64 {
-        range_diff.push(0i64)
-        di += 1
-    }
+    range_diff.push(0i32)
     let s = RefEnvSummary {
-        cands
-        a_count
-        a_pc
+        a_info
+        u_info
+        p_lo
+        p_hi
         other
-        p_any
-        p_min
-        p_max
-        u_count
-        u_pc
         range_diff
     }
     let scan = start
@@ -1052,78 +895,90 @@ priv fn compute_ref_env_range(
         ref_env_mark_inst(mut s, scan, inst)
         scan += 1
     }
-    let running: i64 = 0
-    let oi: u64 = 0
-    while oi < k {
-        let d = match s.range_diff.get_cloned(oi) {
-            .Some(v) => v
-            .None => 0
-        }
-        running += d
+    let running: i32 = 0
+    let ri: u64 = 0
+    let dview = std.Vec.view_of(s.range_diff)
+    let oview = std.Vec.view_of_mut(mut s.other)
+    while ri < k {
+        running += dview[ri]
         if running > 0 {
-            let oview = std.Vec.view_of_mut(mut s.other)
-            oview[oi] = 1u8
+            oview[ri] = 1u8
         }
-        oi += 1
+        ri += 1
     }
-    let ci: u64 = 0
-    while ci < k {
-        let ac = match s.a_count.get_cloned(ci) {
-            .Some(v) => v.to_u64()
-            .None => 0
+    let has_jump = jump_targets.len() > 0
+    let jump_cap: u64 = if has_jump { end - start } else { 0u64 }
+    let jump_max: Vec<u32> = Vec.with_capacity(jump_cap)
+    if has_jump {
+        let ji: u64 = 0
+        while ji < jump_cap {
+            jump_max.push(0u32)
+            ji += 1
         }
-        let bad = match s.other.get_cloned(ci) {
-            .Some(v) => v
-            .None => 1u8
-        }
-        if ac == 1u64 && bad == 0u8 {
-            let apc = match s.a_pc.get_cloned(ci) {
+        let jview = std.Vec.view_of_mut(mut jump_max)
+        let ti: u64 = 0
+        let tlen = jump_targets.len()
+        while ti < tlen {
+            let t = match jump_targets.get_cloned(ti) {
                 .Some(v) => v
-                .None => 0
+                .None => 0u32
             }
-            let uc = match s.u_count.get_cloned(ci) {
-                .Some(v) => v.to_u64()
-                .None => 0
+            jview[t.to_u64() - start] = t
+            ti += 1
+        }
+        let last: u32 = 0
+        let pi: u64 = 0
+        while pi < jump_cap {
+            let cur = jview[pi]
+            if cur > last {
+                last = cur
             }
-            if uc == 1u64 {
-                let site = match s.u_pc.get_cloned(ci) {
-                    .Some(v) => v
-                    .None => 0
-                }
-                if apc < site {
-                    let has_p = match s.p_any.get_cloned(ci) {
-                        .Some(v) => v != 0u8
-                        .None => false
-                    }
-                    let p_ok = if !has_p {
+            jview[pi] = last
+            pi += 1
+        }
+    }
+    let a_v = std.Vec.view_of(s.a_info)
+    let u_v = std.Vec.view_of(s.u_info)
+    let o_v = std.Vec.view_of(s.other)
+    let plo_v = std.Vec.view_of(s.p_lo)
+    let phi_v = std.Vec.view_of(s.p_hi)
+    let jm_v = std.Vec.view_of(jump_max)
+    let scan2 = start
+    while scan2 < end {
+        let inst = match p.code.get_cloned(scan2) {
+            .Some(i) => i
+            .None => return
+        }
+        if inst.op == .RefUpdate {
+            let ri = inst.c.to_u64()
+            let au = a_v[ri]
+            let uu = u_v[ri]
+            let bad = o_v[ri]
+            if au != 0u32 && au != std.u32.MAX && bad == 0u8
+                && uu == scan2.to_u32() + 1u32 {
+                let apc = au.to_u64() - 1u64
+                if apc < scan2 {
+                    let plo = plo_v[ri]
+                    let p_ok = if plo == std.u32.MAX {
                         true
                     } else {
-                        let pmin = match s.p_min.get_cloned(ci) {
-                            .Some(v) => v
-                            .None => 0
-                        }
-                        let pmax = match s.p_max.get_cloned(ci) {
-                            .Some(v) => v
-                            .None => 0
-                        }
-                        pmin > apc && pmax < site
+                        plo.to_u64() > apc && phi_v[ri].to_u64() < scan2
                     }
-                    if p_ok && !ref_env_jump_into(jumps, apc, site) {
-                        let site_inst = match p.code.get_cloned(site) {
-                            .Some(x) => x
-                            .None => Inst { op: .Halt, a: 0, b: 0, c: 0, imm: 0 }
-                        }
-                        if site_inst.op == .RefUpdate {
-                            if ref_env_callback_ok(p, site_inst.imm, entries, mut fn_cache) {
-                                let fview = std.Vec.view_of_mut(mut flags)
-                                fview[site] = 1u8
-                            }
+                    let jump_ok = if !has_jump {
+                        true
+                    } else {
+                        jm_v[scan2 - start].to_u64() <= apc
+                    }
+                    if p_ok && jump_ok {
+                        if ref_env_callback_ok(p, inst.imm, entry_state, mut fn_cache) {
+                            let fview = std.Vec.view_of_mut(mut flags)
+                            fview[scan2] = 1u8
                         }
                     }
                 }
             }
         }
-        ci += 1
+        scan2 += 1
     }
 }
 
@@ -1131,37 +986,56 @@ priv fn compute_ref_env_range(
 /// by a statically proven fresh, dead, non-escaping capture env. Crafted
 /// bytecode that fails either proof simply keeps env_idx disabled.
 priv fn compute_ref_env_reuse(p: Program) -> Vec<u8> {
-    let flags: Vec<u8> = Vec.with_capacity(p.code.len())
+    let code_len = p.code.len()
+    let flags: Vec<u8> = Vec.with_capacity(code_len)
+    let entry_state: Vec<u8> = Vec.with_capacity(code_len)
     let i: u64 = 0
-    while i < p.code.len() {
+    while i < code_len {
         flags.push(0u8)
+        entry_state.push(0u8)
         i += 1
     }
-    let entries = ref_env_sorted_entries(p)
+    let mi: u64 = 0
+    while mi < p.functions.len() {
+        match p.functions.get_cloned(mi) {
+            .Some(f) => {
+                let ep = f.entry_pc.to_u64()
+                if ep < code_len {
+                    let view = std.Vec.view_of_mut(mut entry_state)
+                    view[ep] = 1u8
+                }
+            }
+            .None => {}
+        }
+        mi += 1
+    }
     let fn_cache: Vec<u8> = Vec.with_capacity(p.functions.len())
     let fi: u64 = 0
     while fi < p.functions.len() {
         fn_cache.push(0u8)
         fi += 1
     }
-    let ei: u64 = 0
-    while ei < entries.len() {
-        let start = match entries.get_cloned(ei) {
-            .Some(v) => v
-            .None => 0
-        }
-        let end = if ei + 1u64 < entries.len() {
-            match entries.get_cloned(ei + 1u64) {
-                .Some(v) => v
-                .None => p.code.len()
+    let pi: u64 = 0
+    while pi < p.functions.len() {
+        match p.functions.get_cloned(pi) {
+            .Some(f) => {
+                let start = f.entry_pc.to_u64()
+                if start < code_len {
+                    let state = match entry_state.get_cloned(start) {
+                        .Some(v) => v
+                        .None => 0u8
+                    }
+                    if state != 2u8 {
+                        let view = std.Vec.view_of_mut(mut entry_state)
+                        view[start] = 2u8
+                        let end = ref_env_fn_end_state(entry_state, start, code_len)
+                        compute_ref_env_range(p, start, end, entry_state, mut flags, mut fn_cache)
+                    }
+                }
             }
-        } else {
-            p.code.len()
+            .None => {}
         }
-        if start < end {
-            compute_ref_env_range(p, start, end, entries, mut flags, mut fn_cache)
-        }
-        ei += 1
+        pi += 1
     }
     flags
 }
