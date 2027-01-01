@@ -1397,6 +1397,615 @@ export default Effect.gen(function* () {
     }
 }
 
+/// Difference in repeat iterations between the small (5) and large (2000)
+/// sources used by the capture-env reuse tests.
+priv fn repeat_iter_delta() -> u64 {
+    1995u64
+}
+
+test "capturing Array.find repeat reuses capture env with flat arena and memory" {
+    let small_src = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    const a = 1
+    const b = 2
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return arr.find((x) => x === a + b)
+    }), Schedule.recurs(5))
+    return last
+})"#
+    let large_src = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    const a = 1
+    const b = 2
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return arr.find((x) => x === a + b)
+    }), Schedule.recurs(2000))
+    return last
+})"#
+    let small_spans: u64 = 0
+    let small_elems: u64 = 0
+    let small_mem: u64 = 0
+    match compile_m1_source(small_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value: n }, .. } => assert n == 3
+                _ => assert false
+            }
+            small_spans = vm.arrays.spans.len()
+            small_elems = vm.arrays.elems.len()
+            small_mem = vm.memory_bytes
+        }
+        .Err(_) => assert false
+    }
+    match compile_m1_source(large_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value: n }, .. } => assert n == 3
+                _ => assert false
+            }
+            assert vm.arrays.spans.len() == small_spans
+            assert vm.arrays.elems.len() == small_elems
+            assert vm.memory_bytes == small_mem
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "capturing Array.find repeated through nested callbacks stays flat" {
+    let small_src = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    const a = 1
+    const b = 2
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return arr.find((x) => x === arr.find((y) => y === a + b))
+    }), Schedule.recurs(5))
+    return last
+})"#
+    let large_src = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    const a = 1
+    const b = 2
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return arr.find((x) => x === arr.find((y) => y === a + b))
+    }), Schedule.recurs(2000))
+    return last
+})"#
+    let small_spans: u64 = 0
+    let small_elems: u64 = 0
+    let small_mem: u64 = 0
+    match compile_m1_source(small_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value: n }, .. } => assert n == 3
+                _ => assert false
+            }
+            small_spans = vm.arrays.spans.len()
+            small_elems = vm.arrays.elems.len()
+            small_mem = vm.memory_bytes
+        }
+        .Err(_) => assert false
+    }
+    match compile_m1_source(large_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value: n }, .. } => assert n == 3
+                _ => assert false
+            }
+            assert vm.arrays.spans.len() == small_spans
+            assert vm.arrays.elems.len() == small_elems
+            assert vm.memory_bytes == small_mem
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "capturing Array.map repeat keeps result array allocations exact" {
+    let small_src = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    const a = 1
+    const b = 2
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return arr.map((x) => x + a + b)
+    }), Schedule.recurs(5))
+    return last
+})"#
+    let large_src = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    const a = 1
+    const b = 2
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return arr.map((x) => x + a + b)
+    }), Schedule.recurs(2000))
+    return last
+})"#
+    let small_spans: u64 = 0
+    let small_elems: u64 = 0
+    let small_mem: u64 = 0
+    match compile_m1_source(small_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    assert arr_int(vm, idx, 0) == .Some(4)
+                    assert arr_int(vm, idx, 1) == .Some(5)
+                    assert arr_int(vm, idx, 2) == .Some(6)
+                }
+                _ => assert false
+            }
+            small_spans = vm.arrays.spans.len()
+            small_elems = vm.arrays.elems.len()
+            small_mem = vm.memory_bytes
+        }
+        .Err(_) => assert false
+    }
+    match compile_m1_source(large_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    assert arr_int(vm, idx, 0) == .Some(4)
+                    assert arr_int(vm, idx, 1) == .Some(5)
+                    assert arr_int(vm, idx, 2) == .Some(6)
+                }
+                _ => assert false
+            }
+            // Caller builds env before ArrMap, then ArrMap allocates its result
+            // array after it: env is never top-of-arena, so both allocations
+            // grow linearly (1 env span/2 elems + 1 result span/3 elems).
+            assert vm.arrays.spans.len() - small_spans == 2u64 * repeat_iter_delta()
+            assert vm.arrays.elems.len() - small_elems == 5u64 * repeat_iter_delta()
+            assert vm.memory_bytes > small_mem
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "capturing Array.filter repeat keeps result array allocations exact" {
+    let small_src = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    const a = 1
+    const b = 2
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return arr.filter((x) => x > a - b)
+    }), Schedule.recurs(5))
+    return last
+})"#
+    let large_src = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    const a = 1
+    const b = 2
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return arr.filter((x) => x > a - b)
+    }), Schedule.recurs(2000))
+    return last
+})"#
+    let small_spans: u64 = 0
+    let small_elems: u64 = 0
+    let small_mem: u64 = 0
+    match compile_m1_source(small_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    assert arr_int(vm, idx, 0) == .Some(1)
+                    assert arr_int(vm, idx, 1) == .Some(2)
+                    assert arr_int(vm, idx, 2) == .Some(3)
+                }
+                _ => assert false
+            }
+            small_spans = vm.arrays.spans.len()
+            small_elems = vm.arrays.elems.len()
+            small_mem = vm.memory_bytes
+        }
+        .Err(_) => assert false
+    }
+    match compile_m1_source(large_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    assert arr_int(vm, idx, 0) == .Some(1)
+                    assert arr_int(vm, idx, 1) == .Some(2)
+                    assert arr_int(vm, idx, 2) == .Some(3)
+                }
+                _ => assert false
+            }
+            // Filter allocates its result array via array_new after the env, so
+            // the env is never top-of-arena either; each iteration retains one
+            // env span/2 elems plus one result span/3 appended elems.
+            assert vm.arrays.spans.len() - small_spans == 2u64 * repeat_iter_delta()
+            assert vm.arrays.elems.len() - small_elems == 5u64 * repeat_iter_delta()
+            assert vm.memory_bytes > small_mem
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "capturing Effect.forEach repeat stays unreused and preserves results" {
+    let small_src = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    const a = 1
+    const b = 2
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Effect.forEach(arr, (x) => Effect.succeed(x + a + b), { concurrency: 1 })
+    }), Schedule.recurs(5))
+    return last
+})"#
+    let large_src = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    const a = 1
+    const b = 2
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Effect.forEach(arr, (x) => Effect.succeed(x + a + b), { concurrency: 1 })
+    }), Schedule.recurs(2000))
+    return last
+})"#
+    let small_spans: u64 = 0
+    let small_elems: u64 = 0
+    let small_mem: u64 = 0
+    match compile_m1_source(small_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    assert arr_int(vm, idx, 0) == .Some(4)
+                    assert arr_int(vm, idx, 1) == .Some(5)
+                    assert arr_int(vm, idx, 2) == .Some(6)
+                }
+                _ => assert false
+            }
+            small_spans = vm.arrays.spans.len()
+            small_elems = vm.arrays.elems.len()
+            small_mem = vm.memory_bytes
+        }
+        .Err(_) => assert false
+    }
+    match compile_m1_source(large_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    assert arr_int(vm, idx, 0) == .Some(4)
+                    assert arr_int(vm, idx, 1) == .Some(5)
+                    assert arr_int(vm, idx, 2) == .Some(6)
+                }
+                _ => assert false
+            }
+            // Effect.forEach is intentionally not reuse-eligible: its result
+            // array is allocated after the env (never top-of-arena) and its
+            // callbacks may suspend on tool calls.
+            assert vm.arrays.spans.len() - small_spans == 2u64 * repeat_iter_delta()
+            assert vm.arrays.elems.len() - small_elems == 5u64 * repeat_iter_delta()
+            assert vm.memory_bytes > small_mem
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "capturing Effect.forEach tool callback preserves env across suspension" {
+    let src = r#"import { Effect } from "effect"
+import { search } from "tools"
+export default Effect.gen(function* () {
+    const a = 1
+    const b = 2
+    return yield* Effect.forEach([10, 20], (x) => search(x + a + b), { concurrency: 1 })
+})"#
+    match compile_m1_source(src, [], ["search"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 1
+                    let a0 = match batch[0].args { .Int { value } => value, _ => -1 }
+                    assert a0 == 13
+                    let r0 = ToolResult { call_id: batch[0].call_id, ok: true, payload: Value.Int { value: 130 } }
+                    match vm.resume_tools([r0]) {
+                        .NeedTools { batch: batch2, .. } => {
+                            assert batch2.len() == 1
+                            let a1 = match batch2[0].args { .Int { value } => value, _ => -1 }
+                            assert a1 == 23
+                            let r1 = ToolResult {
+                                call_id: batch2[0].call_id
+                                ok: true
+                                payload: Value.Int { value: 230 }
+                            }
+                            match vm.resume_tools([r1]) {
+                                .Done { value: .Array { idx }, .. } => {
+                                    assert arr_int(vm, idx, 0) == .Some(130)
+                                    assert arr_int(vm, idx, 1) == .Some(230)
+                                }
+                                _ => assert false
+                            }
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+priv fn aliased_array_env_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 42 })
+    pool.push(Value.Int { value: 1 })
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Bool { value: true })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 2, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrNew, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrFind, a: 4, b: 3, c: 1, imm: 1 })
+    code.push(Inst { op: .LdConst, a: 5, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .ArrGet, a: 6, b: 1, c: 5, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 6, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 3 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 7, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 10, reg_count: 3, param_count: 3, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "crafted aliased caller array as Array.find env does not dangle" {
+    let vm = Vm.new(aliased_array_env_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Int { value: n }, .. } => assert n == 42
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 2
+    assert vm.arrays.elems.len() == 2
+    assert arr_int(vm, 1, 0) == .Some(42)
+}
+
+priv fn ret_array_env_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 7 })
+    pool.push(Value.Int { value: 9 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 2, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrNew, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrFind, a: 4, b: 3, c: 1, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 2, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 5, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 8, reg_count: 3, param_count: 3, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "crafted Array.find callback returning env does not dangle" {
+    let vm = Vm.new(ret_array_env_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Int { value: n }, .. } => assert n == 9
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 2
+    assert vm.arrays.elems.len() == 2
+    assert arr_int(vm, 1, 0) == .Some(7)
+}
+
+priv fn fail_array_env_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 7 })
+    pool.push(Value.Int { value: 9 })
+    pool.push(Value.Int { value: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 2, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrNew, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 10 })
+    code.push(Inst { op: .ArrFind, a: 4, b: 3, c: 1, imm: 1 })
+    code.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Catch, a: 5, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 6, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .ArrGet, a: 7, b: 5, c: 6, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 7, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Fail, a: 2, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 8, param_count: 0, max_handler_depth: 1 })
+    funcs.push(FuncMeta { entry_pc: 14, reg_count: 3, param_count: 3, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "crafted Array.find callback failing with env does not dangle caught value" {
+    let vm = Vm.new(fail_array_env_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Int { value: n }, .. } => assert n == 7
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 2
+    assert vm.arrays.elems.len() == 2
+    assert arr_int(vm, 1, 0) == .Some(7)
+}
+
+priv fn refset_array_env_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 0 })
+    pool.push(Value.Int { value: 42 })
+    pool.push(Value.Bool { value: true })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .RefNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 4, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 2, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrNew, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrFind, a: 5, b: 4, c: 3, imm: 1 })
+    code.push(Inst { op: .RefGet, a: 6, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 7, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrGet, a: 8, b: 6, c: 7, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 8, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .RefSet, a: 0, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 3, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 9, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 12, reg_count: 4, param_count: 3, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "crafted Array.find callback storing env via RefSet does not dangle" {
+    let vm = Vm.new(refset_array_env_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Int { value: n }, .. } => assert n == 42
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 2
+    assert vm.arrays.elems.len() == 2
+    assert arr_int(vm, 1, 0) == .Some(42)
+}
+
+priv fn shared_array_env_sites_program() -> Program {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 10 })
+    pool.push(Value.Int { value: 1 })
+    pool.push(Value.Bool { value: true })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 2, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrNew, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 2, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrFind, a: 4, b: 3, c: 1, imm: 1 })
+    code.push(Inst { op: .ArrFind, a: 5, b: 3, c: 1, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 5, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 6, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 9, reg_count: 3, param_count: 3, max_handler_depth: 0 })
+    Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+test "crafted nested Array.find sharing one env does not reclaim reused user array" {
+    let vm = Vm.new(shared_array_env_sites_program())
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Int { value: n }, .. } => assert n == 1
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 2
+    assert vm.arrays.elems.len() == 2
+    assert arr_int(vm, 1, 0) == .Some(10)
+}
+
+priv fn env_reuse_flag_probe(site_op: Op, cb_escapes: bool) -> u8 {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Bool { value: true })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: site_op, a: 1, b: 0, c: 4, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 1, b: 0, c: 0, imm: 0 })
+    let cb_pc = code.len().to_u32()
+    let cb_params: u16 = if site_op == .RefUpdate { 2u16 } else { 3u16 }
+    if cb_escapes {
+        let env_slot: u16 = cb_params - 1u16
+        code.push(Inst { op: .Ret, a: env_slot, b: 0, c: 0, imm: 0 })
+    } else {
+        code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    }
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 9, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: cb_pc, reg_count: 4, param_count: cb_params, max_handler_depth: 0 })
+    let prog = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(prog)
+    match vm.ref_env_reuse.get_cloned(3u64) {
+        .Some(v) => v
+        .None => 9u8
+    }
+}
+
+test "env reuse analysis accepts array callbacks and rejects escapes or ForEach" {
+    assert env_reuse_flag_probe(.ArrFind, false) == 1u8
+    assert env_reuse_flag_probe(.ArrMap, false) == 1u8
+    assert env_reuse_flag_probe(.ArrFilter, false) == 1u8
+    assert env_reuse_flag_probe(.RefUpdate, false) == 1u8
+    assert env_reuse_flag_probe(.ForEach, false) == 0u8
+    assert env_reuse_flag_probe(.ArrFind, true) == 0u8
+    assert env_reuse_flag_probe(.ArrMap, true) == 0u8
+    assert env_reuse_flag_probe(.ArrFilter, true) == 0u8
+    assert env_reuse_flag_probe(.RefUpdate, true) == 0u8
+}
+
 priv fn nested_ref_update_program() -> Program {
     let pool: Vec<Value> = Vec.new()
     pool.push(Value.Int { value: 5 })
@@ -7441,7 +8050,7 @@ priv fn cap_invariant_vm() -> Vm {
         result_idx: 0
         env: Value.Unit
         fn_id: 0
-        found_val: Value.Unit
+        env_idx: std.u32.MAX
         frame_depth: 0
         ret_pc: 0
         ret_dst: 0
@@ -7541,7 +8150,7 @@ test "discard_active_state and interrupt_fiber retain cleared stack capacities" 
             result_idx: 0
             env: Value.Unit
             fn_id: 0
-            found_val: Value.Unit
+            env_idx: std.u32.MAX
             frame_depth: 0
             ret_pc: 0
             ret_dst: 0
@@ -8052,3 +8661,5 @@ test "sequential fiber flood hits memory limit before runaway growth with high m
     assert vm.memory_bytes <= limits.max_memory_bytes
     assert vm.fibers.len() <= 12
 }
+
+

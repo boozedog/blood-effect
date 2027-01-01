@@ -2543,13 +2543,11 @@ priv fn compile_lifted_body(
             mutable: false
         })
     }
-    let env_reg: u16 = if task.is_ref_update {
-        1
-    } else {
-        let slot = c.alloc_reg()?
-        let _ = c.emit(Inst { op: .Move, a: slot, b: 2, c: 0, imm: 0 })
-        slot
-    }
+    // Ref.update carries its hidden env in parameter 1; array callbacks and
+    // Effect.forEach carry it in parameter 2. The env is read-only in the body,
+    // so use the parameter slot directly (no alias copy that would defeat the
+    // non-escaping env proof).
+    let env_reg: u16 = if task.is_ref_update { 1 } else { 2 }
     let ci: u64 = 0
     while ci < task.captures.len() {
         let spec = match task.captures.get_cloned(ci) {

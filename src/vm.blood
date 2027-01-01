@@ -245,7 +245,7 @@ priv struct ArrayOpState {
     result_idx: u32
     env: Value
     fn_id: u32
-    found_val: Value
+    env_idx: u32
     frame_depth: u32
     ret_pc: u32
     ret_dst: u16
@@ -659,15 +659,32 @@ priv fn inst_mentions_reg(inst: Inst, reg: u16) -> bool {
     false
 }
 
-/// Static proof for a Ref.update callback body (hidden env is parameter 1):
+/// True for call sites whose hidden capture env may be a reuse candidate:
+/// Ref.update callbacks (hidden env is parameter 1) and synchronous array
+/// callbacks (hidden env is parameter 2). Effect.forEach is excluded: its
+/// result array is allocated after the env (so the top-of-arena reclaim check
+/// can never pass) and its concurrency-1 callbacks may suspend on tool calls.
+priv fn is_env_reuse_site(op: Op) -> bool {
+    match op {
+        .RefUpdate | .ArrMap | .ArrFilter | .ArrFind => true
+        _ => false
+    }
+}
+
+/// Static proof for a callback body whose hidden env parameter is `env_slot`:
 /// the env handle may only be read as ArrGet's array source and must never be
 /// written, moved, returned, failed, stored, or passed to a call/range.
-priv fn fn_env_non_escaping(p: Program, fn_id: u32, entry_state: Vec<u8>) -> bool {
+priv fn fn_env_non_escaping(
+    p: Program,
+    fn_id: u32,
+    entry_state: Vec<u8>,
+    env_slot: u16,
+) -> bool {
     let callee = match p.functions.get_cloned(fn_id.to_u64()) {
         .Some(f) => f
         .None => return false
     }
-    if callee.param_count != 2 {
+    if callee.param_count != env_slot + 1u16 {
         return false
     }
     let start = callee.entry_pc.to_u64()
@@ -678,10 +695,13 @@ priv fn fn_env_non_escaping(p: Program, fn_id: u32, entry_state: Vec<u8>) -> boo
             .Some(i) => i
             .None => return false
         }
-        let unsafe = if inst.op == .ArrGet && inst.b == 1 && inst.a != 1 && inst.c != 1 {
+        let unsafe = if inst.op == .ArrGet
+            && inst.b == env_slot
+            && inst.a != env_slot
+            && inst.c != env_slot {
             false
         } else {
-            inst_mentions_reg(inst, 1)
+            inst_mentions_reg(inst, env_slot)
         }
         if unsafe {
             return false
@@ -739,7 +759,10 @@ priv fn ref_env_mark_mention(
                 phi[idx] = pcu
             }
         }
-    } else if inst.op == .RefUpdate && inst.c == reg && inst.a != reg && inst.b != reg {
+    } else if is_env_reuse_site(inst.op)
+        && inst.c == reg
+        && inst.a != reg
+        && inst.b != reg {
         let pcu = pc.to_u32() + 1u32
         let view = std.Vec.view_of_mut(mut s.u_info)
         let cur = view[idx]
@@ -803,10 +826,19 @@ priv fn ref_env_callback_ok(
     fn_id: u32,
     entry_state: Vec<u8>,
     mut cache: Vec<u8>,
+    env_slot: u16,
 ) -> bool {
     let idx = fn_id.to_u64()
     if idx >= p.functions.len() {
         return false
+    }
+    match p.functions.get_cloned(idx) {
+        .Some(f) => {
+            if f.param_count != env_slot + 1u16 {
+                return false
+            }
+        }
+        .None => return false
     }
     let cached = match cache.get_cloned(idx) {
         .Some(v) => v
@@ -815,7 +847,7 @@ priv fn ref_env_callback_ok(
     if cached != 0u8 {
         return cached == 2u8
     }
-    let ok = fn_env_non_escaping(p, fn_id, entry_state)
+    let ok = fn_env_non_escaping(p, fn_id, entry_state, env_slot)
     let view = std.Vec.view_of_mut(mut cache)
     view[idx] = if ok { 2u8 } else { 1u8 }
     ok
@@ -840,7 +872,7 @@ priv fn compute_ref_env_range(
             .Some(i) => i
             .None => return
         }
-        if inst.op == .RefUpdate {
+        if is_env_reuse_site(inst.op) {
             if !has_cand || inst.c > max_cand {
                 max_cand = inst.c
             }
@@ -949,7 +981,7 @@ priv fn compute_ref_env_range(
             .Some(i) => i
             .None => return
         }
-        if inst.op == .RefUpdate {
+        if is_env_reuse_site(inst.op) {
             let ri = inst.c.to_u64()
             let au = a_v[ri]
             let uu = u_v[ri]
@@ -969,8 +1001,15 @@ priv fn compute_ref_env_range(
                     } else {
                         jm_v[scan2 - start].to_u64() <= apc
                     }
+                    let env_slot: u16 = if inst.op == .RefUpdate { 1u16 } else { 2u16 }
                     if p_ok && jump_ok {
-                        if ref_env_callback_ok(p, inst.imm, entry_state, mut fn_cache) {
+                        if ref_env_callback_ok(
+                            p,
+                            inst.imm,
+                            entry_state,
+                            mut fn_cache,
+                            env_slot,
+                        ) {
                             let fview = std.Vec.view_of_mut(mut flags)
                             fview[scan2] = 1u8
                         }
@@ -982,9 +1021,11 @@ priv fn compute_ref_env_range(
     }
 }
 
-/// Precomputes, for every instruction PC, whether a RefUpdate there is backed
-/// by a statically proven fresh, dead, non-escaping capture env. Crafted
-/// bytecode that fails either proof simply keeps env_idx disabled.
+/// Precomputes, for every instruction PC, whether a RefUpdate or synchronous
+/// array callback (ArrMap/ArrFilter/ArrFind) there is backed by a statically
+/// proven fresh, dead, non-escaping capture env. Crafted bytecode that fails
+/// either proof simply keeps env_idx disabled. Effect.forEach is not a
+/// candidate (see `is_env_reuse_site`).
 priv fn compute_ref_env_reuse(p: Program) -> Vec<u8> {
     let code_len = p.code.len()
     let flags: Vec<u8> = Vec.with_capacity(code_len)
@@ -1486,12 +1527,15 @@ pub fn Vm.array_set_checked(mut vm: Vm, idx: u32, pos: u64, value: Value) -> Res
     .Ok(())
 }
 
-/// Reclaims a dead Ref.update capture env when it is still the newest array
-/// arena allocation. Compiler-generated Ref.update callbacks only copy the
-/// hidden env into locals and never expose its handle to user code, so if no
-/// later array was allocated the env span can be truncated away. Charged
-/// arena capacity is intentionally retained as a high-water mark, so a later
-/// reuse at the same depth does not double-charge `memory_bytes`.
+/// Reclaims a dead capture env when it is still the newest array arena
+/// allocation. Provably non-escaping callbacks only read captured values from
+/// the env and never expose its handle to user code, so if no later array was
+/// allocated the env span can be truncated away. ArrFind allocates no result
+/// array and therefore reclaims normally; ArrMap/ArrFilter allocate their
+/// result array after the env, so the top-of-arena check keeps them intact
+/// (the env is not top-of-arena) and only the env-reuse static flag is set.
+/// Charged arena capacity is intentionally retained as a high-water mark, so
+/// a later reuse at the same depth does not double-charge `memory_bytes`.
 priv fn reclaim_ref_env(mut vm: Vm, env_idx: u32) {
     if env_idx == std.u32.MAX {
         return
@@ -2917,13 +2961,14 @@ priv fn dispatch_failure(mut vm: Vm, payload: Value) -> Option<u32> {
                         result_idx: 0
                         env: Value.Unit
                         fn_id: 0
-                        found_val: Value.Unit
+                        env_idx: std.u32.MAX
                         frame_depth: std.u32.MAX
                         ret_pc: 0
                         ret_dst: 0
                     }
                 }
                 if st.frame_depth.to_u64() > target_depth {
+                    reclaim_ref_env(mut vm, st.env_idx)
                     vm.array_ops.truncate(n - 1)
                 } else {
                     clean_ops = false
@@ -5279,7 +5324,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             result_idx: 0
                             env: Value.Unit
                             fn_id: 0
-                            found_val: Value.Unit
+                            env_idx: std.u32.MAX
                             frame_depth: 0
                             ret_pc: 0
                             ret_dst: 0
@@ -5344,6 +5389,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                     if mut_finish {
                         vm.array_ops.truncate(nops - 1)
+                        reclaim_ref_env(mut vm, state.env_idx)
                         write_reg(mut vm, callee_frame.base, state.ret_dst, mut_result)
                         vm.pc = state.ret_pc
                         continue(state.ret_pc)
@@ -5360,7 +5406,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         result_idx: state.result_idx
                         env: state.env
                         fn_id: state.fn_id
-                        found_val: state.found_val
+                        env_idx: state.env_idx
                         frame_depth: state.frame_depth
                         ret_pc: state.ret_pc
                         ret_dst: state.ret_dst
@@ -5385,6 +5431,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         }
                         .Err(failure) => {
                             vm.array_ops.truncate(nops - 1)
+                            reclaim_ref_env(mut vm, state.env_idx)
                             match route_op_fail(mut vm, failure) {
                                 .Handler { target } => continue(target),
                                 .Failed { error } => {
@@ -6133,7 +6180,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     result_idx
                     env: env_v
                     fn_id: inst.imm
-                    found_val: Value.Unit
+                    env_idx: std.u32.MAX
                     frame_depth: 0
                     ret_pc: pc + 1
                     ret_dst: inst.a
@@ -6173,6 +6220,18 @@ priv fn run(mut vm: Vm) -> VmStatus {
             .ArrMap | .ArrFilter | .ArrFind => {
                 let arr_v = read_reg(vm, base, inst.b)
                 let env_v = read_reg(vm, base, inst.c)
+                let reuse_env = match vm.ref_env_reuse.get_cloned(pc.to_u64()) {
+                    .Some(flag) => flag == 1u8
+                    .None => false
+                }
+                let env_idx = if reuse_env {
+                    match env_v {
+                        .Array { idx } => idx
+                        _ => std.u32.MAX
+                    }
+                } else {
+                    std.u32.MAX
+                }
                 let arr_idx = match arr_v {
                     .Array { idx } => idx
                     _ => {
@@ -6223,6 +6282,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     } else {
                         Value.Array { idx: result_idx }
                     }
+                    reclaim_ref_env(mut vm, env_idx)
                     write_reg(mut vm, base, inst.a, result)
                     continue(pc + 1)
                 }
@@ -6234,7 +6294,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     result_idx
                     env: env_v
                     fn_id: inst.imm
-                    found_val: Value.Unit
+                    env_idx
                     frame_depth: 0
                     ret_pc: pc + 1
                     ret_dst: inst.a
@@ -6264,6 +6324,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         if nops > 0 {
                             vm.array_ops.truncate(nops - 1)
                         }
+                        reclaim_ref_env(mut vm, env_idx)
                         match route_failure_outcome(mut vm, failure, pc) {
                             .Continue { target } => continue(target),
                             .Stop { status } => return status,
