@@ -6157,10 +6157,589 @@ priv fn exec_schedule(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcom
     }
 }
 
+@derive(Copy)
+priv struct HotSlice {
+    pc: u32
+    fuel: u64
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn run_hot_slice(
+    code: [Inst],
+    consts: [Value],
+    mut regs: [Value],
+    arr_spans: [SpanRange],
+    arr_elems: [Value],
+    base: u32,
+    pc_in: u32,
+    fuel_in: u64,
+) -> HotSlice {
+    let pc = pc_in
+    let fuel = fuel_in
+    loop {
+        if fuel == 0 {
+            return HotSlice { pc, fuel }
+        }
+        let pc64 = pc.to_u64()
+        if pc64 >= code.len() {
+            return HotSlice { pc, fuel }
+        }
+        let inst = code[pc64]
+        match inst.op {
+            .LdConst => {
+                fuel -= 1
+                let imm = inst.imm.to_u64()
+                let v = if imm < consts.len() {
+                    consts[imm]
+                } else {
+                    Value.Unit
+                }
+                let at = base.to_u64() + inst.a.to_u64()
+                if at < regs.len() {
+                    regs[at] = v
+                }
+                pc += 1
+            }
+            .Move => {
+                fuel -= 1
+                let src = base.to_u64() + inst.b.to_u64()
+                let v = if src < regs.len() {
+                    regs[src]
+                } else {
+                    Value.Unit
+                }
+                let at = base.to_u64() + inst.a.to_u64()
+                if at < regs.len() {
+                    regs[at] = v
+                }
+                pc += 1
+            }
+            .MoveLdConst => {
+                fuel -= 1
+                let src = base.to_u64() + inst.b.to_u64()
+                let v = if src < regs.len() {
+                    regs[src]
+                } else {
+                    Value.Unit
+                }
+                let at = base.to_u64() + inst.a.to_u64()
+                if at < regs.len() {
+                    regs[at] = v
+                }
+                if fuel == 0 {
+                    return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                let imm = inst.imm.to_u64()
+                let v2 = if imm < consts.len() {
+                    consts[imm]
+                } else {
+                    Value.Unit
+                }
+                let at2 = base.to_u64() + inst.c.to_u64()
+                if at2 < regs.len() {
+                    regs[at2] = v2
+                }
+                pc += 1
+            }
+            .LdConstMove => {
+                fuel -= 1
+                let imm = inst.imm.to_u64()
+                let v = if imm < consts.len() {
+                    consts[imm]
+                } else {
+                    Value.Unit
+                }
+                let at = base.to_u64() + inst.a.to_u64()
+                if at < regs.len() {
+                    regs[at] = v
+                }
+                if fuel == 0 {
+                    return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                let src = base.to_u64() + inst.c.to_u64()
+                let v2 = if src < regs.len() {
+                    regs[src]
+                } else {
+                    Value.Unit
+                }
+                let at2 = base.to_u64() + inst.b.to_u64()
+                if at2 < regs.len() {
+                    regs[at2] = v2
+                }
+                pc += 1
+            }
+            .MoveMove => {
+                fuel -= 1
+                let src = base.to_u64() + inst.b.to_u64()
+                let v = if src < regs.len() {
+                    regs[src]
+                } else {
+                    Value.Unit
+                }
+                let at = base.to_u64() + inst.a.to_u64()
+                if at < regs.len() {
+                    regs[at] = v
+                }
+                if fuel == 0 {
+                    return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                let src2 = base.to_u64() + inst.imm.to_u16().to_u64()
+                let v2 = if src2 < regs.len() {
+                    regs[src2]
+                } else {
+                    Value.Unit
+                }
+                let at2 = base.to_u64() + inst.c.to_u64()
+                if at2 < regs.len() {
+                    regs[at2] = v2
+                }
+                pc += 1
+            }
+            .Add => {
+                let lhs_at = base.to_u64() + inst.b.to_u64()
+                let rhs_at = base.to_u64() + inst.c.to_u64()
+                let lhs = if lhs_at < regs.len() {
+                    regs[lhs_at]
+                } else {
+                    Value.Unit
+                }
+                let rhs = if rhs_at < regs.len() {
+                    regs[rhs_at]
+                } else {
+                    Value.Unit
+                }
+                let a = match lhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                let b = match rhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                let r = a + b
+                if ((r ^ a) & (r ^ b)) < 0 {
+                    return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                let dst_at = base.to_u64() + inst.a.to_u64()
+                if dst_at < regs.len() {
+                    regs[dst_at] = Value.Int { value: r }
+                }
+                pc += 1
+            }
+            .Sub => {
+                let lhs_at = base.to_u64() + inst.b.to_u64()
+                let rhs_at = base.to_u64() + inst.c.to_u64()
+                let lhs = if lhs_at < regs.len() {
+                    regs[lhs_at]
+                } else {
+                    Value.Unit
+                }
+                let rhs = if rhs_at < regs.len() {
+                    regs[rhs_at]
+                } else {
+                    Value.Unit
+                }
+                let a = match lhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                let b = match rhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                let r = a - b
+                if ((a ^ b) & (a ^ r)) < 0 {
+                    return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                let dst_at = base.to_u64() + inst.a.to_u64()
+                if dst_at < regs.len() {
+                    regs[dst_at] = Value.Int { value: r }
+                }
+                pc += 1
+            }
+            .Mul => {
+                let lhs_at = base.to_u64() + inst.b.to_u64()
+                let rhs_at = base.to_u64() + inst.c.to_u64()
+                let lhs = if lhs_at < regs.len() {
+                    regs[lhs_at]
+                } else {
+                    Value.Unit
+                }
+                let rhs = if rhs_at < regs.len() {
+                    regs[rhs_at]
+                } else {
+                    Value.Unit
+                }
+                let a = match lhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                let b = match rhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                let range_check = (a ^ (a >> 63)) | (b ^ (b >> 63))
+                if range_check.to_u64() > 0x7fffffffu64 {
+                    return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                let dst_at = base.to_u64() + inst.a.to_u64()
+                if dst_at < regs.len() {
+                    regs[dst_at] = Value.Int { value: a * b }
+                }
+                pc += 1
+            }
+            .Mod => {
+                let lhs_at = base.to_u64() + inst.b.to_u64()
+                let rhs_at = base.to_u64() + inst.c.to_u64()
+                let lhs = if lhs_at < regs.len() {
+                    regs[lhs_at]
+                } else {
+                    Value.Unit
+                }
+                let rhs = if rhs_at < regs.len() {
+                    regs[rhs_at]
+                } else {
+                    Value.Unit
+                }
+                let a = match lhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                let b = match rhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                if b == 0 || (a == std.i64.MIN && b == -1) {
+                    return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                let dst_at = base.to_u64() + inst.a.to_u64()
+                if dst_at < regs.len() {
+                    regs[dst_at] = Value.Int { value: a % b }
+                }
+                pc += 1
+            }
+            .Eq => {
+                let lhs_at = base.to_u64() + inst.b.to_u64()
+                let rhs_at = base.to_u64() + inst.c.to_u64()
+                let lhs = if lhs_at < regs.len() {
+                    regs[lhs_at]
+                } else {
+                    Value.Unit
+                }
+                let rhs = if rhs_at < regs.len() {
+                    regs[rhs_at]
+                } else {
+                    Value.Unit
+                }
+                let a = match lhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                let b = match rhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                let dst_at = base.to_u64() + inst.a.to_u64()
+                if dst_at < regs.len() {
+                    regs[dst_at] = Value.Bool { value: a == b }
+                }
+                pc += 1
+            }
+            .Ne => {
+                let lhs_at = base.to_u64() + inst.b.to_u64()
+                let rhs_at = base.to_u64() + inst.c.to_u64()
+                let lhs = if lhs_at < regs.len() {
+                    regs[lhs_at]
+                } else {
+                    Value.Unit
+                }
+                let rhs = if rhs_at < regs.len() {
+                    regs[rhs_at]
+                } else {
+                    Value.Unit
+                }
+                let a = match lhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                let b = match rhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                let dst_at = base.to_u64() + inst.a.to_u64()
+                if dst_at < regs.len() {
+                    regs[dst_at] = Value.Bool { value: a != b }
+                }
+                pc += 1
+            }
+            .Lt => {
+                let lhs_at = base.to_u64() + inst.b.to_u64()
+                let rhs_at = base.to_u64() + inst.c.to_u64()
+                let lhs = if lhs_at < regs.len() {
+                    regs[lhs_at]
+                } else {
+                    Value.Unit
+                }
+                let rhs = if rhs_at < regs.len() {
+                    regs[rhs_at]
+                } else {
+                    Value.Unit
+                }
+                let a = match lhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                let b = match rhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                let dst_at = base.to_u64() + inst.a.to_u64()
+                if dst_at < regs.len() {
+                    regs[dst_at] = Value.Bool { value: a < b }
+                }
+                pc += 1
+            }
+            .Le => {
+                let lhs_at = base.to_u64() + inst.b.to_u64()
+                let rhs_at = base.to_u64() + inst.c.to_u64()
+                let lhs = if lhs_at < regs.len() {
+                    regs[lhs_at]
+                } else {
+                    Value.Unit
+                }
+                let rhs = if rhs_at < regs.len() {
+                    regs[rhs_at]
+                } else {
+                    Value.Unit
+                }
+                let a = match lhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                let b = match rhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                let dst_at = base.to_u64() + inst.a.to_u64()
+                if dst_at < regs.len() {
+                    regs[dst_at] = Value.Bool { value: a <= b }
+                }
+                pc += 1
+            }
+            .Gt => {
+                let lhs_at = base.to_u64() + inst.b.to_u64()
+                let rhs_at = base.to_u64() + inst.c.to_u64()
+                let lhs = if lhs_at < regs.len() {
+                    regs[lhs_at]
+                } else {
+                    Value.Unit
+                }
+                let rhs = if rhs_at < regs.len() {
+                    regs[rhs_at]
+                } else {
+                    Value.Unit
+                }
+                let a = match lhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                let b = match rhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                let dst_at = base.to_u64() + inst.a.to_u64()
+                if dst_at < regs.len() {
+                    regs[dst_at] = Value.Bool { value: a > b }
+                }
+                pc += 1
+            }
+            .Ge => {
+                let lhs_at = base.to_u64() + inst.b.to_u64()
+                let rhs_at = base.to_u64() + inst.c.to_u64()
+                let lhs = if lhs_at < regs.len() {
+                    regs[lhs_at]
+                } else {
+                    Value.Unit
+                }
+                let rhs = if rhs_at < regs.len() {
+                    regs[rhs_at]
+                } else {
+                    Value.Unit
+                }
+                let a = match lhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                let b = match rhs {
+                    .Int { value } => value
+                    _ => return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                let dst_at = base.to_u64() + inst.a.to_u64()
+                if dst_at < regs.len() {
+                    regs[dst_at] = Value.Bool { value: a >= b }
+                }
+                pc += 1
+            }
+            .Jmp => {
+                fuel -= 1
+                pc = inst.imm
+            }
+            .JmpIfFalse => {
+                let cond_at = base.to_u64() + inst.a.to_u64()
+                let cond = if cond_at < regs.len() {
+                    regs[cond_at]
+                } else {
+                    Value.Unit
+                }
+                let truth = match cond {
+                    .Unit => false
+                    .Null => false
+                    .Bool { value } => value
+                    .Int { value } => value != 0
+                    _ => return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                if !truth {
+                    pc = inst.imm
+                } else {
+                    pc += 1
+                }
+            }
+            .JmpIfTrue => {
+                let cond_at = base.to_u64() + inst.a.to_u64()
+                let cond = if cond_at < regs.len() {
+                    regs[cond_at]
+                } else {
+                    Value.Unit
+                }
+                let truth = match cond {
+                    .Unit => false
+                    .Null => false
+                    .Bool { value } => value
+                    .Int { value } => value != 0
+                    _ => return HotSlice { pc, fuel }
+                }
+                fuel -= 1
+                if truth {
+                    pc = inst.imm
+                } else {
+                    pc += 1
+                }
+            }
+            .ArrLen => {
+                let src_at = base.to_u64() + inst.b.to_u64()
+                let v = if src_at < regs.len() {
+                    regs[src_at]
+                } else {
+                    Value.Unit
+                }
+                let arr_idx = match v {
+                    .Array { idx } => idx
+                    _ => return HotSlice { pc, fuel }
+                }
+                if arr_idx.to_u64() >= arr_spans.len() {
+                    return HotSlice { pc, fuel }
+                }
+                let sp = arr_spans[arr_idx.to_u64()]
+                fuel -= 1
+                let dst_at = base.to_u64() + inst.a.to_u64()
+                if dst_at < regs.len() {
+                    regs[dst_at] = Value.Int { value: sp.len.to_i64() }
+                }
+                pc += 1
+            }
+            .ArrGet => {
+                let arr_at = base.to_u64() + inst.b.to_u64()
+                let index_at = base.to_u64() + inst.c.to_u64()
+                let arr_v = if arr_at < regs.len() {
+                    regs[arr_at]
+                } else {
+                    Value.Unit
+                }
+                let index_v = if index_at < regs.len() {
+                    regs[index_at]
+                } else {
+                    Value.Unit
+                }
+                let arr_idx = match arr_v {
+                    .Array { idx } => idx
+                    _ => return HotSlice { pc, fuel }
+                }
+                let pos = match index_v {
+                    .Int { value } => {
+                        if value >= 0 {
+                            value.to_u64()
+                        } else {
+                            return HotSlice { pc, fuel }
+                        }
+                    }
+                    _ => return HotSlice { pc, fuel }
+                }
+                if arr_idx.to_u64() >= arr_spans.len() {
+                    return HotSlice { pc, fuel }
+                }
+                let sp = arr_spans[arr_idx.to_u64()]
+                if pos >= sp.len.to_u64() {
+                    return HotSlice { pc, fuel }
+                }
+                let elem_at = sp.off.to_u64() + pos
+                if elem_at >= arr_elems.len() {
+                    return HotSlice { pc, fuel }
+                }
+                let v = arr_elems[elem_at]
+                fuel -= 1
+                let dst_at = base.to_u64() + inst.a.to_u64()
+                if dst_at < regs.len() {
+                    regs[dst_at] = v
+                }
+                pc += 1
+            }
+            _ => return HotSlice { pc, fuel }
+        }
+    }
+}
+
 priv fn run(mut vm: Vm) -> VmStatus {
     let code_view = std.Vec.view_of(vm.program.code)
     let const_view = std.Vec.view_of(vm.program.const_pool)
-    loop (pc: u32 = vm.pc) {
+    loop (run_hot: bool = true, pc: u32 = vm.pc) {
+        if run_hot {
+            let hot = {
+                let regs_view = std.Vec.view_of_mut(mut vm.regs)
+                let spans_view = std.Vec.view_of(vm.arrays.spans)
+                let elems_view = std.Vec.view_of(vm.arrays.elems)
+                run_hot_slice(
+                    code_view,
+                    const_view,
+                    mut regs_view,
+                    spans_view,
+                    elems_view,
+                    vm.frame_base,
+                    pc,
+                    vm.fuel_remaining,
+                )
+            }
+            vm.pc = hot.pc
+            vm.fuel_remaining = hot.fuel
+            if hot.fuel == 0 {
+                return limit_status_at(mut vm, .Fuel, hot.pc)
+            }
+            continue(false, hot.pc)
+        }
         if vm.fuel_remaining == 0 {
             return limit_status_at(mut vm, .Fuel, pc)
         }
@@ -6185,12 +6764,12 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     Value.Unit
                 }
                 write_reg(mut vm, base, inst.a, v)
-                continue(pc + 1)
+                continue(true, pc + 1)
             }
             .Move => {
                 let v = read_reg(vm, base, inst.b)
                 write_reg(mut vm, base, inst.a, v)
-                continue(pc + 1)
+                continue(true, pc + 1)
             }
             .MoveLdConst => {
                 let v = read_reg(vm, base, inst.b)
@@ -6206,7 +6785,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     Value.Unit
                 }
                 write_reg(mut vm, base, inst.c, v2)
-                continue(pc + 1)
+                continue(true, pc + 1)
             }
             .LdConstMove => {
                 let imm = inst.imm.to_u64()
@@ -6222,7 +6801,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 vm.fuel_remaining -= 1
                 let v2 = read_reg(vm, base, inst.c)
                 write_reg(mut vm, base, inst.b, v2)
-                continue(pc + 1)
+                continue(true, pc + 1)
             }
             .MoveMove => {
                 let v = read_reg(vm, base, inst.b)
@@ -6233,7 +6812,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 vm.fuel_remaining -= 1
                 let v2 = read_reg(vm, base, inst.imm.to_u16())
                 write_reg(mut vm, base, inst.c, v2)
-                continue(pc + 1)
+                continue(true, pc + 1)
             }
             .Add | .Sub | .Mul | .Div | .Mod | .StrConcat | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
                 let lhs = read_reg(vm, base, inst.b)
@@ -6275,11 +6854,11 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 match outcome {
                     .Ok(v) => {
                         write_reg(mut vm, base, inst.a, v)
-                        continue(pc + 1)
+                        continue(true, pc + 1)
                     }
                     .Err(failure) => {
                         match route_op_fail(mut vm, failure) {
-                            .Handler { target } => continue(target),
+                            .Handler { target } => continue(true, target),
                             .Failed { error } => {
                                 vm.pc = pc
                                 return slice_failed(error)
@@ -6291,639 +6870,71 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                 }
             }
-            .Neg | .Not => {
-                let src = read_reg(vm, base, inst.b)
-                match eval_unary(vm, inst.op, src) {
-                    .Ok(v) => {
-                        write_reg(mut vm, base, inst.a, v)
-                        continue(pc + 1)
-                    }
-                    .Err(failure) => {
-                        match route_op_fail(mut vm, failure) {
-                            .Handler { target } => continue(target),
-                            .Failed { error } => {
-                                vm.pc = pc
-                                return slice_failed(error)
-                            }
-                            .Limit { kind } => {
-                                return limit_status_at(mut vm, kind, pc)
-                            }
-                        }
-                    }
-                }
+            .Neg | .Not => match exec_neg_not(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
-            .Jmp => continue(inst.imm),
+            .Jmp => continue(true, inst.imm),
             .JmpIfFalse => {
                 let cond = read_reg(vm, base, inst.a)
                 if !truthy(vm, cond) {
-                    continue(inst.imm)
+                    continue(true, inst.imm)
                 }
-                continue(pc + 1)
+                continue(true, pc + 1)
             }
             .JmpIfTrue => {
                 let cond = read_reg(vm, base, inst.a)
                 if truthy(vm, cond) {
-                    continue(inst.imm)
+                    continue(true, inst.imm)
                 }
-                continue(pc + 1)
+                continue(true, pc + 1)
             }
-            .CallFn => {
-                let callee = match vm.program.functions.get_cloned(inst.imm.to_u64()) {
-                    .Some(f) => f
-                    .None => match route_runtime_message(mut vm, "TypeError: invalid call target") {
-                        .Handler { target } => continue(target),
-                        .Failed { error } => {
-                            vm.pc = pc
-                            return slice_failed(error)
-                        }
-                        .Limit { kind } => {
-                            return limit_status_at(mut vm, kind, pc)
-                        }
-                    }
-                }
-                let cur = match vm.frames.get_cloned(vm.frames.len() - 1) {
-                    .Some(f) => f
-                    .None => match route_runtime_message(mut vm, "TypeError: missing call frame") {
-                        .Handler { target } => continue(target),
-                        .Failed { error } => {
-                            vm.pc = pc
-                            return slice_failed(error)
-                        }
-                        .Limit { kind } => {
-                            return limit_status_at(mut vm, kind, pc)
-                        }
-                    }
-                }
-                if inst.c != callee.param_count {
-                    match route_runtime_message(mut vm, "TypeError: argument count mismatch") {
-                        .Handler { target } => continue(target),
-                        .Failed { error } => {
-                            vm.pc = pc
-                            return slice_failed(error)
-                        }
-                        .Limit { kind } => {
-                            return limit_status_at(mut vm, kind, pc)
-                        }
-                    }
-                }
-                if vm.frames.len() >= vm.limits.max_call_depth.to_u64() {
-                    return limit_status_at(mut vm, .CallDepth, pc)
-                }
-                let caller_base = cur.base
-                let new_base = match grow_call_frame(
-                    mut vm,
-                    caller_base,
-                    cur.reg_count,
-                    callee.reg_count,
-                    0u64,
-                ) {
-                    .Ok(v) => v
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-                let i: u16 = 0
-                while i < inst.c {
-                    let arg = read_reg(vm, caller_base, inst.b + i)
-                    write_reg(mut vm, new_base, i, arg)
-                    i += 1
-                }
-                vm.frames.push(Frame {
-                    fn_id: inst.imm
-                    ret_pc: pc + 1
-                    ret_dst: inst.a
-                    base: new_base
-                    reg_count: callee.reg_count
-                    handler_base: vm.handlers.len().to_u32()
-                    sync_cb: false
-                    ref_update: false
-                })
-                vm.frame_base = new_base
-                vm.pc = callee.entry_pc
-                continue(callee.entry_pc)
+            .CallFn => match exec_call_fn(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
-            .Ret => {
-                let value = read_reg(vm, base, inst.a)
-                let depth = vm.frames.len()
-                if depth <= 1 {
-                    vm.pc = pc
-                    return slice_done(value)
-                }
-                let callee_frame = match vm.frames.get_cloned(depth - 2) {
-                    .Some(f) => f
-                    .None => match route_runtime_message(mut vm, "TypeError: missing caller frame") {
-                        .Handler { target } => continue(target),
-                        .Failed { error } => {
-                            vm.pc = pc
-                            return slice_failed(error)
-                        }
-                        .Limit { kind } => {
-                            return limit_status_at(mut vm, kind, pc)
-                        }
-                    }
-                }
-                let finished = match vm.frames.get_cloned(depth - 1) {
-                    .Some(f) => f
-                    .None => Frame { fn_id: 0, ret_pc: 0, ret_dst: 0, base: 0, reg_count: 0, handler_base: 0, sync_cb: false, ref_update: false }
-                }
-                if vm.handlers.len() > finished.handler_base.to_u64() {
-                    vm.handlers.truncate(finished.handler_base.to_u64())
-                }
-                if finished.ref_update {
-                    vm.frames.truncate(depth - 1)
-                    vm.frame_base = callee_frame.base
-                    zero_regs(mut vm, finished.base, finished.reg_count)
-                    let nrefs = vm.ref_updates.len()
-                    if nrefs == 0 {
-                        match route_message_outcome(mut vm, "TypeError: missing Ref.update state", pc) {
-                            .Continue { target } => continue(target),
-                            .Stop { status } => return status,
-                        }
-                    }
-                    let st = match vm.ref_updates.get_cloned(nrefs - 1) {
-                        .Some(st) => st
-                        .None => RefUpdateState { ref_idx: 0, frame_depth: 0, env_idx: std.u32.MAX }
-                    }
-                    vm.ref_updates.truncate(nrefs - 1)
-                    let ci = st.ref_idx.to_u64()
-                    if ci < vm.refs.cells.len() {
-                        let view = std.Vec.view_of_mut(mut vm.refs.cells)
-                        view[ci] = value
-                    }
-                    write_reg(mut vm, callee_frame.base, finished.ret_dst, value)
-                    reclaim_ref_env(mut vm, st.env_idx)
-                    vm.pc = finished.ret_pc
-                    continue(finished.ret_pc)
-                }
-                if finished.sync_cb {
-                    let nops = vm.array_ops.len()
-                    if nops == 0 {
-                        zero_regs(mut vm, finished.base, finished.reg_count)
-                        vm.frames.truncate(depth - 1)
-                        vm.frame_base = callee_frame.base
-                        match route_runtime_message(mut vm, "TypeError: missing array callback state") {
-                            .Handler { target } => continue(target),
-                            .Failed { error } => {
-                                vm.pc = pc
-                                return slice_failed(error)
-                            }
-                            .Limit { kind } => {
-                                return limit_status_at(mut vm, kind, pc)
-                            }
-                        }
-                    }
-                    let state = match vm.array_ops.get_cloned(nops - 1) {
-                        .Some(st) => st
-                        .None => ArrayOpState {
-                            kind: .Map
-                            arr_idx: 0
-                            arr_len: 0
-                            next_index: 0
-                            result_idx: 0
-                            env: Value.Unit
-                            fn_id: 0
-                            entry_pc: std.u32.MAX
-                            env_idx: std.u32.MAX
-                            frame_depth: 0
-                            ret_pc: 0
-                            ret_dst: 0
-                        }
-                    }
-                    let cur_index = state.next_index
-                    let next_index = cur_index + 1
-                    let mut_finish = false
-                    let mut_result: Value = Value.Unit
-                    match state.kind {
-                        .Map => {
-                            vm.array_set_inbounds(state.result_idx, cur_index, value)
-                            if next_index >= state.arr_len {
-                                mut_finish = true
-                                mut_result = Value.Array { idx: state.result_idx }
-                            }
-                        }
-                        .Filter => {
-                            if truthy(vm, value) {
-                                let item = match vm.array_get(state.arr_idx, cur_index.to_u64()) {
-                                    .Some(v) => v
-                                    .None => Value.Unit
-                                }
-                                match vm.array_append_checked(state.result_idx, item) {
-                                    .Ok(_) => {}
-                                    .Err(kind) => {
-                                        zero_regs(mut vm, finished.base, finished.reg_count)
-                                        vm.frames.truncate(depth - 1)
-                                        vm.frame_base = callee_frame.base
-                                        vm.array_ops.truncate(nops - 1)
-                                        reclaim_ref_env_with_result(mut vm, state.env_idx, state.result_idx)
-                                        return limit_status_at(mut vm, kind, pc)
-                                    }
-                                }
-                            }
-                            if next_index >= state.arr_len {
-                                mut_finish = true
-                                mut_result = Value.Array { idx: state.result_idx }
-                            }
-                        }
-                        .Find => {
-                            if truthy(vm, value) {
-                                mut_finish = true
-                                mut_result = match vm.array_get(state.arr_idx, cur_index.to_u64()) {
-                                    .Some(v) => v
-                                    .None => Value.Unit
-                                }
-                            } else if next_index >= state.arr_len {
-                                mut_finish = true
-                                mut_result = Value.Unit
-                            }
-                        }
-                        .ForEach => {
-                            vm.array_set_inbounds(state.result_idx, cur_index, value)
-                            if next_index >= state.arr_len {
-                                mut_finish = true
-                                mut_result = Value.Array { idx: state.result_idx }
-                            }
-                        }
-                    }
-                    if mut_finish {
-                        zero_regs(mut vm, finished.base, finished.reg_count)
-                        vm.frames.truncate(depth - 1)
-                        vm.frame_base = callee_frame.base
-                        vm.array_ops.truncate(nops - 1)
-                        match state.kind {
-                            .Map | .Filter => {
-                                let idx = reclaim_ref_env_result(mut vm, state.env_idx, state.result_idx)
-                                mut_result = Value.Array { idx }
-                            }
-                            .Find => reclaim_ref_env(mut vm, state.env_idx)
-                            .ForEach => {}
-                        }
-                        write_reg(mut vm, callee_frame.base, state.ret_dst, mut_result)
-                        vm.pc = state.ret_pc
-                        continue(state.ret_pc)
-                    }
-                    let next_item = match vm.array_get(state.arr_idx, next_index.to_u64()) {
-                        .Some(v) => v
-                        .None => Value.Unit
-                    }
-                    {
-                        let view = std.Vec.view_of_mut(mut vm.array_ops)
-                        view[nops - 1].next_index = next_index
-                    }
-                    let reusable = state.entry_pc != std.u32.MAX
-                        && state.frame_depth.to_u64() == depth
-                        && state.fn_id == finished.fn_id
-                        && state.ret_pc == finished.ret_pc
-                        && state.ret_dst == finished.ret_dst
-                        && vm.handlers.len() == finished.handler_base.to_u64()
-                    if reusable {
-                        zero_regs_from(mut vm, finished.base, 3u16, finished.reg_count)
-                        write_reg(mut vm, finished.base, 0, next_item)
-                        write_reg(mut vm, finished.base, 1, Value.Int { value: next_index.to_i64() })
-                        write_reg(mut vm, finished.base, 2, state.env)
-                        vm.frame_base = finished.base
-                        vm.pc = state.entry_pc
-                        continue(state.entry_pc)
-                    }
-                    {
-                        zero_regs(mut vm, finished.base, finished.reg_count)
-                        vm.frames.truncate(depth - 1)
-                        vm.frame_base = callee_frame.base
-                        match push_sync_callback_frame(
-                                mut vm,
-                                state.fn_id,
-                                next_item,
-                                next_index,
-                                state.env,
-                                state.ret_pc,
-                                state.ret_dst,
-                            ) {
-                                .Ok(entry_pc) => {
-                                    let view = std.Vec.view_of_mut(mut vm.array_ops)
-                                    view[nops - 1].frame_depth = vm.frames.len().to_u32()
-                                    continue(entry_pc)
-                                }
-                                .Err(failure) => {
-                                    vm.array_ops.truncate(nops - 1)
-                                    match state.kind {
-                                        .Map | .Filter => reclaim_ref_env_with_result(mut vm, state.env_idx, state.result_idx)
-                                        .Find => reclaim_ref_env(mut vm, state.env_idx)
-                                        .ForEach => {}
-                                    }
-                                    match route_op_fail(mut vm, failure) {
-                                        .Handler { target } => continue(target),
-                                        .Failed { error } => {
-                                            vm.pc = pc
-                                            return slice_failed(error)
-                                        }
-                                        .Limit { kind } => {
-                                            return limit_status_at(mut vm, kind, pc)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                }
-                vm.frames.truncate(depth - 1)
-                vm.frame_base = callee_frame.base
-                write_reg(mut vm, callee_frame.base, finished.ret_dst, value)
-                vm.pc = finished.ret_pc
-                continue(finished.ret_pc)
+            .Ret => match exec_ret(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
-            .Succeed => {
-                let value = read_reg(vm, base, inst.a)
-                vm.pc = pc
-                return slice_done(value)
-            }
-            .Fail => {
-                let value = read_reg(vm, base, inst.a)
-                match dispatch_failure(mut vm, value) {
-                    .Some(target) => continue(target),
-                    .None => {
-                        vm.pc = pc
-                        return slice_failed(value)
-                    }
-                }
+            .Succeed | .Fail => match exec_succeed_fail(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
             .CallSvc => match exec_call_svc(mut vm, inst, base, pc) {
-                .Continue { target } => continue(target)
+                .Continue { target } => continue(true, target)
                 .Stop { status } => return status
             }
-            .CallTool => {
-                if in_sync_callback(vm) {
-                    match route_message_outcome(mut vm, "TypeError: tool calls are not allowed in synchronous callbacks", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let call_args: Value = if inst.c == 1 {
-                    read_reg(vm, base, inst.b)
-                } else {
-                    Value.Unit
-                }
-                if value_has_internal(vm, call_args, 0, mut WireCheck { nodes_left: 100_000 }) {
-                    match route_message_outcome(mut vm, "TypeError: Ref and Fiber values cannot cross the host boundary", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                if vm.tool_calls_used >= vm.limits.max_tool_calls {
-                    return limit_status_at(mut vm, .ToolCalls, pc)
-                }
-                match charge_memory(mut vm, 32u64) {
-                    .Ok(_) => {}
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-                vm.tool_calls_used += 1
-                let call_id = vm.next_call_id
-                vm.next_call_id += 1
-                let args: Value = call_args
-                let af = vm.active_fiber.to_u64()
-                {
-                    let fview = std.Vec.view_of_mut(mut vm.fibers)
-                    if af < fview.len() {
-                        fview[af].state = FiberState.WaitingTools
-                        fview[af].pending_call_id = call_id
-                        fview[af].pending_dst = inst.a
-                        fview[af].pending_tool_id = inst.imm
-                        fview[af].pending_args = args
-                    }
-                }
-                vm.pc = pc
-                return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
+            .CallTool => match exec_call_tool(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
             .ForkAll => match exec_fork_all(mut vm, inst, base, pc) {
-                .Continue { target } => continue(target)
+                .Continue { target } => continue(true, target)
                 .Stop { status } => return status
             }
-            .AwaitAll => {
-                if in_sync_callback(vm) {
-                    match route_message_outcome(mut vm, "TypeError: await is not allowed in synchronous callbacks", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let af = vm.active_fiber.to_u64()
-                let gid: u32 = {
-                    let fview = std.Vec.view_of(vm.fibers)
-                    if af < fview.len() {
-                        fview[af].await_group
-                    } else {
-                        std.u32.MAX
-                    }
-                }
-                if gid == std.u32.MAX {
-                    match route_runtime_message(mut vm, "TypeError: AWAIT_ALL without FORK_ALL") {
-                        .Handler { target } => continue(target)
-                        .Failed { error } => {
-                            vm.pc = pc
-                            return slice_failed(error)
-                        }
-                        .Limit { kind } => {
-                            return limit_status_at(mut vm, kind, pc)
-                        }
-                    }
-                }
-                let group = match get_group(vm, gid) {
-                    .Some(g) => g
-                    .None => match route_runtime_message(mut vm, "TypeError: invalid AWAIT_ALL group") {
-                        .Handler { target } => continue(target)
-                        .Failed { error } => {
-                            vm.pc = pc
-                            return slice_failed(error)
-                        }
-                        .Limit { kind } => {
-                            return limit_status_at(mut vm, kind, pc)
-                        }
-                    }
-                }
-                if !group.active {
-                    match route_runtime_message(mut vm, "TypeError: AWAIT_ALL group is not active") {
-                        .Handler { target } => continue(target)
-                        .Failed { error } => {
-                            vm.pc = pc
-                            return slice_failed(error)
-                        }
-                        .Limit { kind } => {
-                            return limit_status_at(mut vm, kind, pc)
-                        }
-                    }
-                }
-                let handles_v = read_reg(vm, base, inst.b)
-                let handles_match = match handles_v {
-                    .Array { idx } => idx == group.handles_arr
-                    _ => false
-                }
-                if !handles_match {
-                    match route_runtime_message(mut vm, "TypeError: AWAIT_ALL handles mismatch") {
-                        .Handler { target } => continue(target)
-                        .Failed { error } => {
-                            vm.pc = pc
-                            return slice_failed(error)
-                        }
-                        .Limit { kind } => {
-                            return limit_status_at(mut vm, kind, pc)
-                        }
-                    }
-                }
-                if group.completed >= group.job_count {
-                    write_reg(mut vm, base, inst.a, Value.Array { idx: group.results_arr })
-                    deactivate_group(mut vm, gid)
-                    {
-                        let fview = std.Vec.view_of_mut(mut vm.fibers)
-                        if af < fview.len() {
-                            fview[af].await_group = std.u32.MAX
-                        }
-                    }
-                    continue(pc + 1)
-                }
-                {
-                    let gview = std.Vec.view_of_mut(mut vm.groups)
-                    if gid.to_u64() < gview.len() {
-                        gview[gid.to_u64()].waiting = true
-                        gview[gid.to_u64()].await_dst = inst.a
-                    }
-                }
-                {
-                    let fview = std.Vec.view_of_mut(mut vm.fibers)
-                    if af < fview.len() {
-                        fview[af].state = FiberState.WaitingFiber
-                    }
-                }
-                vm.pc = pc + 1
-                return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
+            .AwaitAll => match exec_await_all(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
-            .PushHandler => {
-                let len = vm.handlers.len()
-                let new_len = match try { len.checked_add(1u64)? } {
-                    .Ok(v) => v
-                    .Err(_) => {
-                        return limit_status_at(mut vm, .Memory, pc)
-                    }
-                }
-                let plan = match vec_growth_plan(
-                    vm.handlers_cap.to_u64(),
-                    new_len,
-                    mem_size_of_handler_entry(),
-                    2u64,
-                ) {
-                    .Ok(v) => v
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-                if plan.target > std.u32.MAX.to_u64() {
-                    return limit_status_at(mut vm, .Memory, pc)
-                }
-                match charge_memory(mut vm, plan.cost) {
-                    .Ok(_) => {}
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-                if plan.target > len {
-                    std.Vec.reserve(mut vm.handlers, plan.target - len)
-                }
-                vm.handlers_cap = plan.target.to_u32()
-                let saved = vm.handlers.len().to_u32()
-                vm.handlers.push(HandlerEntry {
-                    handler_pc: inst.imm
-                    frame_depth: vm.frames.len().to_u32()
-                    handler_depth: saved
-                })
-                continue(pc + 1)
+            .PushHandler | .PopHandler | .Catch => match exec_handlers(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
-            .PopHandler => {
-                let n = vm.handlers.len()
-                if n > 0 {
-                    vm.handlers.truncate(n - 1)
-                }
-                continue(pc + 1)
-            }
-            .Catch => {
-                let payload = match vm.pending_error {
-                    .Some(v) => v
-                    .None => Value.Unit
-                }
-                vm.pending_error = .None
-                let bound = unwrap_failure_payload(vm, payload)
-                write_reg(mut vm, base, inst.a, bound)
-                continue(pc + 1)
-            }
-            .ArrNew => {
-                match vm.array_new() {
-                    .Ok(idx) => {
-                        write_reg(mut vm, base, inst.a, Value.Array { idx })
-                        continue(pc + 1)
-                    }
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-            }
-            .ArrAlloc => {
-                let len_v = read_reg(vm, base, inst.b)
-                let len: u32 = match len_v {
-                    .Int { value } => {
-                        if value < 0 || value.to_u64() > std.u32.MAX.to_u64() {
-                            match route_message_outcome(mut vm, "TypeError: array length must be a non-negative integer", pc) {
-                                .Continue { target } => continue(target),
-                                .Stop { status } => return status,
-                            }
-                        } else {
-                            value.to_u32()
-                        }
-                    }
-                    _ => match route_message_outcome(mut vm, "TypeError: array length must be a non-negative integer", pc) {
-                        .Continue { target } => continue(target),
-                        .Stop { status } => return status,
-                    },
-                }
-                match vm.array_alloc(len) {
-                    .Ok(idx) => {
-                        write_reg(mut vm, base, inst.a, Value.Array { idx })
-                        continue(pc + 1)
-                    }
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-            }
-            .ObjNew => {
-                match vm.object_new() {
-                    .Ok(idx) => {
-                        write_reg(mut vm, base, inst.a, Value.Object { idx })
-                        continue(pc + 1)
-                    }
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
+            .ArrNew | .ArrAlloc | .ObjNew | .StrLen => match exec_alloc_ops(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
             .ArrLen => {
                 let v = read_reg(vm, base, inst.b)
                 match eval_arr_len(mut vm, v, inst.imm) {
                     .Ok(result) => {
                         write_reg(mut vm, base, inst.a, result)
-                        continue(pc + 1)
+                        continue(true, pc + 1)
                     }
                     .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target),
-                        .Stop { status } => return status,
-                    }
-                }
-            }
-            .StrLen => {
-                let v = read_reg(vm, base, inst.b)
-                match eval_str_len(vm, v) {
-                    .Ok(result) => {
-                        write_reg(mut vm, base, inst.a, result)
-                        continue(pc + 1)
-                    }
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target),
-                        .Stop { status } => return status,
+                        .Continue { target } => continue(true, target)
+                        .Stop { status } => return status
                     }
                 }
             }
@@ -6933,843 +6944,1460 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 match eval_arr_get(vm, arr_v, index_v) {
                     .Ok(result) => {
                         write_reg(mut vm, base, inst.a, result)
-                        continue(pc + 1)
+                        continue(true, pc + 1)
                     }
                     .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target),
-                        .Stop { status } => return status,
-                    }
-                }
-            }
-            .ArrSet => {
-                let arr_v = read_reg(vm, base, inst.a)
-                let index_v = read_reg(vm, base, inst.b)
-                let value = read_reg(vm, base, inst.c)
-                let idx = match arr_v {
-                    .Array { idx } => idx
-                    _ => {
-                        match route_message_outcome(mut vm, "TypeError: array assignment requires an array", pc) {
-                            .Continue { target } => continue(target),
-                            .Stop { status } => return status,
-                        }
-                    }
-                }
-                let pos = match index_v {
-                    .Int { value } => {
-                        if value >= 0 {
-                            value.to_u64()
-                        } else {
-                            match route_message_outcome(mut vm, "TypeError: array index must be a non-negative integer", pc) {
-                                .Continue { target } => continue(target),
-                                .Stop { status } => return status,
-                            }
-                        }
-                    }
-                    _ => {
-                        match route_message_outcome(mut vm, "TypeError: array index must be a non-negative integer", pc) {
-                            .Continue { target } => continue(target),
-                            .Stop { status } => return status,
-                        }
-                    }
-                }
-                match vm.array_set_checked(idx, pos, value) {
-                    .Ok(_) => continue(pc + 1)
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-            }
-            .ArrPush => {
-                let arr_v = read_reg(vm, base, inst.a)
-                let value = read_reg(vm, base, inst.b)
-                let idx = match arr_v {
-                    .Array { idx } => idx
-                    _ => {
-                        match route_message_outcome(mut vm, "TypeError: array push requires an array", pc) {
-                            .Continue { target } => continue(target),
-                            .Stop { status } => return status,
-                        }
-                    }
-                }
-                match vm.array_append_checked(idx, value) {
-                    .Ok(_) => continue(pc + 1)
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-            }
-            .ArrPush2 => {
-                let arr_v = read_reg(vm, base, inst.a)
-                let value1 = read_reg(vm, base, inst.b)
-                let idx = match arr_v {
-                    .Array { idx } => idx
-                    _ => {
-                        match route_message_outcome(mut vm, "TypeError: array push requires an array", pc) {
-                            .Continue { target } => continue(target),
-                            .Stop { status } => return status,
-                        }
-                    }
-                }
-                match vm.array_append_checked(idx, value1) {
-                    .Ok(_) => {}
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-                if vm.fuel_remaining == 0 {
-                    return limit_status_at(mut vm, .Fuel, pc)
-                }
-                vm.fuel_remaining -= 1
-                let value2 = read_reg(vm, base, inst.c)
-                match vm.array_append_checked(idx, value2) {
-                    .Ok(_) => continue(pc + 1)
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-            }
-            .ArrSlice => {
-                let argc = inst.c.to_u64()
-                let base_i = inst.b.to_u64()
-                let arr_v = read_reg(vm, base, (base_i).to_u16())
-                let start_v = read_reg(vm, base, (base_i + 1u64).to_u16())
-                let has_end = argc == 3
-                let end_v = if has_end {
-                    read_reg(vm, base, (base_i + 2u64).to_u16())
-                } else {
-                    Value.Unit
-                }
-                match eval_arr_slice(mut vm, arr_v, start_v, has_end, end_v) {
-                    .Ok(result) => {
-                        write_reg(mut vm, base, inst.a, result)
-                        continue(pc + 1)
-                    }
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target),
-                        .Stop { status } => return status,
-                    }
-                }
-            }
-            .ForEach => {
-                let arr_v = read_reg(vm, base, inst.b)
-                let env_v = read_reg(vm, base, inst.c)
-                let arr_idx = match arr_v {
-                    .Array { idx } => idx
-                    _ => match route_message_outcome(mut vm, "TypeError: FOR_EACH requires an array", pc) {
-                        .Continue { target } => continue(target)
+                        .Continue { target } => continue(true, target)
                         .Stop { status } => return status
                     }
                 }
-                let arr_len = match vm.array_len(arr_idx) {
-                    .Some(len) => len
-                    .None => match route_message_outcome(mut vm, "TypeError: invalid array handle", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let result_idx = match vm.array_alloc(arr_len) {
-                    .Ok(i) => i
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-                if arr_len == 0 {
-                    write_reg(mut vm, base, inst.a, Value.Array { idx: result_idx })
-                    continue(pc + 1)
-                }
-                let state = ArrayOpState {
-                    kind: .ForEach
-                    arr_idx
-                    arr_len
-                    next_index: 0
-                    result_idx
-                    env: env_v
-                    fn_id: inst.imm
-                    entry_pc: callback_entry_pc(vm, inst.imm)
-                    env_idx: std.u32.MAX
-                    frame_depth: 0
-                    ret_pc: pc + 1
-                    ret_dst: inst.a
-                }
-                match push_array_op_charged(mut vm, state) {
-                    .Ok(_) => {}
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-                let first_item = match vm.array_get(arr_idx, 0) {
-                    .Some(v) => v
-                    .None => Value.Unit
-                }
-                match push_sync_callback_frame(mut vm, inst.imm, first_item, 0, env_v, pc + 1, inst.a) {
-                    .Ok(entry_pc) => {
-                        let nops = vm.array_ops.len()
-                        if nops > 0 {
-                            let view = std.Vec.view_of_mut(mut vm.array_ops)
-                            view[nops - 1].frame_depth = vm.frames.len().to_u32()
-                        }
-                        continue(entry_pc)
-                    }
-                    .Err(failure) => {
-                        let nops = vm.array_ops.len()
-                        if nops > 0 {
-                            vm.array_ops.truncate(nops - 1)
-                        }
-                        match route_failure_outcome(mut vm, failure, pc) {
-                            .Continue { target } => continue(target)
-                            .Stop { status } => return status
-                        }
-                    }
-                }
             }
-            .ArrMap | .ArrFilter | .ArrFind => {
-                let arr_v = read_reg(vm, base, inst.b)
-                let env_v = read_reg(vm, base, inst.c)
-                let reuse_env = match vm.ref_env_reuse.get_cloned(pc.to_u64()) {
-                    .Some(flag) => flag == 1u8
-                    .None => false
-                }
-                let env_idx = if reuse_env {
-                    match env_v {
-                        .Array { idx } => idx
-                        _ => std.u32.MAX
-                    }
-                } else {
-                    std.u32.MAX
-                }
-                let arr_idx = match arr_v {
-                    .Array { idx } => idx
-                    _ => {
-                        match route_message_outcome(mut vm, "TypeError: array callback requires an array", pc) {
-                            .Continue { target } => continue(target),
-                            .Stop { status } => return status,
-                        }
-                    }
-                }
-                let arr_len = match vm.array_len(arr_idx) {
-                    .Some(len) => len
-                    .None => {
-                        match route_message_outcome(mut vm, "TypeError: invalid array handle", pc) {
-                            .Continue { target } => continue(target),
-                            .Stop { status } => return status,
-                        }
-                    }
-                }
-                let kind: ArrayOpKind = if inst.op == .ArrMap {
-                    .Map
-                } else if inst.op == .ArrFilter {
-                    .Filter
-                } else {
-                    .Find
-                }
-                let result_idx: u32 = if kind == .Find {
-                    std.u32.MAX
-                } else if kind == .Map {
-                    match vm.array_alloc(arr_len) {
-                        .Ok(i) => i
-                        .Err(kind) => {
-                            return limit_status_at(mut vm, kind, pc)
-                        }
-                    }
-                } else {
-                    match vm.array_new() {
-                        .Ok(i) => i
-                        .Err(kind) => {
-                            return limit_status_at(mut vm, kind, pc)
-                        }
-                    }
-                }
-                if arr_len == 0 {
-                    let result = if kind == .Find {
-                        reclaim_ref_env(mut vm, env_idx)
-                        Value.Unit
-                    } else {
-                        let idx = reclaim_ref_env_result(mut vm, env_idx, result_idx)
-                        Value.Array { idx }
-                    }
-                    write_reg(mut vm, base, inst.a, result)
-                    continue(pc + 1)
-                }
-                let state = ArrayOpState {
-                    kind
-                    arr_idx
-                    arr_len
-                    next_index: 0
-                    result_idx
-                    env: env_v
-                    fn_id: inst.imm
-                    entry_pc: callback_entry_pc(vm, inst.imm)
-                    env_idx
-                    frame_depth: 0
-                    ret_pc: pc + 1
-                    ret_dst: inst.a
-                }
-                match push_array_op_charged(mut vm, state) {
-                    .Ok(_) => {}
-                    .Err(lim) => {
-                        if kind == .Find {
-                            reclaim_ref_env(mut vm, env_idx)
-                        } else {
-                            reclaim_ref_env_with_result(mut vm, env_idx, result_idx)
-                        }
-                        return limit_status_at(mut vm, lim, pc)
-                    }
-                }
-                let first_item = match vm.array_get(arr_idx, 0) {
-                    .Some(v) => v
-                    .None => Value.Unit
-                }
-                match push_sync_callback_frame(mut vm, inst.imm, first_item, 0, env_v, pc + 1, inst.a) {
-                    .Ok(entry_pc) => {
-                        let nops = vm.array_ops.len()
-                        if nops > 0 {
-                            let view = std.Vec.view_of_mut(mut vm.array_ops)
-                            view[nops - 1].frame_depth = vm.frames.len().to_u32()
-                        }
-                        continue(entry_pc)
-                    }
-                    .Err(failure) => {
-                        let nops = vm.array_ops.len()
-                        if nops > 0 {
-                            vm.array_ops.truncate(nops - 1)
-                        }
-                        if kind == .Find {
-                            reclaim_ref_env(mut vm, env_idx)
-                        } else {
-                            reclaim_ref_env_with_result(mut vm, env_idx, result_idx)
-                        }
-                        match route_failure_outcome(mut vm, failure, pc) {
-                            .Continue { target } => continue(target),
-                            .Stop { status } => return status,
-                        }
-                    }
-                }
+            .ArrSet | .ArrPush | .ArrPush2 | .ArrSlice => match exec_arr_ops(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
-            .ObjGet => {
-                let obj_v = read_reg(vm, base, inst.b)
-                let key_v = read_reg(vm, base, inst.c)
-                match eval_obj_get(vm, obj_v, key_v) {
-                    .Ok(result) => {
-                        write_reg(mut vm, base, inst.a, result)
-                        continue(pc + 1)
-                    }
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target),
-                        .Stop { status } => return status,
-                    }
-                }
+            .ForEach | .ArrMap | .ArrFilter | .ArrFind => match exec_array_callbacks(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
-            .ObjSet => {
-                let obj_v = read_reg(vm, base, inst.a)
-                let key_v = read_reg(vm, base, inst.b)
-                let value = read_reg(vm, base, inst.c)
-                let obj_idx = match obj_v {
-                    .Object { idx } => idx
-                    _ => {
-                        match route_message_outcome(mut vm, "TypeError: object assignment requires an object", pc) {
-                            .Continue { target } => continue(target),
-                            .Stop { status } => return status,
-                        }
-                    }
-                }
-                let key_idx = match key_v {
-                    .Str { idx } => idx
-                    _ => {
-                        match route_message_outcome(mut vm, "TypeError: object key must be a string", pc) {
-                            .Continue { target } => continue(target),
-                            .Stop { status } => return status,
-                        }
-                    }
-                }
-                match vm.object_set_checked(obj_idx, key_idx, value) {
-                    .Ok(_) => continue(pc + 1)
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
+            .ObjGet | .ObjSet | .ObjHas | .ObjKeys | .ObjEntries => match exec_obj_ops(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
-            .ObjHas => {
-                let obj_v = read_reg(vm, base, inst.b)
-                let key_v = read_reg(vm, base, inst.c)
-                match eval_obj_has(vm, obj_v, key_v) {
-                    .Ok(result) => {
-                        write_reg(mut vm, base, inst.a, result)
-                        continue(pc + 1)
-                    }
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target),
-                        .Stop { status } => return status,
-                    }
-                }
+            .StrIncludes | .StrTrim | .StrSplit => match exec_str_ops(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
-            .ObjKeys => {
-                let obj_v = read_reg(vm, base, inst.b)
-                match eval_object_keys(mut vm, obj_v) {
-                    .Ok(result) => {
-                        write_reg(mut vm, base, inst.a, result)
-                        continue(pc + 1)
-                    }
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target),
-                        .Stop { status } => return status,
-                    }
-                }
+            .RefNew | .RefGet | .RefSet | .RefUpdate => match exec_ref_ops(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
-            .ObjEntries => {
-                let obj_v = read_reg(vm, base, inst.b)
-                match eval_object_entries(mut vm, obj_v) {
-                    .Ok(result) => {
-                        write_reg(mut vm, base, inst.a, result)
-                        continue(pc + 1)
-                    }
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target),
-                        .Stop { status } => return status,
-                    }
-                }
-            }
-            .StrIncludes => {
-                let hay_v = read_reg(vm, base, inst.b)
-                let needle_v = read_reg(vm, base, inst.c)
-                match eval_str_includes(vm, hay_v, needle_v) {
-                    .Ok(result) => {
-                        write_reg(mut vm, base, inst.a, result)
-                        continue(pc + 1)
-                    }
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target),
-                        .Stop { status } => return status,
-                    }
-                }
-            }
-            .StrTrim => {
-                let v = read_reg(vm, base, inst.b)
-                match eval_str_trim(mut vm, v) {
-                    .Ok(result) => {
-                        write_reg(mut vm, base, inst.a, result)
-                        continue(pc + 1)
-                    }
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target),
-                        .Stop { status } => return status,
-                    }
-                }
-            }
-            .StrSplit => {
-                let str_v = read_reg(vm, base, inst.b)
-                let sep_v = read_reg(vm, base, inst.c)
-                match eval_str_split(mut vm, str_v, sep_v) {
-                    .Ok(result) => {
-                        write_reg(mut vm, base, inst.a, result)
-                        continue(pc + 1)
-                    }
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target),
-                        .Stop { status } => return status,
-                    }
-                }
-            }
-            .RefNew => {
-                let initial = read_reg(vm, base, inst.b)
-                let old_len = vm.refs.cells.len()
-                if old_len >= std.u32.MAX.to_u64() {
-                    return limit_status_at(mut vm, .Memory, pc)
-                }
-                let new_len = match try { old_len.checked_add(1u64)? } {
-                    .Ok(v) => v
-                    .Err(_) => {
-                        return limit_status_at(mut vm, .Memory, pc)
-                    }
-                }
-                let plan = match vec_len_growth_plan(old_len, new_len, 0u64, mem_size_of_value()) {
-                    .Ok(v) => v
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-                match charge_memory(mut vm, plan.cost) {
-                    .Ok(_) => {}
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-                if plan.target > old_len {
-                    std.Vec.reserve(mut vm.refs.cells, plan.target - old_len)
-                }
-                let ridx = old_len.to_u32()
-                vm.refs.cells.push(initial)
-                write_reg(mut vm, base, inst.a, Value.Ref { idx: ridx })
-                continue(pc + 1)
-            }
-            .RefGet => {
-                let rv = read_reg(vm, base, inst.b)
-                let ridx = match rv {
-                    .Ref { idx } => idx
-                    _ => {
-                        match route_message_outcome(mut vm, "TypeError: Ref.get expects a Ref", pc) {
-                            .Continue { target } => continue(target)
-                            .Stop { status } => return status
-                        }
-                    }
-                }
-                let val = match vm.refs.cells.get_cloned(ridx.to_u64()) {
-                    .Some(v) => v
-                    .None => {
-                        match route_message_outcome(mut vm, "TypeError: invalid ref handle", pc) {
-                            .Continue { target } => continue(target)
-                            .Stop { status } => return status
-                        }
-                    }
-                }
-                write_reg(mut vm, base, inst.a, val)
-                continue(pc + 1)
-            }
-            .RefSet => {
-                let rv = read_reg(vm, base, inst.a)
-                let val = read_reg(vm, base, inst.b)
-                let ridx = match rv {
-                    .Ref { idx } => idx
-                    _ => {
-                        match route_message_outcome(mut vm, "TypeError: Ref.set expects a Ref", pc) {
-                            .Continue { target } => continue(target)
-                            .Stop { status } => return status
-                        }
-                    }
-                }
-                if ridx.to_u64() >= vm.refs.cells.len() {
-                    match route_message_outcome(mut vm, "TypeError: invalid ref handle", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let view = std.Vec.view_of_mut(mut vm.refs.cells)
-                view[ridx.to_u64()] = val
-                continue(pc + 1)
-            }
-            .RefUpdate => {
-                let rv = read_reg(vm, base, inst.b)
-                let env_v = read_reg(vm, base, inst.c)
-                let ridx = match rv {
-                    .Ref { idx } => idx
-                    _ => {
-                        match route_message_outcome(mut vm, "TypeError: Ref.update expects a Ref", pc) {
-                            .Continue { target } => continue(target)
-                            .Stop { status } => return status
-                        }
-                    }
-                }
-                let old = match vm.refs.cells.get_cloned(ridx.to_u64()) {
-                    .Some(v) => v
-                    .None => {
-                        match route_message_outcome(mut vm, "TypeError: invalid ref handle", pc) {
-                            .Continue { target } => continue(target)
-                            .Stop { status } => return status
-                        }
-                    }
-                }
-                let callee = match vm.program.functions.get_cloned(inst.imm.to_u64()) {
-                    .Some(f) => f
-                    .None => {
-                        match route_message_outcome(mut vm, "TypeError: invalid Ref.update target", pc) {
-                            .Continue { target } => continue(target)
-                            .Stop { status } => return status
-                        }
-                    }
-                }
-                if callee.param_count != 2 {
-                    match route_message_outcome(mut vm, "TypeError: Ref.update callback must take two parameters", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let cur = match vm.frames.get_cloned(vm.frames.len() - 1) {
-                    .Some(f) => f
-                    .None => {
-                        match route_message_outcome(mut vm, "TypeError: missing call frame", pc) {
-                            .Continue { target } => continue(target)
-                            .Stop { status } => return status
-                        }
-                    }
-                }
-                if vm.frames.len() >= vm.limits.max_call_depth.to_u64() {
-                    return limit_status_at(mut vm, .CallDepth, pc)
-                }
-                let old_ref_updates_len = vm.ref_updates.len()
-                let new_ref_updates_len = match try { old_ref_updates_len.checked_add(1u64)? } {
-                    .Ok(v) => v
-                    .Err(_) => {
-                        return limit_status_at(mut vm, .Memory, pc)
-                    }
-                }
-                let update_plan = match vec_growth_plan(
-                    vm.ref_updates_cap.to_u64(),
-                    new_ref_updates_len,
-                    mem_size_of_ref_update(),
-                    1u64,
-                ) {
-                    .Ok(v) => v
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-                if update_plan.target > std.u32.MAX.to_u64() {
-                    return limit_status_at(mut vm, .Memory, pc)
-                }
-                let caller_base = cur.base
-                let new_base = match grow_call_frame(
-                    mut vm,
-                    caller_base,
-                    cur.reg_count,
-                    callee.reg_count,
-                    update_plan.cost,
-                ) {
-                    .Ok(v) => v
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-                write_reg(mut vm, new_base, 0, old)
-                write_reg(mut vm, new_base, 1, env_v)
-                vm.frames.push(Frame {
-                    fn_id: inst.imm
-                    ret_pc: pc + 1
-                    ret_dst: inst.a
-                    base: new_base
-                    reg_count: callee.reg_count
-                    handler_base: vm.handlers.len().to_u32()
-                    sync_cb: false
-                    ref_update: true
-                })
-                if update_plan.target > old_ref_updates_len {
-                    std.Vec.reserve(mut vm.ref_updates, update_plan.target - old_ref_updates_len)
-                }
-                vm.ref_updates_cap = update_plan.target.to_u32()
-                let reuse_env = match vm.ref_env_reuse.get_cloned(pc.to_u64()) {
-                    .Some(flag) => flag == 1u8
-                    .None => false
-                }
-                let env_idx = if reuse_env {
-                    match env_v {
-                        .Array { idx } => idx
-                        _ => std.u32.MAX
-                    }
-                } else {
-                    std.u32.MAX
-                }
-                vm.ref_updates.push(RefUpdateState {
-                    ref_idx: ridx
-                    frame_depth: vm.frames.len().to_u32()
-                    env_idx
-                })
-                vm.frame_base = new_base
-                vm.pc = callee.entry_pc
-                continue(callee.entry_pc)
-            }
-            .FiberFork => {
-                if in_sync_callback(vm) {
-                    match route_message_outcome(mut vm, "TypeError: fork is not allowed in synchronous callbacks", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let env_v = read_reg(vm, base, inst.b)
-                let parent = vm.active_fiber
-                match spawn_fork(mut vm, parent, inst.imm, env_v) {
-                    .Ok(idx) => {
-                        write_reg(mut vm, base, inst.a, Value.Fiber { idx })
-                    }
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                continue(pc + 1)
-            }
-            .FiberJoin => {
-                if in_sync_callback(vm) {
-                    match route_message_outcome(mut vm, "TypeError: join is not allowed in synchronous callbacks", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let fv = read_reg(vm, base, inst.b)
-                let tidx = match fiber_handle_idx(fv, "TypeError: Fiber.join expects a Fiber") {
-                    .Ok(idx) => idx
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                if tidx.to_u64() >= vm.fibers.len() {
-                    match route_message_outcome(mut vm, "TypeError: invalid fiber handle", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                if tidx == vm.active_fiber {
-                    match route_message_outcome(mut vm, "TypeError: cannot join the current fiber", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let tstate = match vm.fibers.get_cloned(tidx.to_u64()) {
-                    .Some(f) => f.state
-                    .None => FiberState.Interrupted
-                }
-                if tstate == FiberState.Done {
-                    let val = match vm.fibers.get_cloned(tidx.to_u64()) {
-                        .Some(f) => f.result
-                        .None => Value.Unit
-                    }
-                    write_reg(mut vm, base, inst.a, val)
-                    continue(pc + 1)
-                }
-                if tstate == FiberState.Failed {
-                    let payload = match vm.fibers.get_cloned(tidx.to_u64()) {
-                        .Some(f) => f.result
-                        .None => Value.Unit
-                    }
-                    match dispatch_failure(mut vm, payload) {
-                        .Some(target) => continue(target)
-                        .None => {
-                            vm.pc = pc
-                            return slice_failed(payload)
-                        }
-                    }
-                }
-                if tstate == FiberState.Interrupted {
-                    let payload = match interrupt_payload(mut vm) {
-                        .Ok(v) => v
-                        .Err(kind) => {
-                            return limit_status_at(mut vm, kind, pc)
-                        }
-                    }
-                    match dispatch_failure(mut vm, payload) {
-                        .Some(target) => continue(target)
-                        .None => {
-                            vm.pc = pc
-                            return slice_failed(payload)
-                        }
-                    }
-                }
-                let af = vm.active_fiber
-                match add_joiner(mut vm, tidx, af) {
-                    .Ok(_) => {}
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-                let ai = af.to_u64()
-                if ai < vm.fibers.len() {
-                    let fview = std.Vec.view_of_mut(mut vm.fibers)
-                    fview[ai].state = FiberState.WaitingFiber
-                    fview[ai].wait_kind = WaitKind.Join
-                    fview[ai].waiting_on = tidx
-                    fview[ai].waiting_dst = inst.a
-                    fview[ai].timeout_has_deadline = false
-                    fview[ai].race_gid = std.u32.MAX
-                }
-                vm.pc = pc + 1
-                return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
-            }
-            .FiberInterrupt => {
-                if in_sync_callback(vm) {
-                    match route_message_outcome(mut vm, "TypeError: interrupt is not allowed in synchronous callbacks", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let fv = read_reg(vm, base, inst.a)
-                let tidx = match fiber_handle_idx(fv, "TypeError: Fiber.interrupt expects a Fiber") {
-                    .Ok(idx) => idx
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                if tidx.to_u64() >= vm.fibers.len() {
-                    match route_message_outcome(mut vm, "TypeError: invalid fiber handle", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                if tidx == vm.active_fiber {
-                    match route_message_outcome(mut vm, "TypeError: cannot interrupt the current fiber", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                match interrupt_fiber(mut vm, tidx) {
-                    .Ok(_) => {}
-                    .Err(kind) => {
-                        return limit_status_at(mut vm, kind, pc)
-                    }
-                }
-                continue(pc + 1)
+            .FiberFork | .FiberJoin | .FiberInterrupt => match exec_fiber_ops(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
             .Race => match exec_race(mut vm, inst, base, pc) {
-                .Continue { target } => continue(target)
+                .Continue { target } => continue(true, target)
                 .Stop { status } => return status
             }
             .Timeout => match exec_timeout(mut vm, inst, base, pc) {
-                .Continue { target } => continue(target)
+                .Continue { target } => continue(true, target)
                 .Stop { status } => return status
             }
-            .Sleep => {
-                if in_sync_callback(vm) {
-                    match route_message_outcome(mut vm, "TypeError: sleep is not allowed in synchronous callbacks", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let ms_v = read_reg(vm, base, inst.a)
-                let ms = match duration_ms(ms_v) {
-                    .Ok(m) => m
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                if ms == 0 {
-                    continue(pc + 1)
-                }
-                let wake = time_add_saturating(vm.virtual_time_ms, ms)
-                let af = vm.active_fiber.to_u64()
-                if af < vm.fibers.len() {
-                    let fview = std.Vec.view_of_mut(mut vm.fibers)
-                    fview[af].state = FiberState.WaitingTimer
-                    fview[af].wake_at = wake
-                    fview[af].wait_kind = .None
-                    fview[af].race_gid = std.u32.MAX
-                    fview[af].timeout_has_deadline = false
-                }
-                vm.pc = pc + 1
-                return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
+            .Sleep | .SchemaDecode | .Halt => match exec_sleep_schema_halt(mut vm, inst, base, pc) {
+                .Continue { target } => continue(true, target)
+                .Stop { status } => return status
             }
             .ScheduleRecurs | .ScheduleSpaced | .ScheduleExponential | .ScheduleNext => {
                 match exec_schedule(mut vm, inst, base, pc) {
-                    .Continue { target } => continue(target)
+                    .Continue { target } => continue(true, target)
                     .Stop { status } => return status
                 }
             }
-            .SchemaDecode => {
-                let input_val = read_reg(vm, base, inst.b)
-                match eval_schema_decode(mut vm, input_val, inst.imm) {
-                    .Ok(result) => {
-                        write_reg(mut vm, base, inst.a, result)
-                        continue(pc + 1)
+        }
+    }
+}
+
+priv fn exec_neg_not(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    let src = read_reg(vm, base, inst.b)
+    match eval_unary(vm, inst.op, src) {
+        .Ok(v) => {
+            write_reg(mut vm, base, inst.a, v)
+            .Continue { target: pc + 1 }
+        }
+        .Err(failure) => match route_op_fail(mut vm, failure) {
+            .Handler { target } => .Continue { target }
+            .Failed { error } => stop_failed(mut vm, error, pc)
+            .Limit { kind } => stop_limit(mut vm, kind, pc)
+        }
+    }
+}
+
+priv fn exec_call_fn(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    let callee = match vm.program.functions.get_cloned(inst.imm.to_u64()) {
+        .Some(f) => f
+        .None => match route_runtime_message(mut vm, "TypeError: invalid call target") {
+            .Handler { target } => return .Continue { target }
+            .Failed { error } => return stop_failed(mut vm, error, pc)
+            .Limit { kind } => return stop_limit(mut vm, kind, pc)
+        }
+    }
+    let cur = match vm.frames.get_cloned(vm.frames.len() - 1) {
+        .Some(f) => f
+        .None => match route_runtime_message(mut vm, "TypeError: missing call frame") {
+            .Handler { target } => return .Continue { target }
+            .Failed { error } => return stop_failed(mut vm, error, pc)
+            .Limit { kind } => return stop_limit(mut vm, kind, pc)
+        }
+    }
+    if inst.c != callee.param_count {
+        match route_runtime_message(mut vm, "TypeError: argument count mismatch") {
+            .Handler { target } => return .Continue { target }
+            .Failed { error } => return stop_failed(mut vm, error, pc)
+            .Limit { kind } => return stop_limit(mut vm, kind, pc)
+        }
+    }
+    if vm.frames.len() >= vm.limits.max_call_depth.to_u64() {
+        return stop_limit(mut vm, .CallDepth, pc)
+    }
+    let caller_base = cur.base
+    let new_base = match grow_call_frame(
+        mut vm,
+        caller_base,
+        cur.reg_count,
+        callee.reg_count,
+        0u64,
+    ) {
+        .Ok(v) => v
+        .Err(kind) => {
+            return stop_limit(mut vm, kind, pc)
+        }
+    }
+    let i: u16 = 0
+    while i < inst.c {
+        let arg = read_reg(vm, caller_base, inst.b + i)
+        write_reg(mut vm, new_base, i, arg)
+        i += 1
+    }
+    vm.frames.push(Frame {
+        fn_id: inst.imm
+        ret_pc: pc + 1
+        ret_dst: inst.a
+        base: new_base
+        reg_count: callee.reg_count
+        handler_base: vm.handlers.len().to_u32()
+        sync_cb: false
+        ref_update: false
+    })
+    vm.frame_base = new_base
+    vm.pc = callee.entry_pc
+    .Continue { target: callee.entry_pc }
+}
+
+priv fn exec_succeed_fail(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    match inst.op {
+        .Succeed => {
+            let value = read_reg(vm, base, inst.a)
+            vm.pc = pc
+            .Stop { status: slice_done(value) }
+        }
+        .Fail => {
+            let value = read_reg(vm, base, inst.a)
+            match dispatch_failure(mut vm, value) {
+                .Some(target) => .Continue { target }
+                .None => {
+                    vm.pc = pc
+                    .Stop { status: slice_failed(value) }
+                }
+            }
+        }
+        _ => .Continue { target: pc + 1 }
+    }
+}
+
+priv fn exec_call_tool(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    if in_sync_callback(vm) {
+        match route_message_outcome(mut vm, "TypeError: tool calls are not allowed in synchronous callbacks", pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    let call_args: Value = if inst.c == 1 {
+        read_reg(vm, base, inst.b)
+    } else {
+        Value.Unit
+    }
+    if value_has_internal(vm, call_args, 0, mut WireCheck { nodes_left: 100_000 }) {
+        match route_message_outcome(mut vm, "TypeError: Ref and Fiber values cannot cross the host boundary", pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    if vm.tool_calls_used >= vm.limits.max_tool_calls {
+        return stop_limit(mut vm, .ToolCalls, pc)
+    }
+    match charge_memory(mut vm, 32u64) {
+        .Ok(_) => {}
+        .Err(kind) => {
+            return stop_limit(mut vm, kind, pc)
+        }
+    }
+    vm.tool_calls_used += 1
+    let call_id = vm.next_call_id
+    vm.next_call_id += 1
+    let args: Value = call_args
+    let af = vm.active_fiber.to_u64()
+    {
+        let fview = std.Vec.view_of_mut(mut vm.fibers)
+        if af < fview.len() {
+            fview[af].state = FiberState.WaitingTools
+            fview[af].pending_call_id = call_id
+            fview[af].pending_dst = inst.a
+            fview[af].pending_tool_id = inst.imm
+            fview[af].pending_args = args
+        }
+    }
+    vm.pc = pc
+    .Stop { status: VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() } }
+}
+
+priv fn exec_await_all(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    if in_sync_callback(vm) {
+        match route_message_outcome(mut vm, "TypeError: await is not allowed in synchronous callbacks", pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    let af = vm.active_fiber.to_u64()
+    let gid: u32 = {
+        let fview = std.Vec.view_of(vm.fibers)
+        if af < fview.len() {
+            fview[af].await_group
+        } else {
+            std.u32.MAX
+        }
+    }
+    if gid == std.u32.MAX {
+        match route_runtime_message(mut vm, "TypeError: AWAIT_ALL without FORK_ALL") {
+            .Handler { target } => return .Continue { target }
+            .Failed { error } => return stop_failed(mut vm, error, pc)
+            .Limit { kind } => return stop_limit(mut vm, kind, pc)
+        }
+    }
+    let group = match get_group(vm, gid) {
+        .Some(g) => g
+        .None => match route_runtime_message(mut vm, "TypeError: invalid AWAIT_ALL group") {
+            .Handler { target } => return .Continue { target }
+            .Failed { error } => return stop_failed(mut vm, error, pc)
+            .Limit { kind } => return stop_limit(mut vm, kind, pc)
+        }
+    }
+    if !group.active {
+        match route_runtime_message(mut vm, "TypeError: AWAIT_ALL group is not active") {
+            .Handler { target } => return .Continue { target }
+            .Failed { error } => return stop_failed(mut vm, error, pc)
+            .Limit { kind } => return stop_limit(mut vm, kind, pc)
+        }
+    }
+    let handles_v = read_reg(vm, base, inst.b)
+    let handles_match = match handles_v {
+        .Array { idx } => idx == group.handles_arr
+        _ => false
+    }
+    if !handles_match {
+        match route_runtime_message(mut vm, "TypeError: AWAIT_ALL handles mismatch") {
+            .Handler { target } => return .Continue { target }
+            .Failed { error } => return stop_failed(mut vm, error, pc)
+            .Limit { kind } => return stop_limit(mut vm, kind, pc)
+        }
+    }
+    if group.completed >= group.job_count {
+        write_reg(mut vm, base, inst.a, Value.Array { idx: group.results_arr })
+        deactivate_group(mut vm, gid)
+        {
+            let fview = std.Vec.view_of_mut(mut vm.fibers)
+            if af < fview.len() {
+                fview[af].await_group = std.u32.MAX
+            }
+        }
+        return .Continue { target: pc + 1 }
+    }
+    {
+        let gview = std.Vec.view_of_mut(mut vm.groups)
+        if gid.to_u64() < gview.len() {
+            gview[gid.to_u64()].waiting = true
+            gview[gid.to_u64()].await_dst = inst.a
+        }
+    }
+    {
+        let fview = std.Vec.view_of_mut(mut vm.fibers)
+        if af < fview.len() {
+            fview[af].state = FiberState.WaitingFiber
+        }
+    }
+    vm.pc = pc + 1
+    .Stop { status: VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() } }
+}
+
+priv fn exec_handlers(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    match inst.op {
+        .PushHandler => {
+            let len = vm.handlers.len()
+            let new_len = match try { len.checked_add(1u64)? } {
+                .Ok(v) => v
+                .Err(_) => {
+                    return stop_limit(mut vm, .Memory, pc)
+                }
+            }
+            let plan = match vec_growth_plan(
+                vm.handlers_cap.to_u64(),
+                new_len,
+                mem_size_of_handler_entry(),
+                2u64,
+            ) {
+                .Ok(v) => v
+                .Err(kind) => {
+                    return stop_limit(mut vm, kind, pc)
+                }
+            }
+            if plan.target > std.u32.MAX.to_u64() {
+                return stop_limit(mut vm, .Memory, pc)
+            }
+            match charge_memory(mut vm, plan.cost) {
+                .Ok(_) => {}
+                .Err(kind) => {
+                    return stop_limit(mut vm, kind, pc)
+                }
+            }
+            if plan.target > len {
+                std.Vec.reserve(mut vm.handlers, plan.target - len)
+            }
+            vm.handlers_cap = plan.target.to_u32()
+            let saved = vm.handlers.len().to_u32()
+            vm.handlers.push(HandlerEntry {
+                handler_pc: inst.imm
+                frame_depth: vm.frames.len().to_u32()
+                handler_depth: saved
+            })
+            .Continue { target: pc + 1 }
+        }
+        .PopHandler => {
+            let n = vm.handlers.len()
+            if n > 0 {
+                vm.handlers.truncate(n - 1)
+            }
+            .Continue { target: pc + 1 }
+        }
+        .Catch => {
+            let payload = match vm.pending_error {
+                .Some(v) => v
+                .None => Value.Unit
+            }
+            vm.pending_error = .None
+            let bound = unwrap_failure_payload(vm, payload)
+            write_reg(mut vm, base, inst.a, bound)
+            .Continue { target: pc + 1 }
+        }
+        _ => .Continue { target: pc + 1 }
+    }
+}
+
+priv fn exec_alloc_ops(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    match inst.op {
+        .ArrNew => {
+            match vm.array_new() {
+                .Ok(idx) => {
+                    write_reg(mut vm, base, inst.a, Value.Array { idx })
+                    .Continue { target: pc + 1 }
+                }
+                .Err(kind) => stop_limit(mut vm, kind, pc)
+            }
+        }
+        .ArrAlloc => {
+            let len_v = read_reg(vm, base, inst.b)
+            let len: u32 = match len_v {
+                .Int { value } => {
+                    if value < 0 || value.to_u64() > std.u32.MAX.to_u64() {
+                        match route_message_outcome(mut vm, "TypeError: array length must be a non-negative integer", pc) {
+                            .Continue { target } => return .Continue { target }
+                            .Stop { status } => return .Stop { status }
+                        }
+                    } else {
+                        value.to_u32()
                     }
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
+                }
+                _ => match route_message_outcome(mut vm, "TypeError: array length must be a non-negative integer", pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                },
+            }
+            match vm.array_alloc(len) {
+                .Ok(idx) => {
+                    write_reg(mut vm, base, inst.a, Value.Array { idx })
+                    .Continue { target: pc + 1 }
+                }
+                .Err(kind) => stop_limit(mut vm, kind, pc)
+            }
+        }
+        .ObjNew => {
+            match vm.object_new() {
+                .Ok(idx) => {
+                    write_reg(mut vm, base, inst.a, Value.Object { idx })
+                    .Continue { target: pc + 1 }
+                }
+                .Err(kind) => stop_limit(mut vm, kind, pc)
+            }
+        }
+        .StrLen => {
+            let v = read_reg(vm, base, inst.b)
+            match eval_str_len(vm, v) {
+                .Ok(result) => {
+                    write_reg(mut vm, base, inst.a, result)
+                    .Continue { target: pc + 1 }
+                }
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => .Continue { target }
+                    .Stop { status } => .Stop { status }
+                }
+            }
+        }
+        _ => .Continue { target: pc + 1 }
+    }
+}
+
+priv fn exec_ret(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    let value = read_reg(vm, base, inst.a)
+    let depth = vm.frames.len()
+    if depth <= 1 {
+        vm.pc = pc
+        return .Stop { status: slice_done(value) }
+    }
+    let callee_frame = match vm.frames.get_cloned(depth - 2) {
+        .Some(f) => f
+        .None => match route_runtime_message(mut vm, "TypeError: missing caller frame") {
+            .Handler { target } => return .Continue { target }
+            .Failed { error } => return stop_failed(mut vm, error, pc)
+            .Limit { kind } => return stop_limit(mut vm, kind, pc)
+        }
+    }
+    let finished = match vm.frames.get_cloned(depth - 1) {
+        .Some(f) => f
+        .None => Frame { fn_id: 0, ret_pc: 0, ret_dst: 0, base: 0, reg_count: 0, handler_base: 0, sync_cb: false, ref_update: false }
+    }
+    if vm.handlers.len() > finished.handler_base.to_u64() {
+        vm.handlers.truncate(finished.handler_base.to_u64())
+    }
+    if finished.ref_update {
+        vm.frames.truncate(depth - 1)
+        vm.frame_base = callee_frame.base
+        zero_regs(mut vm, finished.base, finished.reg_count)
+        let nrefs = vm.ref_updates.len()
+        if nrefs == 0 {
+            match route_message_outcome(mut vm, "TypeError: missing Ref.update state", pc) {
+                .Continue { target } => return .Continue { target }
+                .Stop { status } => return .Stop { status }
+            }
+        }
+        let st = match vm.ref_updates.get_cloned(nrefs - 1) {
+            .Some(st) => st
+            .None => RefUpdateState { ref_idx: 0, frame_depth: 0, env_idx: std.u32.MAX }
+        }
+        vm.ref_updates.truncate(nrefs - 1)
+        let ci = st.ref_idx.to_u64()
+        if ci < vm.refs.cells.len() {
+            let view = std.Vec.view_of_mut(mut vm.refs.cells)
+            view[ci] = value
+        }
+        write_reg(mut vm, callee_frame.base, finished.ret_dst, value)
+        reclaim_ref_env(mut vm, st.env_idx)
+        vm.pc = finished.ret_pc
+        return .Continue { target: finished.ret_pc }
+    }
+    if finished.sync_cb {
+        let nops = vm.array_ops.len()
+        if nops == 0 {
+            zero_regs(mut vm, finished.base, finished.reg_count)
+            vm.frames.truncate(depth - 1)
+            vm.frame_base = callee_frame.base
+            match route_runtime_message(mut vm, "TypeError: missing array callback state") {
+                .Handler { target } => return .Continue { target }
+                .Failed { error } => return stop_failed(mut vm, error, pc)
+                .Limit { kind } => return stop_limit(mut vm, kind, pc)
+            }
+        }
+        let state = match vm.array_ops.get_cloned(nops - 1) {
+            .Some(st) => st
+            .None => ArrayOpState {
+                kind: .Map
+                arr_idx: 0
+                arr_len: 0
+                next_index: 0
+                result_idx: 0
+                env: Value.Unit
+                fn_id: 0
+                entry_pc: std.u32.MAX
+                env_idx: std.u32.MAX
+                frame_depth: 0
+                ret_pc: 0
+                ret_dst: 0
+            }
+        }
+        let cur_index = state.next_index
+        let next_index = cur_index + 1
+        let mut_finish = false
+        let mut_result: Value = Value.Unit
+        match state.kind {
+            .Map => {
+                vm.array_set_inbounds(state.result_idx, cur_index, value)
+                if next_index >= state.arr_len {
+                    mut_finish = true
+                    mut_result = Value.Array { idx: state.result_idx }
+                }
+            }
+            .Filter => {
+                if truthy(vm, value) {
+                    let item = match vm.array_get(state.arr_idx, cur_index.to_u64()) {
+                        .Some(v) => v
+                        .None => Value.Unit
+                    }
+                    match vm.array_append_checked(state.result_idx, item) {
+                        .Ok(_) => {}
+                        .Err(kind) => {
+                            zero_regs(mut vm, finished.base, finished.reg_count)
+                            vm.frames.truncate(depth - 1)
+                            vm.frame_base = callee_frame.base
+                            vm.array_ops.truncate(nops - 1)
+                            reclaim_ref_env_with_result(mut vm, state.env_idx, state.result_idx)
+                            return stop_limit(mut vm, kind, pc)
+                        }
+                    }
+                }
+                if next_index >= state.arr_len {
+                    mut_finish = true
+                    mut_result = Value.Array { idx: state.result_idx }
+                }
+            }
+            .Find => {
+                if truthy(vm, value) {
+                    mut_finish = true
+                    mut_result = match vm.array_get(state.arr_idx, cur_index.to_u64()) {
+                        .Some(v) => v
+                        .None => Value.Unit
+                    }
+                } else if next_index >= state.arr_len {
+                    mut_finish = true
+                    mut_result = Value.Unit
+                }
+            }
+            .ForEach => {
+                vm.array_set_inbounds(state.result_idx, cur_index, value)
+                if next_index >= state.arr_len {
+                    mut_finish = true
+                    mut_result = Value.Array { idx: state.result_idx }
+                }
+            }
+        }
+        if mut_finish {
+            zero_regs(mut vm, finished.base, finished.reg_count)
+            vm.frames.truncate(depth - 1)
+            vm.frame_base = callee_frame.base
+            vm.array_ops.truncate(nops - 1)
+            match state.kind {
+                .Map | .Filter => {
+                    let idx = reclaim_ref_env_result(mut vm, state.env_idx, state.result_idx)
+                    mut_result = Value.Array { idx }
+                }
+                .Find => reclaim_ref_env(mut vm, state.env_idx)
+                .ForEach => {}
+            }
+            write_reg(mut vm, callee_frame.base, state.ret_dst, mut_result)
+            vm.pc = state.ret_pc
+            return .Continue { target: state.ret_pc }
+        }
+        let next_item = match vm.array_get(state.arr_idx, next_index.to_u64()) {
+            .Some(v) => v
+            .None => Value.Unit
+        }
+        {
+            let view = std.Vec.view_of_mut(mut vm.array_ops)
+            view[nops - 1].next_index = next_index
+        }
+        let reusable = state.entry_pc != std.u32.MAX
+            && state.frame_depth.to_u64() == depth
+            && state.fn_id == finished.fn_id
+            && state.ret_pc == finished.ret_pc
+            && state.ret_dst == finished.ret_dst
+            && vm.handlers.len() == finished.handler_base.to_u64()
+        if reusable {
+            zero_regs_from(mut vm, finished.base, 3u16, finished.reg_count)
+            write_reg(mut vm, finished.base, 0, next_item)
+            write_reg(mut vm, finished.base, 1, Value.Int { value: next_index.to_i64() })
+            write_reg(mut vm, finished.base, 2, state.env)
+            vm.frame_base = finished.base
+            vm.pc = state.entry_pc
+            return .Continue { target: state.entry_pc }
+        }
+        {
+            zero_regs(mut vm, finished.base, finished.reg_count)
+            vm.frames.truncate(depth - 1)
+            vm.frame_base = callee_frame.base
+            match push_sync_callback_frame(
+                    mut vm,
+                    state.fn_id,
+                    next_item,
+                    next_index,
+                    state.env,
+                    state.ret_pc,
+                    state.ret_dst,
+                ) {
+                    .Ok(entry_pc) => {
+                        let view = std.Vec.view_of_mut(mut vm.array_ops)
+                        view[nops - 1].frame_depth = vm.frames.len().to_u32()
+                        return .Continue { target: entry_pc }
+                    }
+                    .Err(failure) => {
+                        vm.array_ops.truncate(nops - 1)
+                        match state.kind {
+                            .Map | .Filter => reclaim_ref_env_with_result(mut vm, state.env_idx, state.result_idx)
+                            .Find => reclaim_ref_env(mut vm, state.env_idx)
+                            .ForEach => {}
+                        }
+                        match route_op_fail(mut vm, failure) {
+                            .Handler { target } => return .Continue { target }
+                            .Failed { error } => return stop_failed(mut vm, error, pc)
+                            .Limit { kind } => return stop_limit(mut vm, kind, pc)
+                        }
                     }
                 }
             }
-            .Halt => {
-                vm.pc = pc
-                return slice_done(Value.Unit)
+    }
+    vm.frames.truncate(depth - 1)
+    vm.frame_base = callee_frame.base
+    write_reg(mut vm, callee_frame.base, finished.ret_dst, value)
+    vm.pc = finished.ret_pc
+    .Continue { target: finished.ret_pc }
+}
+
+priv fn exec_arr_ops(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    match inst.op {
+        .ArrSet => {
+            let arr_v = read_reg(vm, base, inst.a)
+            let index_v = read_reg(vm, base, inst.b)
+            let value = read_reg(vm, base, inst.c)
+            let idx = match arr_v {
+                .Array { idx } => idx
+                _ => {
+                    match route_message_outcome(mut vm, "TypeError: array assignment requires an array", pc) {
+                        .Continue { target } => return .Continue { target }
+                        .Stop { status } => return .Stop { status }
+                    }
+                }
+            }
+            let pos = match index_v {
+                .Int { value } => {
+                    if value >= 0 {
+                        value.to_u64()
+                    } else {
+                        match route_message_outcome(mut vm, "TypeError: array index must be a non-negative integer", pc) {
+                            .Continue { target } => return .Continue { target }
+                            .Stop { status } => return .Stop { status }
+                        }
+                    }
+                }
+                _ => {
+                    match route_message_outcome(mut vm, "TypeError: array index must be a non-negative integer", pc) {
+                        .Continue { target } => return .Continue { target }
+                        .Stop { status } => return .Stop { status }
+                    }
+                }
+            }
+            match vm.array_set_checked(idx, pos, value) {
+                .Ok(_) => .Continue { target: pc + 1 }
+                .Err(kind) => stop_limit(mut vm, kind, pc)
             }
         }
+        .ArrPush => {
+            let arr_v = read_reg(vm, base, inst.a)
+            let value = read_reg(vm, base, inst.b)
+            let idx = match arr_v {
+                .Array { idx } => idx
+                _ => {
+                    match route_message_outcome(mut vm, "TypeError: array push requires an array", pc) {
+                        .Continue { target } => return .Continue { target }
+                        .Stop { status } => return .Stop { status }
+                    }
+                }
+            }
+            match vm.array_append_checked(idx, value) {
+                .Ok(_) => .Continue { target: pc + 1 }
+                .Err(kind) => stop_limit(mut vm, kind, pc)
+            }
+        }
+        .ArrPush2 => {
+            let arr_v = read_reg(vm, base, inst.a)
+            let value1 = read_reg(vm, base, inst.b)
+            let idx = match arr_v {
+                .Array { idx } => idx
+                _ => {
+                    match route_message_outcome(mut vm, "TypeError: array push requires an array", pc) {
+                        .Continue { target } => return .Continue { target }
+                        .Stop { status } => return .Stop { status }
+                    }
+                }
+            }
+            match vm.array_append_checked(idx, value1) {
+                .Ok(_) => {}
+                .Err(kind) => {
+                    return stop_limit(mut vm, kind, pc)
+                }
+            }
+            if vm.fuel_remaining == 0 {
+                return stop_limit(mut vm, .Fuel, pc)
+            }
+            vm.fuel_remaining -= 1
+            let value2 = read_reg(vm, base, inst.c)
+            match vm.array_append_checked(idx, value2) {
+                .Ok(_) => .Continue { target: pc + 1 }
+                .Err(kind) => stop_limit(mut vm, kind, pc)
+            }
+        }
+        .ArrSlice => {
+            let argc = inst.c.to_u64()
+            let base_i = inst.b.to_u64()
+            let arr_v = read_reg(vm, base, (base_i).to_u16())
+            let start_v = read_reg(vm, base, (base_i + 1u64).to_u16())
+            let has_end = argc == 3
+            let end_v = if has_end {
+                read_reg(vm, base, (base_i + 2u64).to_u16())
+            } else {
+                Value.Unit
+            }
+            match eval_arr_slice(mut vm, arr_v, start_v, has_end, end_v) {
+                .Ok(result) => {
+                    write_reg(mut vm, base, inst.a, result)
+                    .Continue { target: pc + 1 }
+                }
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => .Continue { target }
+                    .Stop { status } => .Stop { status }
+                }
+            }
+        }
+        _ => .Continue { target: pc + 1 }
+    }
+}
+
+priv fn exec_array_callbacks(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    if inst.op == .ForEach {
+        let arr_v = read_reg(vm, base, inst.b)
+        let env_v = read_reg(vm, base, inst.c)
+        let arr_idx = match arr_v {
+            .Array { idx } => idx
+            _ => match route_message_outcome(mut vm, "TypeError: FOR_EACH requires an array", pc) {
+                .Continue { target } => return .Continue { target }
+                .Stop { status } => return .Stop { status }
+            }
+        }
+        let arr_len = match vm.array_len(arr_idx) {
+            .Some(len) => len
+            .None => match route_message_outcome(mut vm, "TypeError: invalid array handle", pc) {
+                .Continue { target } => return .Continue { target }
+                .Stop { status } => return .Stop { status }
+            }
+        }
+        let result_idx = match vm.array_alloc(arr_len) {
+            .Ok(i) => i
+            .Err(kind) => {
+                return stop_limit(mut vm, kind, pc)
+            }
+        }
+        if arr_len == 0 {
+            write_reg(mut vm, base, inst.a, Value.Array { idx: result_idx })
+            return .Continue { target: pc + 1 }
+        }
+        let state = ArrayOpState {
+            kind: .ForEach
+            arr_idx
+            arr_len
+            next_index: 0
+            result_idx
+            env: env_v
+            fn_id: inst.imm
+            entry_pc: callback_entry_pc(vm, inst.imm)
+            env_idx: std.u32.MAX
+            frame_depth: 0
+            ret_pc: pc + 1
+            ret_dst: inst.a
+        }
+        match push_array_op_charged(mut vm, state) {
+            .Ok(_) => {}
+            .Err(kind) => {
+                return stop_limit(mut vm, kind, pc)
+            }
+        }
+        let first_item = match vm.array_get(arr_idx, 0) {
+            .Some(v) => v
+            .None => Value.Unit
+        }
+        match push_sync_callback_frame(mut vm, inst.imm, first_item, 0, env_v, pc + 1, inst.a) {
+            .Ok(entry_pc) => {
+                let nops = vm.array_ops.len()
+                if nops > 0 {
+                    let view = std.Vec.view_of_mut(mut vm.array_ops)
+                    view[nops - 1].frame_depth = vm.frames.len().to_u32()
+                }
+                return .Continue { target: entry_pc }
+            }
+            .Err(failure) => {
+                let nops = vm.array_ops.len()
+                if nops > 0 {
+                    vm.array_ops.truncate(nops - 1)
+                }
+                match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+        }
+    }
+    let arr_v = read_reg(vm, base, inst.b)
+    let env_v = read_reg(vm, base, inst.c)
+    let reuse_env = match vm.ref_env_reuse.get_cloned(pc.to_u64()) {
+        .Some(flag) => flag == 1u8
+        .None => false
+    }
+    let env_idx = if reuse_env {
+        match env_v {
+            .Array { idx } => idx
+            _ => std.u32.MAX
+        }
+    } else {
+        std.u32.MAX
+    }
+    let arr_idx = match arr_v {
+        .Array { idx } => idx
+        _ => {
+            match route_message_outcome(mut vm, "TypeError: array callback requires an array", pc) {
+                .Continue { target } => return .Continue { target }
+                .Stop { status } => return .Stop { status }
+            }
+        }
+    }
+    let arr_len = match vm.array_len(arr_idx) {
+        .Some(len) => len
+        .None => {
+            match route_message_outcome(mut vm, "TypeError: invalid array handle", pc) {
+                .Continue { target } => return .Continue { target }
+                .Stop { status } => return .Stop { status }
+            }
+        }
+    }
+    let kind: ArrayOpKind = if inst.op == .ArrMap {
+        .Map
+    } else if inst.op == .ArrFilter {
+        .Filter
+    } else {
+        .Find
+    }
+    let result_idx: u32 = if kind == .Find {
+        std.u32.MAX
+    } else if kind == .Map {
+        match vm.array_alloc(arr_len) {
+            .Ok(i) => i
+            .Err(kind) => {
+                return stop_limit(mut vm, kind, pc)
+            }
+        }
+    } else {
+        match vm.array_new() {
+            .Ok(i) => i
+            .Err(kind) => {
+                return stop_limit(mut vm, kind, pc)
+            }
+        }
+    }
+    if arr_len == 0 {
+        let result = if kind == .Find {
+            reclaim_ref_env(mut vm, env_idx)
+            Value.Unit
+        } else {
+            let idx = reclaim_ref_env_result(mut vm, env_idx, result_idx)
+            Value.Array { idx }
+        }
+        write_reg(mut vm, base, inst.a, result)
+        return .Continue { target: pc + 1 }
+    }
+    let state = ArrayOpState {
+        kind
+        arr_idx
+        arr_len
+        next_index: 0
+        result_idx
+        env: env_v
+        fn_id: inst.imm
+        entry_pc: callback_entry_pc(vm, inst.imm)
+        env_idx
+        frame_depth: 0
+        ret_pc: pc + 1
+        ret_dst: inst.a
+    }
+    match push_array_op_charged(mut vm, state) {
+        .Ok(_) => {}
+        .Err(lim) => {
+            if kind == .Find {
+                reclaim_ref_env(mut vm, env_idx)
+            } else {
+                reclaim_ref_env_with_result(mut vm, env_idx, result_idx)
+            }
+            return stop_limit(mut vm, lim, pc)
+        }
+    }
+    let first_item = match vm.array_get(arr_idx, 0) {
+        .Some(v) => v
+        .None => Value.Unit
+    }
+    match push_sync_callback_frame(mut vm, inst.imm, first_item, 0, env_v, pc + 1, inst.a) {
+        .Ok(entry_pc) => {
+            let nops = vm.array_ops.len()
+            if nops > 0 {
+                let view = std.Vec.view_of_mut(mut vm.array_ops)
+                view[nops - 1].frame_depth = vm.frames.len().to_u32()
+            }
+            .Continue { target: entry_pc }
+        }
+        .Err(failure) => {
+            let nops = vm.array_ops.len()
+            if nops > 0 {
+                vm.array_ops.truncate(nops - 1)
+            }
+            if kind == .Find {
+                reclaim_ref_env(mut vm, env_idx)
+            } else {
+                reclaim_ref_env_with_result(mut vm, env_idx, result_idx)
+            }
+            match route_failure_outcome(mut vm, failure, pc) {
+                .Continue { target } => .Continue { target }
+                .Stop { status } => .Stop { status }
+            }
+        }
+    }
+}
+
+priv fn exec_obj_ops(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    match inst.op {
+        .ObjGet => {
+            let obj_v = read_reg(vm, base, inst.b)
+            let key_v = read_reg(vm, base, inst.c)
+            match eval_obj_get(vm, obj_v, key_v) {
+                .Ok(result) => {
+                    write_reg(mut vm, base, inst.a, result)
+                    .Continue { target: pc + 1 }
+                }
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => .Continue { target }
+                    .Stop { status } => .Stop { status }
+                }
+            }
+        }
+        .ObjSet => {
+            let obj_v = read_reg(vm, base, inst.a)
+            let key_v = read_reg(vm, base, inst.b)
+            let value = read_reg(vm, base, inst.c)
+            let obj_idx = match obj_v {
+                .Object { idx } => idx
+                _ => {
+                    match route_message_outcome(mut vm, "TypeError: object assignment requires an object", pc) {
+                        .Continue { target } => return .Continue { target }
+                        .Stop { status } => return .Stop { status }
+                    }
+                }
+            }
+            let key_idx = match key_v {
+                .Str { idx } => idx
+                _ => {
+                    match route_message_outcome(mut vm, "TypeError: object key must be a string", pc) {
+                        .Continue { target } => return .Continue { target }
+                        .Stop { status } => return .Stop { status }
+                    }
+                }
+            }
+            match vm.object_set_checked(obj_idx, key_idx, value) {
+                .Ok(_) => .Continue { target: pc + 1 }
+                .Err(kind) => stop_limit(mut vm, kind, pc)
+            }
+        }
+        .ObjHas => {
+            let obj_v = read_reg(vm, base, inst.b)
+            let key_v = read_reg(vm, base, inst.c)
+            match eval_obj_has(vm, obj_v, key_v) {
+                .Ok(result) => {
+                    write_reg(mut vm, base, inst.a, result)
+                    .Continue { target: pc + 1 }
+                }
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => .Continue { target }
+                    .Stop { status } => .Stop { status }
+                }
+            }
+        }
+        .ObjKeys => {
+            let obj_v = read_reg(vm, base, inst.b)
+            match eval_object_keys(mut vm, obj_v) {
+                .Ok(result) => {
+                    write_reg(mut vm, base, inst.a, result)
+                    .Continue { target: pc + 1 }
+                }
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => .Continue { target }
+                    .Stop { status } => .Stop { status }
+                }
+            }
+        }
+        .ObjEntries => {
+            let obj_v = read_reg(vm, base, inst.b)
+            match eval_object_entries(mut vm, obj_v) {
+                .Ok(result) => {
+                    write_reg(mut vm, base, inst.a, result)
+                    .Continue { target: pc + 1 }
+                }
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => .Continue { target }
+                    .Stop { status } => .Stop { status }
+                }
+            }
+        }
+        _ => .Continue { target: pc + 1 }
+    }
+}
+
+priv fn exec_str_ops(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    match inst.op {
+        .StrIncludes => {
+            let hay_v = read_reg(vm, base, inst.b)
+            let needle_v = read_reg(vm, base, inst.c)
+            match eval_str_includes(vm, hay_v, needle_v) {
+                .Ok(result) => {
+                    write_reg(mut vm, base, inst.a, result)
+                    .Continue { target: pc + 1 }
+                }
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => .Continue { target }
+                    .Stop { status } => .Stop { status }
+                }
+            }
+        }
+        .StrTrim => {
+            let v = read_reg(vm, base, inst.b)
+            match eval_str_trim(mut vm, v) {
+                .Ok(result) => {
+                    write_reg(mut vm, base, inst.a, result)
+                    .Continue { target: pc + 1 }
+                }
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => .Continue { target }
+                    .Stop { status } => .Stop { status }
+                }
+            }
+        }
+        .StrSplit => {
+            let str_v = read_reg(vm, base, inst.b)
+            let sep_v = read_reg(vm, base, inst.c)
+            match eval_str_split(mut vm, str_v, sep_v) {
+                .Ok(result) => {
+                    write_reg(mut vm, base, inst.a, result)
+                    .Continue { target: pc + 1 }
+                }
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => .Continue { target }
+                    .Stop { status } => .Stop { status }
+                }
+            }
+        }
+        _ => .Continue { target: pc + 1 }
+    }
+}
+
+priv fn exec_ref_ops(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    match inst.op {
+        .RefNew => {
+            let initial = read_reg(vm, base, inst.b)
+            let old_len = vm.refs.cells.len()
+            if old_len >= std.u32.MAX.to_u64() {
+                return stop_limit(mut vm, .Memory, pc)
+            }
+            let new_len = match try { old_len.checked_add(1u64)? } {
+                .Ok(v) => v
+                .Err(_) => {
+                    return stop_limit(mut vm, .Memory, pc)
+                }
+            }
+            let plan = match vec_len_growth_plan(old_len, new_len, 0u64, mem_size_of_value()) {
+                .Ok(v) => v
+                .Err(kind) => {
+                    return stop_limit(mut vm, kind, pc)
+                }
+            }
+            match charge_memory(mut vm, plan.cost) {
+                .Ok(_) => {}
+                .Err(kind) => {
+                    return stop_limit(mut vm, kind, pc)
+                }
+            }
+            if plan.target > old_len {
+                std.Vec.reserve(mut vm.refs.cells, plan.target - old_len)
+            }
+            let ridx = old_len.to_u32()
+            vm.refs.cells.push(initial)
+            write_reg(mut vm, base, inst.a, Value.Ref { idx: ridx })
+            .Continue { target: pc + 1 }
+        }
+        .RefGet => {
+            let rv = read_reg(vm, base, inst.b)
+            let ridx = match rv {
+                .Ref { idx } => idx
+                _ => {
+                    match route_message_outcome(mut vm, "TypeError: Ref.get expects a Ref", pc) {
+                        .Continue { target } => return .Continue { target }
+                        .Stop { status } => return .Stop { status }
+                    }
+                }
+            }
+            let val = match vm.refs.cells.get_cloned(ridx.to_u64()) {
+                .Some(v) => v
+                .None => {
+                    match route_message_outcome(mut vm, "TypeError: invalid ref handle", pc) {
+                        .Continue { target } => return .Continue { target }
+                        .Stop { status } => return .Stop { status }
+                    }
+                }
+            }
+            write_reg(mut vm, base, inst.a, val)
+            .Continue { target: pc + 1 }
+        }
+        .RefSet => {
+            let rv = read_reg(vm, base, inst.a)
+            let val = read_reg(vm, base, inst.b)
+            let ridx = match rv {
+                .Ref { idx } => idx
+                _ => {
+                    match route_message_outcome(mut vm, "TypeError: Ref.set expects a Ref", pc) {
+                        .Continue { target } => return .Continue { target }
+                        .Stop { status } => return .Stop { status }
+                    }
+                }
+            }
+            if ridx.to_u64() >= vm.refs.cells.len() {
+                match route_message_outcome(mut vm, "TypeError: invalid ref handle", pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            let view = std.Vec.view_of_mut(mut vm.refs.cells)
+            view[ridx.to_u64()] = val
+            .Continue { target: pc + 1 }
+        }
+        .RefUpdate => {
+            let rv = read_reg(vm, base, inst.b)
+            let env_v = read_reg(vm, base, inst.c)
+            let ridx = match rv {
+                .Ref { idx } => idx
+                _ => {
+                    match route_message_outcome(mut vm, "TypeError: Ref.update expects a Ref", pc) {
+                        .Continue { target } => return .Continue { target }
+                        .Stop { status } => return .Stop { status }
+                    }
+                }
+            }
+            let old = match vm.refs.cells.get_cloned(ridx.to_u64()) {
+                .Some(v) => v
+                .None => {
+                    match route_message_outcome(mut vm, "TypeError: invalid ref handle", pc) {
+                        .Continue { target } => return .Continue { target }
+                        .Stop { status } => return .Stop { status }
+                    }
+                }
+            }
+            let callee = match vm.program.functions.get_cloned(inst.imm.to_u64()) {
+                .Some(f) => f
+                .None => {
+                    match route_message_outcome(mut vm, "TypeError: invalid Ref.update target", pc) {
+                        .Continue { target } => return .Continue { target }
+                        .Stop { status } => return .Stop { status }
+                    }
+                }
+            }
+            if callee.param_count != 2 {
+                match route_message_outcome(mut vm, "TypeError: Ref.update callback must take two parameters", pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            let cur = match vm.frames.get_cloned(vm.frames.len() - 1) {
+                .Some(f) => f
+                .None => {
+                    match route_message_outcome(mut vm, "TypeError: missing call frame", pc) {
+                        .Continue { target } => return .Continue { target }
+                        .Stop { status } => return .Stop { status }
+                    }
+                }
+            }
+            if vm.frames.len() >= vm.limits.max_call_depth.to_u64() {
+                return stop_limit(mut vm, .CallDepth, pc)
+            }
+            let old_ref_updates_len = vm.ref_updates.len()
+            let new_ref_updates_len = match try { old_ref_updates_len.checked_add(1u64)? } {
+                .Ok(v) => v
+                .Err(_) => {
+                    return stop_limit(mut vm, .Memory, pc)
+                }
+            }
+            let update_plan = match vec_growth_plan(
+                vm.ref_updates_cap.to_u64(),
+                new_ref_updates_len,
+                mem_size_of_ref_update(),
+                1u64,
+            ) {
+                .Ok(v) => v
+                .Err(kind) => {
+                    return stop_limit(mut vm, kind, pc)
+                }
+            }
+            if update_plan.target > std.u32.MAX.to_u64() {
+                return stop_limit(mut vm, .Memory, pc)
+            }
+            let caller_base = cur.base
+            let new_base = match grow_call_frame(
+                mut vm,
+                caller_base,
+                cur.reg_count,
+                callee.reg_count,
+                update_plan.cost,
+            ) {
+                .Ok(v) => v
+                .Err(kind) => {
+                    return stop_limit(mut vm, kind, pc)
+                }
+            }
+            write_reg(mut vm, new_base, 0, old)
+            write_reg(mut vm, new_base, 1, env_v)
+            vm.frames.push(Frame {
+                fn_id: inst.imm
+                ret_pc: pc + 1
+                ret_dst: inst.a
+                base: new_base
+                reg_count: callee.reg_count
+                handler_base: vm.handlers.len().to_u32()
+                sync_cb: false
+                ref_update: true
+            })
+            if update_plan.target > old_ref_updates_len {
+                std.Vec.reserve(mut vm.ref_updates, update_plan.target - old_ref_updates_len)
+            }
+            vm.ref_updates_cap = update_plan.target.to_u32()
+            let reuse_env = match vm.ref_env_reuse.get_cloned(pc.to_u64()) {
+                .Some(flag) => flag == 1u8
+                .None => false
+            }
+            let env_idx = if reuse_env {
+                match env_v {
+                    .Array { idx } => idx
+                    _ => std.u32.MAX
+                }
+            } else {
+                std.u32.MAX
+            }
+            vm.ref_updates.push(RefUpdateState {
+                ref_idx: ridx
+                frame_depth: vm.frames.len().to_u32()
+                env_idx
+            })
+            vm.frame_base = new_base
+            vm.pc = callee.entry_pc
+            .Continue { target: callee.entry_pc }
+        }
+        _ => .Continue { target: pc + 1 }
+    }
+}
+
+priv fn exec_fiber_ops(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    match inst.op {
+        .FiberFork => {
+            if in_sync_callback(vm) {
+                match route_message_outcome(mut vm, "TypeError: fork is not allowed in synchronous callbacks", pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            let env_v = read_reg(vm, base, inst.b)
+            let parent = vm.active_fiber
+            match spawn_fork(mut vm, parent, inst.imm, env_v) {
+                .Ok(idx) => {
+                    write_reg(mut vm, base, inst.a, Value.Fiber { idx })
+                }
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            .Continue { target: pc + 1 }
+        }
+        .FiberJoin => {
+            if in_sync_callback(vm) {
+                match route_message_outcome(mut vm, "TypeError: join is not allowed in synchronous callbacks", pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            let fv = read_reg(vm, base, inst.b)
+            let tidx = match fiber_handle_idx(fv, "TypeError: Fiber.join expects a Fiber") {
+                .Ok(idx) => idx
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            if tidx.to_u64() >= vm.fibers.len() {
+                match route_message_outcome(mut vm, "TypeError: invalid fiber handle", pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            if tidx == vm.active_fiber {
+                match route_message_outcome(mut vm, "TypeError: cannot join the current fiber", pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            let tstate = match vm.fibers.get_view(tidx.to_u64()) {
+                .Some(f) => f.state
+                .None => FiberState.Interrupted
+            }
+            if tstate == FiberState.Done {
+                let val = match vm.fibers.get_view(tidx.to_u64()) {
+                    .Some(f) => f.result
+                    .None => Value.Unit
+                }
+                write_reg(mut vm, base, inst.a, val)
+                return .Continue { target: pc + 1 }
+            }
+            if tstate == FiberState.Failed {
+                let payload = match vm.fibers.get_view(tidx.to_u64()) {
+                    .Some(f) => f.result
+                    .None => Value.Unit
+                }
+                match dispatch_failure(mut vm, payload) {
+                    .Some(target) => return .Continue { target }
+                    .None => {
+                        vm.pc = pc
+                        return .Stop { status: slice_failed(payload) }
+                    }
+                }
+            }
+            if tstate == FiberState.Interrupted {
+                let payload = match interrupt_payload(mut vm) {
+                    .Ok(v) => v
+                    .Err(kind) => {
+                        return stop_limit(mut vm, kind, pc)
+                    }
+                }
+                match dispatch_failure(mut vm, payload) {
+                    .Some(target) => return .Continue { target }
+                    .None => {
+                        vm.pc = pc
+                        return .Stop { status: slice_failed(payload) }
+                    }
+                }
+            }
+            let af = vm.active_fiber
+            match add_joiner(mut vm, tidx, af) {
+                .Ok(_) => {}
+                .Err(kind) => {
+                    return stop_limit(mut vm, kind, pc)
+                }
+            }
+            let ai = af.to_u64()
+            if ai < vm.fibers.len() {
+                let fview = std.Vec.view_of_mut(mut vm.fibers)
+                fview[ai].state = FiberState.WaitingFiber
+                fview[ai].wait_kind = WaitKind.Join
+                fview[ai].waiting_on = tidx
+                fview[ai].waiting_dst = inst.a
+                fview[ai].timeout_has_deadline = false
+                fview[ai].race_gid = std.u32.MAX
+            }
+            vm.pc = pc + 1
+            .Stop { status: VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() } }
+        }
+        .FiberInterrupt => {
+            if in_sync_callback(vm) {
+                match route_message_outcome(mut vm, "TypeError: interrupt is not allowed in synchronous callbacks", pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            let fv = read_reg(vm, base, inst.a)
+            let tidx = match fiber_handle_idx(fv, "TypeError: Fiber.interrupt expects a Fiber") {
+                .Ok(idx) => idx
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            if tidx.to_u64() >= vm.fibers.len() {
+                match route_message_outcome(mut vm, "TypeError: invalid fiber handle", pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            if tidx == vm.active_fiber {
+                match route_message_outcome(mut vm, "TypeError: cannot interrupt the current fiber", pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            match interrupt_fiber(mut vm, tidx) {
+                .Ok(_) => {}
+                .Err(kind) => {
+                    return stop_limit(mut vm, kind, pc)
+                }
+            }
+            .Continue { target: pc + 1 }
+        }
+        _ => .Continue { target: pc + 1 }
+    }
+}
+
+priv fn exec_sleep_schema_halt(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    match inst.op {
+        .Sleep => {
+            if in_sync_callback(vm) {
+                match route_message_outcome(mut vm, "TypeError: sleep is not allowed in synchronous callbacks", pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            let ms_v = read_reg(vm, base, inst.a)
+            let ms = match duration_ms(ms_v) {
+                .Ok(m) => m
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            if ms == 0 {
+                return .Continue { target: pc + 1 }
+            }
+            let wake = time_add_saturating(vm.virtual_time_ms, ms)
+            let af = vm.active_fiber.to_u64()
+            if af < vm.fibers.len() {
+                let fview = std.Vec.view_of_mut(mut vm.fibers)
+                fview[af].state = FiberState.WaitingTimer
+                fview[af].wake_at = wake
+                fview[af].wait_kind = .None
+                fview[af].race_gid = std.u32.MAX
+                fview[af].timeout_has_deadline = false
+            }
+            vm.pc = pc + 1
+            .Stop { status: VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() } }
+        }
+        .SchemaDecode => {
+            let input_val = read_reg(vm, base, inst.b)
+            match eval_schema_decode(mut vm, input_val, inst.imm) {
+                .Ok(result) => {
+                    write_reg(mut vm, base, inst.a, result)
+                    .Continue { target: pc + 1 }
+                }
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => .Continue { target }
+                    .Stop { status } => .Stop { status }
+                }
+            }
+        }
+        .Halt => {
+            vm.pc = pc
+            .Stop { status: slice_done(Value.Unit) }
+        }
+        _ => .Continue { target: pc + 1 }
     }
 }
 
