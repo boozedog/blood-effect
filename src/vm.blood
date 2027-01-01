@@ -1247,6 +1247,68 @@ pub fn Vm.intern_str(mut vm: Vm, s: str) -> Result<u32, LimitKind> {
     .Ok(idx)
 }
 
+/// Appends the concatenation of `a` and `b` directly into the string arena,
+/// charging byte and span capacity growth before mutating. When byte capacity
+/// must grow, both operands are cloned before `reserve` so borrowed views into
+/// the old arena buffer cannot dangle across reallocation.
+pub fn Vm.intern_str_pair(mut vm: Vm, a: str, b: str) -> Result<u32, LimitKind> {
+    let a_len = a.len()
+    let b_len = b.len()
+    let len = memory_add_cost(a_len, b_len)?
+    if vm.strings.spans.len() >= std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let off = vm.strings.bytes.len()
+    let end = match try { off.checked_add(len)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    if end > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let old_spans_len = vm.strings.spans.len()
+    let new_spans_len = memory_add_cost(old_spans_len, 1u64)?
+    let old_bytes_cap = vm.strings_bytes_cap.to_u64()
+    let old_spans_cap = vm.strings_spans_cap.to_u64()
+    let bytes_plan = vec_growth_plan(
+        old_bytes_cap,
+        end,
+        std.mem.size_of<u8>(),
+        1u64,
+    )?
+    let spans_plan = vec_growth_plan(
+        old_spans_cap,
+        new_spans_len,
+        mem_size_of_str_span(),
+        1u64,
+    )?
+    if bytes_plan.target > std.u32.MAX.to_u64()
+        || spans_plan.target > std.u32.MAX.to_u64()
+    {
+        return .Err(.Memory)
+    }
+    let cost = memory_add_cost(bytes_plan.cost, spans_plan.cost)?
+    charge_memory(mut vm, cost)?
+    let idx = old_spans_len.to_u32()
+    if spans_plan.target > old_spans_cap {
+        std.Vec.reserve(mut vm.strings.spans, spans_plan.target - old_spans_len)
+    }
+    if bytes_plan.target > old_bytes_cap {
+        let a_keep = a.clone()
+        let b_keep = b.clone()
+        std.Vec.reserve(mut vm.strings.bytes, bytes_plan.target - off)
+        std.Vec.push_str(mut vm.strings.bytes, a_keep)
+        std.Vec.push_str(mut vm.strings.bytes, b_keep)
+    } else {
+        std.Vec.push_str(mut vm.strings.bytes, a)
+        std.Vec.push_str(mut vm.strings.bytes, b)
+    }
+    vm.strings_bytes_cap = bytes_plan.target.to_u32()
+    vm.strings_spans_cap = spans_plan.target.to_u32()
+    vm.strings.spans.push(StrSpan { off: off.to_u32(), len: len.to_u32() })
+    .Ok(idx)
+}
+
 priv fn charge_memory(mut vm: Vm, cost: u64) -> Result<(), LimitKind> {
     let next = match try { std.u64.checked_add(vm.memory_bytes, cost)? } {
         .Ok(v) => v
@@ -1812,15 +1874,36 @@ priv fn format_float(x: f64) -> str {
     out
 }
 
+priv fn i64_decimal_len(value: i64) -> u64 {
+    if value == 0 {
+        return 1
+    }
+    let x: i64 = value
+    let n: u64 = if x < 0 { 1u64 } else { 0u64 }
+    let mut_x: i64 = x
+    let digits: u64 = 0
+    while mut_x != 0 {
+        mut_x = mut_x / 10i64
+        digits += 1
+    }
+    n + digits
+}
+
 @derive(Copy)
 priv struct StrBudget {
     nodes_left: u32
     max_bytes: u64
+    kind: LimitKind
 }
 
-priv fn builder_room(b: std.text.Builder, max_bytes: u64, need: u64) -> Result<(), LimitKind> {
+priv fn builder_room(
+    b: std.text.Builder,
+    max_bytes: u64,
+    need: u64,
+    kind: LimitKind,
+) -> Result<(), LimitKind> {
     if need > max_bytes || b.len() > max_bytes - need {
-        return .Err(.Memory)
+        return .Err(kind)
     }
     .Ok(())
 }
@@ -1828,9 +1911,10 @@ priv fn builder_room(b: std.text.Builder, max_bytes: u64, need: u64) -> Result<(
 priv fn builder_push_str(
     mut b: std.text.Builder,
     max_bytes: u64,
+    kind: LimitKind,
     s: str,
 ) -> Result<(), LimitKind> {
-    builder_room(b, max_bytes, s.len())?
+    builder_room(b, max_bytes, s.len(), kind)?
     b.push_str(s)
     .Ok(())
 }
@@ -1843,31 +1927,37 @@ priv fn append_value_to_string(
     mut budget: StrBudget,
 ) -> Result<(), LimitKind> {
     if budget.nodes_left == 0 {
-        return .Err(.Memory)
+        return .Err(budget.kind)
     }
     budget.nodes_left -= 1
     match v {
-        .Unit => builder_push_str(mut b, budget.max_bytes, "undefined"),
-        .Null => builder_push_str(mut b, budget.max_bytes, "null"),
+        .Unit => builder_push_str(mut b, budget.max_bytes, budget.kind, "undefined"),
+        .Null => builder_push_str(mut b, budget.max_bytes, budget.kind, "null"),
         .Bool { value } => {
             if value {
-                builder_push_str(mut b, budget.max_bytes, "true")
+                builder_push_str(mut b, budget.max_bytes, budget.kind, "true")
             } else {
-                builder_push_str(mut b, budget.max_bytes, "false")
+                builder_push_str(mut b, budget.max_bytes, budget.kind, "false")
             }
         }
         .Int { value } => {
-            builder_room(b, budget.max_bytes, 24)?
+            builder_room(b, budget.max_bytes, i64_decimal_len(value), budget.kind)?
             b.push_i64(value)
             .Ok(())
         }
         .Float { value } => {
             let text = format_float(value)
-            builder_push_str(mut b, budget.max_bytes, text)
+            builder_push_str(mut b, budget.max_bytes, budget.kind, text)
         }
-        .Str { idx } => match vm.get_str(idx) {
-            .Some(s) => builder_push_str(mut b, budget.max_bytes, s),
-            .None => .Ok(())
+        .Str { idx } => {
+            builder_room(b, budget.max_bytes, str_len_of(vm, idx), budget.kind)?
+            match vm.get_str(idx) {
+                .Some(s) => {
+                    b.push_str(s)
+                    .Ok(())
+                }
+                .None => .Ok(())
+            }
         }
         .Array { idx } => {
             if depth >= 32 {
@@ -1880,7 +1970,7 @@ priv fn append_value_to_string(
             let i: u64 = 0
             while i < sp.len.to_u64() {
                 if i > 0 {
-                    builder_push_str(mut b, budget.max_bytes, ",")?
+                    builder_push_str(mut b, budget.max_bytes, budget.kind, ",")?
                 }
                 let elem = match vm.arrays.elems.get_cloned(sp.off.to_u64() + i) {
                     .Some(e) => e
@@ -1895,23 +1985,55 @@ priv fn append_value_to_string(
             }
             .Ok(())
         }
-        .Object { .. } => builder_push_str(mut b, budget.max_bytes, "[object Object]"),
-        .Ref { .. } => builder_push_str(mut b, budget.max_bytes, "[object Ref]"),
-        .Fiber { .. } => builder_push_str(mut b, budget.max_bytes, "[object Fiber]"),
-        .Error { .. } => builder_push_str(mut b, budget.max_bytes, "[object Object]")
+        .Object { .. } => builder_push_str(mut b, budget.max_bytes, budget.kind, "[object Object]"),
+        .Ref { .. } => builder_push_str(mut b, budget.max_bytes, budget.kind, "[object Ref]"),
+        .Fiber { .. } => builder_push_str(mut b, budget.max_bytes, budget.kind, "[object Fiber]"),
+        .Error { .. } => builder_push_str(mut b, budget.max_bytes, budget.kind, "[object Object]")
     }
 }
 
-priv fn value_to_string(vm: Vm, v: Value) -> Result<str, LimitKind> {
-    let remaining = if vm.memory_bytes >= vm.limits.max_memory_bytes {
+priv fn remaining_memory(vm: Vm) -> u64 {
+    if vm.memory_bytes >= vm.limits.max_memory_bytes {
         0u64
     } else {
         vm.limits.max_memory_bytes - vm.memory_bytes
     }
-    let budget = StrBudget { nodes_left: 100_000, max_bytes: remaining }
-    let b = std.text.Builder.new()
-    append_value_to_string(vm, v, 0, mut b, mut budget)?
-    .Ok(b.finish())
+}
+
+priv fn budget_headroom(limit: u64, used: u64, extra: u64) -> u64 {
+    if used >= limit {
+        return 0
+    }
+    let rem = limit - used
+    if extra >= rem {
+        return 0
+    }
+    rem - extra
+}
+
+priv fn value_to_string_capped(
+    vm: Vm,
+    v: Value,
+    max_bytes: u64,
+    kind: LimitKind,
+) -> Result<str, LimitKind> {
+    match v {
+        .Str { idx } => {
+            if str_len_of(vm, idx) > max_bytes {
+                return .Err(kind)
+            }
+            match vm.get_str(idx) {
+                .Some(s) => .Ok(s)
+                .None => .Ok("")
+            }
+        }
+        _ => {
+            let budget = StrBudget { nodes_left: 100_000, max_bytes, kind }
+            let b = std.text.Builder.new()
+            append_value_to_string(vm, v, 0, mut b, mut budget)?
+            .Ok(b.finish())
+        }
+    }
 }
 
 priv fn truthy(vm: Vm, v: Value) -> bool {
@@ -1980,13 +2102,31 @@ priv fn f64_remainder(x: f64, y: f64) -> f64 {
 }
 
 priv fn concat_strings(mut vm: Vm, a: str, b: str) -> Result<Value, OpFail> {
-    let out = std.text.with_capacity(a.len() + b.len())
-    out.push(a)
-    out.push(b)
-    match vm.intern_str(out) {
+    match vm.intern_str_pair(a, b) {
         .Ok(idx) => .Ok(Value.Str { idx })
         .Err(kind) => .Err(OpFail.Limit { kind })
     }
+}
+
+priv fn concat_values(
+    mut vm: Vm,
+    lhs: Value,
+    rhs: Value,
+) -> Result<Value, OpFail> {
+    let remaining = remaining_memory(vm)
+    let a = match value_to_string_capped(vm, lhs, remaining, .Memory) {
+        .Ok(s) => s
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    let lhs_len = a.len()
+    if lhs_len > remaining {
+        return .Err(OpFail.Limit { kind: .Memory })
+    }
+    let b = match value_to_string_capped(vm, rhs, remaining - lhs_len, .Memory) {
+        .Ok(s) => s
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    concat_strings(mut vm, a, b)
 }
 
 priv fn eval_add(mut vm: Vm, lhs: Value, rhs: Value) -> Result<Value, OpFail> {
@@ -1999,15 +2139,7 @@ priv fn eval_add(mut vm: Vm, lhs: Value, rhs: Value) -> Result<Value, OpFail> {
         _ => false
     }
     if lhs_str || rhs_str {
-        let a = match value_to_string(vm, lhs) {
-            .Ok(s) => s
-            .Err(kind) => return .Err(OpFail.Limit { kind })
-        }
-        let b = match value_to_string(vm, rhs) {
-            .Ok(s) => s
-            .Err(kind) => return .Err(OpFail.Limit { kind })
-        }
-        return concat_strings(mut vm, a, b)
+        return concat_values(mut vm, lhs, rhs)
     }
     match (lhs, rhs) {
         (.Int { value: a }, .Int { value: b }) => {
@@ -2235,17 +2367,7 @@ priv fn eval_binary(mut vm: Vm, op: Op, lhs: Value, rhs: Value) -> Result<Value,
         .Mul => eval_mul(lhs, rhs)
         .Div => eval_div(lhs, rhs)
         .Mod => eval_mod(lhs, rhs)
-        .StrConcat => {
-            let a = match value_to_string(vm, lhs) {
-                .Ok(s) => s
-                .Err(kind) => return .Err(OpFail.Limit { kind })
-            }
-            let b = match value_to_string(vm, rhs) {
-                .Ok(s) => s
-                .Err(kind) => return .Err(OpFail.Limit { kind })
-            }
-            concat_strings(mut vm, a, b)
-        }
+        .StrConcat => concat_values(mut vm, lhs, rhs)
         .Eq => .Ok(Value.Bool { value: eval_equality(vm, lhs, rhs) }),
         .Ne => .Ok(Value.Bool { value: !eval_equality(vm, lhs, rhs) }),
         .Lt | .Le | .Gt | .Ge => eval_compare(mut vm, op, lhs, rhs),
@@ -5501,14 +5623,58 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     let pending_payload: u64 = 0
                     while i < argc {
                         let arg = read_reg(vm, base, (inst.b.to_u64() + i).to_u16())
-                        let text = match value_to_string(vm, arg) {
+                        let sep: u64 = if i > 0 { 1 } else { 0 }
+                        let base_payload = match try { pending_payload.checked_add(sep)? } {
+                            .Ok(v) => v
+                            .Err(_) => {
+                                vm.pc = pc
+                                return limit_status(mut vm, .Memory)
+                            }
+                        }
+                        let mem_base_extra = match memory_add_cost(slot_plan.cost, base_payload) {
+                            .Ok(v) => v
+                            .Err(kind) => {
+                                vm.pc = pc
+                                return limit_status(mut vm, kind)
+                            }
+                        }
+                        let out_base_extra = match memory_add_cost(out_framing, base_payload) {
+                            .Ok(v) => v
+                            .Err(kind) => {
+                                vm.pc = pc
+                                return limit_status(mut vm, kind)
+                            }
+                        }
+                        match check_log_budget(vm, mem_base_extra, out_base_extra) {
+                            .Ok(_) => {}
+                            .Err(kind) => {
+                                vm.pc = pc
+                                return limit_status(mut vm, kind)
+                            }
+                        }
+                        let rem_mem = budget_headroom(
+                            vm.limits.max_memory_bytes,
+                            vm.memory_bytes,
+                            mem_base_extra,
+                        )
+                        let rem_out = budget_headroom(
+                            vm.limits.max_output_bytes,
+                            vm.output_bytes,
+                            out_base_extra,
+                        )
+                        let cap = if rem_mem < rem_out { rem_mem } else { rem_out }
+                        let cap_kind = if rem_mem <= rem_out {
+                            LimitKind.Memory
+                        } else {
+                            LimitKind.OutputBytes
+                        }
+                        let text = match value_to_string_capped(vm, arg, cap, cap_kind) {
                             .Ok(t) => t
                             .Err(kind) => {
                                 vm.pc = pc
                                 return limit_status(mut vm, kind)
                             }
                         }
-                        let sep: u64 = if i > 0 { 1 } else { 0 }
                         let add = match try { sep.checked_add(text.len())? } {
                             .Ok(v) => v
                             .Err(_) => {

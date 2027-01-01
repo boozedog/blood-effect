@@ -401,9 +401,82 @@ Effect.gen(function* () {
     return 1
 })`;
   const result = await fresh.client.run(source, { services: ["Console.log"] });
-  assertLimitExceeded(result, "memory", "DAG Console.log");
+  assertLimitExceeded(result, "output_bytes", "DAG Console.log");
   assertDeepEqual(result.logs, ["pre"], "DAG Console.log pre-error logs");
   assertMemoryBounded(fresh, 2 * 1024 * 1024, "DAG Console.log");
+});
+
+await probe("Console.log DAG honors tight output caps without transient allocation", async () => {
+  const source = `import { Effect, Console } from "effect"
+Effect.gen(function* () {
+    let a = 1
+    for (const x of [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]) {
+        a = [a, a]
+    }
+    yield* Console.log(a)
+    return 1
+})`;
+  for (const cap of [0, 1024]) {
+    const fresh = await freshClient();
+    const result = await fresh.client.run(source, {
+      services: ["Console.log"],
+      limits: { max_output_bytes: cap },
+    });
+    assertLimitExceeded(result, "output_bytes", `Console.log DAG cap ${cap}`);
+    assertEqual((result.logs ?? []).length, 0, `Console.log DAG cap ${cap} logs`);
+    assertMemoryBounded(fresh, 2 * 1024 * 1024, `Console.log DAG cap ${cap}`);
+  }
+});
+
+await probe("string concat shared budget refuses lhs+rhs overshoot with bounded memory", async () => {
+  const payloadA = "a".repeat(40 * 1024);
+  const payloadB = "b".repeat(40 * 1024);
+  const source = `import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = "${payloadA}"
+    const b = "${payloadB}"
+    return a + b
+})`;
+  const controlFresh = await freshClient();
+  const control = await controlFresh.client.run(source);
+  assertDone(control, "concat control done");
+  assertEqual(control.value.length, payloadA.length + payloadB.length, "concat control length");
+  assertEqual(control.value.slice(0, 1), "a", "concat control prefix");
+  assertEqual(control.value.slice(-1), "b", "concat control suffix");
+
+  const tightFresh = await freshClient();
+  const tight = await tightFresh.client.run(source, {
+    limits: { max_memory_bytes: 128 * 1024 },
+  });
+  assertLimitExceeded(tight, "memory", "concat tight memory");
+  assertMemoryBounded(tightFresh, 2 * 1024 * 1024, "concat tight memory");
+
+  const dagHead = `import { Effect } from "effect"
+Effect.gen(function* () {
+    let a = 1
+    for (const x of [1,2,3,4,5,6,7,8,9,10,11,12,13,14]) {
+        a = [a, a]
+    }
+    return `;
+  const dagSingleSource = `${dagHead}\`\${a}\`
+})`;
+  const dagPairSource = `${dagHead}\`\${a}\${a}\`
+})`;
+  const dagOperandLength = 2 ** 14 + (2 ** 14 - 1);
+  const dagSingleFresh = await freshClient();
+  const dagSingle = await dagSingleFresh.client.run(dagSingleSource, {
+    limits: { max_memory_bytes: 96 * 1024 },
+  });
+  assertDone(dagSingle, "concat DAG single operand fits tight memory");
+  assertEqual(dagSingle.value.length, dagOperandLength, "concat DAG single operand length");
+  assertMemoryBounded(dagSingleFresh, 2 * 1024 * 1024, "concat DAG single operand");
+
+  const dagPairFresh = await freshClient();
+  const dagPair = await dagPairFresh.client.run(dagPairSource, {
+    limits: { max_memory_bytes: 96 * 1024 },
+  });
+  assertLimitExceeded(dagPair, "memory", "concat DAG pair tight memory");
+  assertMemoryBounded(dagPairFresh, 2 * 1024 * 1024, "concat DAG pair tight memory");
 });
 
 await probe("repeat Console.log empty string hits output budget without Wasm overflow", async () => {
