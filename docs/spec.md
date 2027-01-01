@@ -761,8 +761,9 @@ All are compile-time rejections (`E_UNSUPPORTED_SYNTAX` or
 
 `blood-effect` implements an Effect 4 subset with deliberate API and semantic
 divergences. Upstream Effect 4.2 spellings `Effect.catch`,
-`Effect.forkChild`, and `Clock.currentTimeMillis` are native allow-listed
-aliases for the subset spellings below. Full differential mode shims only the
+`Effect.forkChild`, `Clock.currentTimeMillis`, `pipe`, and
+`Schema.decodeUnknownSync` are native allow-listed aliases for the subset
+spellings below. Full differential mode shims only the
 legacy subset spellings and signatures in `js/diff-effect4.mjs`; other
 differences are intentional and documented.
 
@@ -778,7 +779,17 @@ differences are intentional and documented.
 - `Clock.now` and `Clock.currentTimeMillis` map to `Clock.currentTimeMillis`;
   both use the `Clock.now` registry service.
 - `Schema.decode(schema, json)` maps to
-  `Schema.decodeUnknownSync(schema)(JSON.parse(json))`.
+  `Schema.decodeUnknownSync(schema)(JSON.parse(json))`. The upstream spelling
+  `Schema.decodeUnknownSync(schema)(JSON.parse(json))` is accepted natively and
+  desugars to the same `SCHEMA_DECODE` path.
+- `pipe(value, stage, ...)` is accepted natively and desugars left-to-right at
+  parse time into nested calls; supported Effect stages are Effect combinators
+  (`Effect.map`, `Effect.flatMap`, `Effect.andThen`, `Effect.catch`/`catchAll`,
+  `Effect.orElse`, `Effect.timeout`, `Effect.retry`, `Effect.repeat`,
+  `Effect.forkChild`) and imported tools. In value position, support is limited
+  to the single-stage upstream pattern
+  `pipe(JSON.parse(raw), Schema.decodeUnknownSync(schema))`, which maps to the
+  same `SCHEMA_DECODE` path as `Schema.decodeUnknownSync(schema)(JSON.parse(raw))`.
 - `Schedule.exponential(base, cap)` maps to `Schedule.exponential(base,
   factor?)` plus `Schedule.modifyDelay` for the cap.
 
@@ -793,9 +804,9 @@ differences are intentional and documented.
 - `Schedule.exponential(base, cap)` takes an explicit `cap` argument; upstream
   uses `Schedule.exponential(base, factor?)` plus `Schedule.modifyDelay`.
   Decision: kept intentionally for `v0.1.0` as a non-breaking signature.
-- `Schema.decode(schema, jsonString)` takes a JSON string directly; upstream
-  uses `Schema.decodeUnknownSync(schema)(JSON.parse(jsonString))`. Decision:
-  kept intentionally for `v0.1.0` for host-facing ergonomics.
+- `Schema.decode(schema, jsonString)` parses a JSON string directly; upstream
+  uses `Schema.decodeUnknownSync(schema)(JSON.parse(jsonString))`. Both forms
+  are accepted natively.
 - The virtual clock starts at `0`; upstream `Clock.currentTimeMillis` reports
   wall-clock Unix epoch milliseconds.
 - `.length` counts Unicode scalar values; JavaScript counts UTF-16 code units.

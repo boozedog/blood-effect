@@ -265,28 +265,43 @@ function __entry(name, argsValue) {
 
 function makeEffectShimSource(effectEntryUrl) {
   // Native upstream aliases (Effect.catch, Effect.forkChild,
-  // Clock.currentTimeMillis) pass through via the spreads below; overrides map
-  // legacy blood-effect subset spellings used by existing fixtures.
+  // Clock.currentTimeMillis, pipe, Schema.decodeUnknownSync) pass through via
+  // the spreads/export below; overrides map legacy blood-effect subset
+  // spellings used by existing fixtures.
   return `
 import * as E from ${JSON.stringify(effectEntryUrl)};
 const isCatchableSchemaDefect = (defect) => E.Schema.isSchemaError(defect) || defect instanceof SyntaxError;
+const catchAllImpl = (self, handler) => E.Effect.catchCause(self, (cause) => {
+  const reasons = cause.reasons ?? [];
+  const hasUnhandledReason = reasons.some((reason) => {
+    if (reason._tag === "Fail") return false;
+    if (reason._tag === "Die") return !isCatchableSchemaDefect(reason.defect);
+    return true;
+  });
+  if (hasUnhandledReason) return E.Effect.failCause(cause);
+  const failed = reasons.find((reason) => reason._tag === "Fail");
+  if (failed) return handler(failed.error);
+  const defect = reasons.find((reason) => reason._tag === "Die");
+  if (defect) return handler(defect.defect);
+  return E.Effect.failCause(cause);
+});
+const orElseImpl = (self, thunk) => E.Effect.catch(self, () => thunk());
 export const Effect = {
   ...E.Effect,
-  catchAll: (self, handler) => E.Effect.catchCause(self, (cause) => {
-    const reasons = cause.reasons ?? [];
-    const hasUnhandledReason = reasons.some((reason) => {
-      if (reason._tag === "Fail") return false;
-      if (reason._tag === "Die") return !isCatchableSchemaDefect(reason.defect);
-      return true;
-    });
-    if (hasUnhandledReason) return E.Effect.failCause(cause);
-    const failed = reasons.find((reason) => reason._tag === "Fail");
-    if (failed) return handler(failed.error);
-    const defect = reasons.find((reason) => reason._tag === "Die");
-    if (defect) return handler(defect.defect);
-    return E.Effect.failCause(cause);
-  }),
-  orElse: (self, thunk) => E.Effect.catch(self, () => thunk()),
+  catchAll: function (self, handler) {
+    if (arguments.length === 1) {
+      const fn = self;
+      return (effect) => catchAllImpl(effect, fn);
+    }
+    return catchAllImpl(self, handler);
+  },
+  orElse: function (self, thunk) {
+    if (arguments.length === 1) {
+      const fn = self;
+      return (effect) => orElseImpl(effect, fn);
+    }
+    return orElseImpl(self, thunk);
+  },
 };
 export const Fiber = {
   ...E.Fiber,
@@ -310,6 +325,7 @@ export const Schedule = {
 };
 export const Console = E.Console;
 export const Ref = E.Ref;
+export const pipe = E.pipe;
 `;
 }
 

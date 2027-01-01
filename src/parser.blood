@@ -32,6 +32,7 @@ priv struct Parser {
     imported_fiber: bool
     imported_schedule: bool
     imported_schema: bool
+    imported_pipe: bool
     imported_tools: Vec<u32>
     exprs: Vec<Expr>
     stmts: Vec<Stmt>
@@ -469,6 +470,7 @@ priv fn Parser.declare_local(
         || name == "Fiber"
         || name == "Schedule"
         || name == "Schema"
+        || name == "pipe"
     if reserved || p.banned_global(name, tok.span).is_some() {
         return .Err(diag(
             .UnsupportedApi,
@@ -966,7 +968,7 @@ priv fn Parser.parse_schema_node(mut p: Parser, depth: u32) -> Result<u32, Diagn
     .Err(diag(
         .UnsupportedApi,
         "unsupported Schema API: Schema.${member}",
-        "allowed Schema APIs: Struct, String, Number, Int, Boolean, optional, decode",
+        "allowed Schema APIs: Struct, String, Number, Int, Boolean, optional, decode, decodeUnknownSync",
         t.span.merge(mtok.span),
     ))
 }
@@ -1092,6 +1094,142 @@ priv fn Parser.parse_schema_decode(mut p: Parser, base: Token) -> Result<u32, Di
     ))
 }
 
+priv fn Parser.parse_json_parse_input(mut p: Parser) -> Result<u32, Diagnostic> {
+    let input_tok = p.at(0)
+    if !(input_tok.kind == TokenKind.Ident && p.text_of(input_tok) == "JSON"
+        && p.at(1).kind == TokenKind.Dot
+        && p.at(2).kind == TokenKind.Ident
+        && p.text_of(p.at(2)) == "parse")
+    {
+        return .Err(diag(
+            .Syntax,
+            "Schema.decodeUnknownSync input must be JSON.parse(jsonString)",
+            "use Schema.decodeUnknownSync(schema)(JSON.parse(raw)) or Schema.decode(schema, raw)",
+            input_tok.span,
+        ))
+    }
+    p.advance()
+    p.advance()
+    p.advance()
+    let parse_lp = p.at(0)
+    if parse_lp.kind != TokenKind.LParen {
+        return .Err(diag(
+            .Syntax,
+            "expected '(' after JSON.parse",
+            "use Schema.decodeUnknownSync(schema)(JSON.parse(raw))",
+            parse_lp.span,
+        ))
+    }
+    p.advance()
+    if p.at(0).kind == TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "JSON.parse requires one argument",
+            "pass the JSON string expression",
+            p.at(0).span,
+        ))
+    }
+    let input = parse_expr(mut p)?
+    let parse_close = p.at(0)
+    if parse_close.kind == TokenKind.Comma {
+        return .Err(diag(
+            .Syntax,
+            "JSON.parse takes exactly one argument",
+            "pass the JSON string expression",
+            parse_close.span,
+        ))
+    }
+    if parse_close.kind != TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "expected ')' closing JSON.parse(...)",
+            "close the call with ')'",
+            parse_close.span,
+        ))
+    }
+    p.advance()
+    .Ok(input)
+}
+
+priv fn Parser.parse_schema_decode_unknown_sync(
+    mut p: Parser,
+    base: Token,
+) -> Result<u32, Diagnostic> {
+    p.advance()
+    p.advance()
+    p.advance()
+    let lp = p.at(0)
+    if lp.kind != TokenKind.LParen {
+        return .Err(diag(
+            .Syntax,
+            "expected '(' after Schema.decodeUnknownSync",
+            "use Schema.decodeUnknownSync(schema)(JSON.parse(jsonString))",
+            lp.span,
+        ))
+    }
+    p.advance()
+    if p.at(0).kind == TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "Schema.decodeUnknownSync requires a schema",
+            "pass Schema.Struct({...}) or a const schema binding",
+            p.at(0).span,
+        ))
+    }
+    let schema_idx = p.parse_schema_arg()?
+    let close_schema = p.at(0)
+    if close_schema.kind != TokenKind.RParen {
+        if close_schema.kind == TokenKind.Comma {
+            return .Err(diag(
+                .Syntax,
+                "Schema.decodeUnknownSync is curried",
+                "use Schema.decodeUnknownSync(schema)(JSON.parse(jsonString))",
+                close_schema.span,
+            ))
+        }
+        return .Err(diag(
+            .Syntax,
+            "expected ')' closing Schema.decodeUnknownSync(...)",
+            "close the schema call with ')'",
+            close_schema.span,
+        ))
+    }
+    p.advance()
+    let lp2 = p.at(0)
+    if lp2.kind != TokenKind.LParen {
+        return .Err(diag(
+            .Syntax,
+            "Schema.decodeUnknownSync requires a second call",
+            "use Schema.decodeUnknownSync(schema)(JSON.parse(jsonString))",
+            lp2.span,
+        ))
+    }
+    p.advance()
+    let input = p.parse_json_parse_input()?
+    let close = p.at(0)
+    if close.kind == TokenKind.Comma {
+        return .Err(diag(
+            .Syntax,
+            "Schema.decodeUnknownSync takes one input argument",
+            "use Schema.decodeUnknownSync(schema)(JSON.parse(jsonString))",
+            close.span,
+        ))
+    }
+    if close.kind != TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "expected ')' closing Schema.decodeUnknownSync(...)",
+            "close the decode call with ')'",
+            close.span,
+        ))
+    }
+    p.advance()
+    .Ok(p.push_expr(
+        ExprKind.SchemaDecode { schema_idx, input },
+        base.span.merge(close.span),
+    ))
+}
+
 priv fn schema_runtime_value_diag(span: Span) -> Diagnostic {
     diag(
         .UnsupportedApi,
@@ -1110,11 +1248,14 @@ priv fn Parser.parse_schema_expr(mut p: Parser, base: Token) -> Result<u32, Diag
             base.span,
         ))
     }
-    if p.at(1).kind == TokenKind.Dot
-        && p.at(2).kind == TokenKind.Ident
-        && p.text_of(p.at(2)) == "decode"
-    {
-        return p.parse_schema_decode(base)
+    if p.at(1).kind == TokenKind.Dot && p.at(2).kind == TokenKind.Ident {
+        let member = p.text_of(p.at(2))
+        if member == "decode" {
+            return p.parse_schema_decode(base)
+        }
+        if member == "decodeUnknownSync" {
+            return p.parse_schema_decode_unknown_sync(base)
+        }
     }
     .Err(schema_runtime_value_diag(base.span))
 }
@@ -1183,6 +1324,9 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
         return .Err(p.unsupported_token(t))
     } else if t.kind == TokenKind.Ident {
         let name = p.text_of(t)
+        if name == "pipe" {
+            return p.parse_pipe_expr(t)
+        }
         if name == "Schedule" {
             return p.parse_schedule_expr(t)
         }
@@ -1290,6 +1434,7 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
                         || key_name == "Fiber"
                         || key_name == "Schedule"
                         || key_name == "Schema"
+                        || key_name == "pipe"
                     if reserved || p.banned_global(key_name, key_tok.span).is_some() {
                         return .Err(diag(
                             .UnsupportedApi,
@@ -1865,7 +2010,7 @@ priv fn Parser.starts_effect_expr(p: Parser) -> bool {
         return false
     }
     let name = p.text_of(t)
-    if name == "Effect" || name == "Console" || name == "Clock" || name == "Ref" || name == "Fiber" || name == "Schedule" {
+    if name == "Effect" || name == "Console" || name == "Clock" || name == "Ref" || name == "Fiber" || name == "Schedule" || name == "pipe" {
         return true
     }
     if p.at(1).kind == TokenKind.LParen {
@@ -1890,6 +2035,7 @@ priv fn Parser.bind_callback_param(mut p: Parser, tok: Token) -> Result<u32, Dia
         || name == "Fiber"
         || name == "Schedule"
         || name == "Schema"
+        || name == "pipe"
     if reserved || p.banned_global(name, tok.span).is_some() {
         return .Err(diag(
             .UnsupportedApi,
@@ -2214,6 +2360,17 @@ priv fn Parser.parse_combinator_effect(
         ))
     }
     p.advance()
+    p.parse_combinator_effect_rest(base, member, kind, effect_body, first_effect)
+}
+
+priv fn Parser.parse_combinator_effect_rest(
+    mut p: Parser,
+    base: Token,
+    member: str,
+    kind: EffectKind,
+    effect_body: bool,
+    first_effect: u32,
+) -> Result<u32, Diagnostic> {
     let second_kind: SecondKind = .None
     let second_idx: u32 = 0
     let min_params: u32 = if member == "orElse" || member == "andThen" { 0 } else { 1 }
@@ -2269,6 +2426,114 @@ priv fn Parser.parse_combinator_effect(
         first_effect
         second_kind
         second_idx
+        concurrency_expr: 0
+        has_concurrency: false
+        expr2: 0
+        second_effect: 0
+    }
+    .Ok(p.push_effect(effect))
+}
+
+priv fn Parser.parse_timeout_effect_rest(
+    mut p: Parser,
+    base: Token,
+    first_effect: u32,
+) -> Result<u32, Diagnostic> {
+    if p.at(0).kind == TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "Effect.timeout requires a duration expression",
+            "pass an effect and a duration: Effect.timeout(effect, ms)",
+            p.at(0).span,
+        ))
+    }
+    let duration = parse_expr(mut p)?
+    let close = p.at(0)
+    if close.kind == TokenKind.Comma {
+        return .Err(diag(
+            .Syntax,
+            "Effect.timeout takes exactly two arguments",
+            "pass an effect and a duration: Effect.timeout(effect, ms)",
+            close.span,
+        ))
+    }
+    if close.kind != TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "expected ')' closing Effect.timeout(...)",
+            "close the call with ')'",
+            close.span,
+        ))
+    }
+    p.advance()
+    let effect = EffectExpr {
+        kind: EffectKind.Timeout
+        span: base.span.merge(close.span)
+        expr: duration
+        start: 0
+        len: 0
+        name_idx: 0
+        tool_idx: std.u32.MAX
+        first_effect
+        second_kind: .None
+        second_idx: 0
+        concurrency_expr: 0
+        has_concurrency: false
+        expr2: 0
+        second_effect: 0
+    }
+    .Ok(p.push_effect(effect))
+}
+
+priv fn Parser.parse_retry_effect_rest(
+    mut p: Parser,
+    base: Token,
+    member: str,
+    first_effect: u32,
+) -> Result<u32, Diagnostic> {
+    if p.at(0).kind == TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "Effect.${member} requires a schedule expression",
+            "pass a schedule such as Schedule.recurs(3)",
+            p.at(0).span,
+        ))
+    }
+    let schedule_expr = parse_expr(mut p)?
+    let close = p.at(0)
+    if close.kind == TokenKind.Comma {
+        return .Err(diag(
+            .Syntax,
+            "Effect.${member} takes exactly two arguments",
+            "pass an effect and a schedule",
+            close.span,
+        ))
+    }
+    if close.kind != TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "expected ')' closing Effect.${member}(...)",
+            "close the call with ')'",
+            close.span,
+        ))
+    }
+    p.advance()
+    let kind: EffectKind = if member == "retry" {
+        EffectKind.Retry
+    } else {
+        EffectKind.Repeat
+    }
+    let effect = EffectExpr {
+        kind
+        span: base.span.merge(close.span)
+        expr: 0
+        start: 0
+        len: 0
+        name_idx: 0
+        tool_idx: std.u32.MAX
+        first_effect
+        second_kind: .Value
+        second_idx: schedule_expr
         concurrency_expr: 0
         has_concurrency: false
         expr2: 0
@@ -2545,6 +2810,507 @@ priv fn Parser.parse_two_expr_call(
     .Ok((first, second, close.span))
 }
 
+priv fn Parser.parse_pipe_effect_stage(
+    mut p: Parser,
+    prev: u32,
+    prev_is_effect: bool,
+    allow_tools: bool,
+) -> Result<(u32, bool), Diagnostic> {
+    let stage = p.at(0)
+    if stage.kind != TokenKind.Ident {
+        return .Err(diag(
+            .UnsupportedApi,
+            "unsupported pipe stage",
+            "use an Effect combinator such as Effect.map(fn), Effect.flatMap(fn), or an imported tool",
+            stage.span,
+        ))
+    }
+    let name = p.text_of(stage)
+    if name == "Effect" {
+        if !prev_is_effect {
+            return .Err(diag(
+                .UnsupportedApi,
+                "Effect pipe stage requires an Effect input",
+                "pass an Effect to pipe before Effect.map, Effect.flatMap, and other combinators",
+                stage.span,
+            ))
+        }
+        p.advance()
+        let dot = p.at(0)
+        if dot.kind != TokenKind.Dot {
+            return .Err(diag(
+                .Syntax,
+                "expected '.' after Effect",
+                "use Effect.map(fn), Effect.flatMap(fn), and other combinators as pipe stages",
+                dot.span,
+            ))
+        }
+        p.advance()
+        let mtok = p.at(0)
+        if mtok.kind == TokenKind.RejectedKeyword && p.word_at(0, "catch") {
+            mtok = p.advance()
+        } else {
+            mtok = p.expect_ident("Effect member name")?
+        }
+        let member = p.text_of(mtok)
+        let stage_span = stage.span
+        if !p.imported_effect {
+            return .Err(diag(
+                .UnsupportedApi,
+                "Effect is not imported",
+                "add import { Effect } from \"effect\"",
+                stage.span,
+            ))
+        }
+        if member == "map" || member == "flatMap" || member == "andThen"
+            || member == "catchAll" || member == "catch" || member == "orElse"
+        {
+            let lp = p.at(0)
+            if lp.kind != TokenKind.LParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected '(' after Effect.${member}",
+                    "use Effect.${member}(callback) as a pipe stage",
+                    lp.span,
+                ))
+            }
+            p.advance()
+            let kind: EffectKind = if member == "map" {
+                EffectKind.Map
+            } else if member == "flatMap" {
+                EffectKind.FlatMap
+            } else if member == "andThen" {
+                EffectKind.AndThen
+            } else if member == "orElse" {
+                EffectKind.OrElse
+            } else {
+                EffectKind.CatchAll
+            }
+            let effect_body = member != "map"
+            let idx = p.parse_combinator_effect_rest(stage, member, kind, effect_body, prev)?
+            return .Ok((idx, true))
+        }
+        if member == "timeout" {
+            let lp = p.at(0)
+            if lp.kind != TokenKind.LParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected '(' after Effect.timeout",
+                    "use Effect.timeout(ms) as a pipe stage",
+                    lp.span,
+                ))
+            }
+            p.advance()
+            let idx = p.parse_timeout_effect_rest(stage, prev)?
+            return .Ok((idx, true))
+        }
+        if member == "retry" || member == "repeat" {
+            let lp = p.at(0)
+            if lp.kind != TokenKind.LParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected '(' after Effect.${member}",
+                    "use Effect.${member}(schedule) as a pipe stage",
+                    lp.span,
+                ))
+            }
+            p.advance()
+            let idx = p.parse_retry_effect_rest(stage, member, prev)?
+            return .Ok((idx, true))
+        }
+        if member == "forkChild" {
+            let end_span = mtok.span
+            if p.at(0).kind == TokenKind.LParen {
+                p.advance()
+                if p.at(0).kind != TokenKind.RParen {
+                    return .Err(diag(
+                        .Syntax,
+                        "Effect.forkChild takes no stage arguments",
+                        "use pipe(effect, Effect.forkChild)",
+                        p.at(0).span,
+                    ))
+                }
+                end_span = p.advance().span
+            }
+            let effect = EffectExpr {
+                kind: EffectKind.FiberFork
+                span: stage_span.merge(end_span)
+                expr: 0
+                start: 0
+                len: 0
+                name_idx: 0
+                tool_idx: std.u32.MAX
+                first_effect: prev
+                second_kind: .None
+                second_idx: 0
+                concurrency_expr: 0
+                has_concurrency: false
+                expr2: 0
+                second_effect: 0
+            }
+            return .Ok((p.push_effect(effect), true))
+        }
+        return .Err(diag(
+            .UnsupportedApi,
+            "unsupported pipe stage: Effect.${member}",
+            "allowed pipe stages: Effect.map, Effect.flatMap, Effect.andThen, Effect.catch/catchAll, Effect.orElse, Effect.timeout, Effect.retry, Effect.repeat, Effect.forkChild",
+            stage_span.merge(mtok.span),
+        ))
+    }
+    match p.find_imported_tool(name) {
+        .Some(tool_id) => {
+            if !allow_tools {
+                return .Err(diag(
+                    .UnsupportedApi,
+                    "entry must be an Effect expression",
+                    "wrap statements in Effect.gen(function* () { ... }) and use yield* for effects",
+                    stage.span,
+                ))
+            }
+            if prev_is_effect {
+                return .Err(diag(
+                    .UnsupportedApi,
+                    "cannot pipe an Effect into tool ${name}",
+                    "yield* the effect first or pass a value to ${name}",
+                    stage.span,
+                ))
+            }
+            let call = p.at(1)
+            if call.kind == TokenKind.LParen {
+                return .Err(diag(
+                    .Syntax,
+                    "pipe stage ${name} takes no arguments",
+                    "pipe passes the previous value to ${name} automatically",
+                    call.span,
+                ))
+            }
+            p.advance()
+            let start = p.list_items.len().to_u32()
+            p.list_items.push(prev)
+            let effect = EffectExpr {
+                kind: EffectKind.ToolCall
+                span: stage.span
+                expr: 0
+                start
+                len: 1
+                name_idx: stage.text
+                tool_idx: tool_id
+                first_effect: 0
+                second_kind: .None
+                second_idx: 0
+                concurrency_expr: 0
+                has_concurrency: false
+                expr2: 0
+                second_effect: 0
+            }
+            .Ok((p.push_effect(effect), true))
+        }
+        .None => {
+            match p.find_tool(name) {
+                .Some(_) => .Err(diag(
+                    .UnsupportedApi,
+                    "tool not imported: ${name}",
+                    "add import { ${name} } from \"tools\"",
+                    stage.span,
+                )),
+                .None => .Err(diag(
+                    .UnsupportedApi,
+                    "unsupported pipe stage: ${name}",
+                    "use an Effect combinator such as Effect.map(fn) or an imported tool",
+                    stage.span,
+                )),
+            }
+        }
+    }
+}
+
+priv fn Parser.parse_pipe_effect(
+    mut p: Parser,
+    base: Token,
+    allow_tools: bool,
+) -> Result<u32, Diagnostic> {
+    if !p.imported_pipe {
+        return .Err(diag(
+            .UnsupportedApi,
+            "pipe is not imported",
+            "add import { pipe } from \"effect\"",
+            base.span,
+        ))
+    }
+    p.advance()
+    let lp = p.at(0)
+    if lp.kind != TokenKind.LParen {
+        return .Err(diag(
+            .UnsupportedApi,
+            "pipe cannot be used as a value",
+            "call pipe(value, Effect.map(fn), ...) as the program entry or with yield*",
+            base.span,
+        ))
+    }
+    p.advance()
+    if p.at(0).kind == TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "pipe requires at least one argument",
+            "use pipe(value) or pipe(value, Effect.map(fn), ...)",
+            p.at(0).span,
+        ))
+    }
+    let first_tok = p.at(0)
+    let mut_prev_is_effect = p.starts_effect_expr()
+        || (first_tok.kind == TokenKind.Ident && p.text_of(first_tok) == "pipe")
+    let mut_current: u32 = if mut_prev_is_effect {
+        p.parse_effect(allow_tools)?
+    } else {
+        parse_expr(mut p)?
+    }
+    let done = false
+    while !done {
+        let sep = p.at(0)
+        if sep.kind == TokenKind.Comma {
+            p.advance()
+            if p.at(0).kind == TokenKind.RParen {
+                let close = p.advance()
+                if !mut_prev_is_effect {
+                    return .Err(diag(
+                        .Syntax,
+                        "pipe does not produce an Effect",
+                        "use pipe(value, tool) or pipe(effect, Effect.map(fn), ...) in Effect position",
+                        base.span.merge(close.span),
+                    ))
+                }
+                done = true
+            } else {
+                let staged = p.parse_pipe_effect_stage(mut_current, mut_prev_is_effect, allow_tools)?
+                mut_current = staged.0
+                mut_prev_is_effect = staged.1
+            }
+        } else if sep.kind == TokenKind.RParen {
+            let close = p.advance()
+            if !mut_prev_is_effect {
+                return .Err(diag(
+                    .Syntax,
+                    "pipe does not produce an Effect",
+                    "use pipe(value, tool) or pipe(effect, Effect.map(fn), ...) in Effect position",
+                    base.span.merge(close.span),
+                ))
+            }
+            done = true
+        } else if sep.kind == TokenKind.Eof {
+            return .Err(diag(
+                .Syntax,
+                "expected ')' closing pipe(...)",
+                "close the call with ')'",
+                sep.span,
+            ))
+        } else {
+            return .Err(diag(
+                .Syntax,
+                "expected ',' or ')' in pipe(...)",
+                "separate pipe stages with commas",
+                sep.span,
+            ))
+        }
+    }
+    .Ok(mut_current)
+}
+
+priv fn Parser.parse_pipe_decode_stage(mut p: Parser) -> Result<(u32, Span), Diagnostic> {
+    let stage = p.at(0)
+    if stage.kind != TokenKind.Ident {
+        return .Err(diag(
+            .UnsupportedApi,
+            "unsupported pipe stage",
+            "value pipe stage must be Schema.decodeUnknownSync(schema)",
+            stage.span,
+        ))
+    }
+    let name = p.text_of(stage)
+    if name == "Effect" {
+        return .Err(diag(
+            .UnsupportedApi,
+            "pipe with Effect combinators is an Effect expression",
+            "use pipe(...) as the program entry or with yield*",
+            stage.span,
+        ))
+    }
+    if name != "Schema" {
+        return .Err(diag(
+            .UnsupportedApi,
+            "unsupported pipe stage: ${name}",
+            "value pipe stage must be Schema.decodeUnknownSync(schema)",
+            stage.span,
+        ))
+    }
+    if !p.imported_schema {
+        return .Err(diag(
+            .UnsupportedApi,
+            "Schema is not imported",
+            "add import { Schema } from \"effect\"",
+            stage.span,
+        ))
+    }
+    if p.at(1).kind != TokenKind.Dot || p.at(2).kind != TokenKind.Ident {
+        return .Err(schema_runtime_value_diag(stage.span))
+    }
+    let member = p.text_of(p.at(2))
+    if member != "decodeUnknownSync" {
+        return .Err(diag(
+            .UnsupportedApi,
+            "unsupported pipe stage: Schema.${member}",
+            "value pipe stage must be Schema.decodeUnknownSync(schema) after JSON.parse(input)",
+            stage.span.merge(p.at(2).span),
+        ))
+    }
+    p.advance()
+    p.advance()
+    p.advance()
+    let lp = p.at(0)
+    if lp.kind != TokenKind.LParen {
+        return .Err(diag(
+            .Syntax,
+            "expected '(' after Schema.decodeUnknownSync",
+            "use Schema.decodeUnknownSync(schema) as a pipe stage",
+            lp.span,
+        ))
+    }
+    p.advance()
+    if p.at(0).kind == TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "Schema.decodeUnknownSync pipe stage requires a schema",
+            "pass Schema.Struct({...}) or a const schema binding",
+            p.at(0).span,
+        ))
+    }
+    let schema_idx = p.parse_schema_arg()?
+    let close = p.at(0)
+    if close.kind == TokenKind.Comma {
+        return .Err(diag(
+            .Syntax,
+            "Schema.decodeUnknownSync pipe stage takes one schema argument",
+            "use Schema.decodeUnknownSync(schema)",
+            close.span,
+        ))
+    }
+    if close.kind != TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "expected ')' closing Schema.decodeUnknownSync(...)",
+            "close the schema call with ')'",
+            close.span,
+        ))
+    }
+    p.advance()
+    .Ok((schema_idx, stage.span.merge(close.span)))
+}
+
+priv fn Parser.parse_pipe_expr(mut p: Parser, base: Token) -> Result<u32, Diagnostic> {
+    if !p.imported_pipe {
+        return .Err(diag(
+            .UnsupportedApi,
+            "pipe is not imported",
+            "add import { pipe } from \"effect\"",
+            base.span,
+        ))
+    }
+    let lp = p.at(1)
+    if lp.kind != TokenKind.LParen {
+        return .Err(diag(
+            .UnsupportedApi,
+            "pipe cannot be used as a value",
+            "call pipe(JSON.parse(raw), Schema.decodeUnknownSync(schema))",
+            base.span,
+        ))
+    }
+    p.advance()
+    p.advance()
+    if p.at(0).kind == TokenKind.RParen {
+        return .Err(diag(
+            .Syntax,
+            "pipe requires at least one argument",
+            "use pipe(value) or pipe(JSON.parse(raw), Schema.decodeUnknownSync(schema))",
+            p.at(0).span,
+        ))
+    }
+    let first_tok = p.at(0)
+    let first_is_json_parse = first_tok.kind == TokenKind.Ident
+        && p.text_of(first_tok) == "JSON"
+        && p.at(1).kind == TokenKind.Dot
+        && p.at(2).kind == TokenKind.Ident
+        && p.text_of(p.at(2)) == "parse"
+    let first_span = first_tok.span
+    let mut_prev_is_json = false
+    let mut_current: u32 = if first_is_json_parse {
+        let parsed = p.parse_json_parse_input()?
+        mut_prev_is_json = true
+        parsed
+    } else {
+        parse_expr(mut p)?
+    }
+    let mut_stage_count: u32 = 0
+    let mut_end_span = base.span
+    let done = false
+    while !done {
+        let sep = p.at(0)
+        if sep.kind == TokenKind.Comma {
+            p.advance()
+            if p.at(0).kind == TokenKind.RParen {
+                mut_end_span = p.advance().span
+                done = true
+            } else if mut_stage_count >= 1 {
+                return .Err(diag(
+                    .UnsupportedApi,
+                    "pipe supports a single Schema.decodeUnknownSync stage",
+                    "use pipe(JSON.parse(raw), Schema.decodeUnknownSync(schema))",
+                    p.at(0).span,
+                ))
+            } else {
+                let staged = p.parse_pipe_decode_stage()?
+                if !mut_prev_is_json {
+                    return .Err(diag(
+                        .Syntax,
+                        "Schema.decodeUnknownSync input must be JSON.parse(jsonString)",
+                        "use pipe(JSON.parse(raw), Schema.decodeUnknownSync(schema)) or Schema.decode(schema, raw)",
+                        first_span,
+                    ))
+                }
+                mut_current = p.push_expr(
+                    ExprKind.SchemaDecode { schema_idx: staged.0, input: mut_current },
+                    base.span.merge(staged.1),
+                )
+                mut_stage_count += 1
+            }
+        } else if sep.kind == TokenKind.RParen {
+            mut_end_span = p.advance().span
+            done = true
+        } else if sep.kind == TokenKind.Eof {
+            return .Err(diag(
+                .Syntax,
+                "expected ')' closing pipe(...)",
+                "close the call with ')'",
+                sep.span,
+            ))
+        } else {
+            return .Err(diag(
+                .Syntax,
+                "expected ',' or ')' in pipe(...)",
+                "separate pipe stages with commas",
+                sep.span,
+            ))
+        }
+    }
+    if first_is_json_parse && mut_stage_count == 0 {
+        return .Err(diag(
+            .Syntax,
+            "JSON.parse pipe input requires Schema.decodeUnknownSync",
+            "use pipe(JSON.parse(raw), Schema.decodeUnknownSync(schema))",
+            base.span.merge(mut_end_span),
+        ))
+    }
+    .Ok(mut_current)
+}
+
 priv fn Parser.parse_effect(mut p: Parser, allow_tools: bool) -> Result<u32, Diagnostic> {
     p.enter_nesting(p.at(0).span)?
     let result = parse_effect_inner(mut p, allow_tools)
@@ -2566,6 +3332,9 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
         ))
     }
     let base_name = p.text_of(base)
+    if base_name == "pipe" {
+        return p.parse_pipe_effect(base, allow_tools)
+    }
     if base_name == "Schema" {
         let has_member = p.at(1).kind == TokenKind.Dot && p.at(2).kind == TokenKind.Ident
         let member = if has_member { p.text_of(p.at(2)) } else { "" }
@@ -2575,18 +3344,18 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             base_name
         }
         let span = if has_member { base.span.merge(p.at(2).span) } else { base.span }
-        if has_member && member == "decode" {
+        if has_member && (member == "decode" || member == "decodeUnknownSync") {
             return .Err(diag(
                 .UnsupportedApi,
-                "unsupported: yield* Schema.decode",
-                "Schema.decode is synchronous; use it inside a return, const, or expression",
+                "unsupported: yield* Schema.${member}",
+                "Schema.${member} is synchronous; use it inside a return, const, or expression",
                 span,
             ))
         }
         return .Err(diag(
             .UnsupportedApi,
             "unsupported Schema API: ${api}",
-            "allowed Schema APIs: Struct, String, Number, Int, Boolean, optional, decode",
+            "allowed Schema APIs: Struct, String, Number, Int, Boolean, optional, decode, decodeUnknownSync",
             span,
         ))
     }
@@ -3093,42 +3862,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
                 ))
             }
             p.advance()
-            let duration = parse_expr(mut p)?
-            let close = p.at(0)
-            if close.kind == TokenKind.Comma {
-                return .Err(diag(
-                    .Syntax,
-                    "Effect.timeout takes exactly two arguments",
-                    "pass an effect and a duration: Effect.timeout(effect, ms)",
-                    close.span,
-                ))
-            }
-            if close.kind != TokenKind.RParen {
-                return .Err(diag(
-                    .Syntax,
-                    "expected ')' closing Effect.timeout(...)",
-                    "close the call with ')'",
-                    close.span,
-                ))
-            }
-            p.advance()
-            let effect = EffectExpr {
-                kind: EffectKind.Timeout
-                span: base.span.merge(close.span)
-                expr: duration
-                start: 0
-                len: 0
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect
-                second_kind: .None
-                second_idx: 0
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: 0
-                second_effect: 0
-            }
-            return .Ok(p.push_effect(effect))
+            return p.parse_timeout_effect_rest(base, first_effect)
         } else if member == "sleep" {
             let parsed = p.parse_single_expr_call("Effect.sleep")?
             let effect = EffectExpr {
@@ -3178,55 +3912,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
                 ))
             }
             p.advance()
-            if p.at(0).kind == TokenKind.RParen {
-                return .Err(diag(
-                    .Syntax,
-                    "Effect.${member} requires a schedule expression",
-                    "pass a schedule such as Schedule.recurs(3)",
-                    p.at(0).span,
-                ))
-            }
-            let schedule_expr = parse_expr(mut p)?
-            let close = p.at(0)
-            if close.kind == TokenKind.Comma {
-                return .Err(diag(
-                    .Syntax,
-                    "Effect.${member} takes exactly two arguments",
-                    "pass an effect and a schedule",
-                    close.span,
-                ))
-            }
-            if close.kind != TokenKind.RParen {
-                return .Err(diag(
-                    .Syntax,
-                    "expected ')' closing Effect.${member}(...)",
-                    "close the call with ')'",
-                    close.span,
-                ))
-            }
-            p.advance()
-            let kind: EffectKind = if member == "retry" {
-                EffectKind.Retry
-            } else {
-                EffectKind.Repeat
-            }
-            let effect = EffectExpr {
-                kind
-                span: base.span.merge(close.span)
-                expr: 0
-                start: 0
-                len: 0
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect
-                second_kind: .Value
-                second_idx: schedule_expr
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: 0
-                second_effect: 0
-            }
-            return .Ok(p.push_effect(effect))
+            return p.parse_retry_effect_rest(base, member, first_effect)
         } else {
             return .Err(diag(
                 .UnsupportedApi,
@@ -3798,6 +4484,7 @@ priv fn Parser.parse_decl(mut p: Parser, mutable: bool) -> Result<Stmt, Diagnost
         && p.at(1).kind == TokenKind.Dot
         && p.at(2).kind == TokenKind.Ident
         && p.text_of(p.at(2)) != "decode"
+        && p.text_of(p.at(2)) != "decodeUnknownSync"
     if direct_schema {
         let base_tok = p.at(0)
         let node = p.parse_schema_node(0)?
@@ -4467,11 +5154,13 @@ priv fn Parser.parse_import(mut p: Parser) -> Result<(), Diagnostic> {
                 p.imported_schedule = true
             } else if spec.name == "Schema" {
                 p.imported_schema = true
+            } else if spec.name == "pipe" {
+                p.imported_pipe = true
             } else {
                 return .Err(diag(
                     .UnsupportedApi,
                     "unsupported effect import: ${spec.name}",
-                    "allowed effect imports: Effect, Console, Clock, Ref, Fiber, Schedule, Schema",
+                    "allowed effect imports: Effect, Console, Clock, Ref, Fiber, Schedule, Schema, pipe",
                     spec.span,
                 ))
             }
@@ -4627,6 +5316,7 @@ pub fn parse_m1(source: str, registry: Registry) -> Result<ProgramAst, Diagnosti
         imported_fiber: false
         imported_schedule: false
         imported_schema: false
+        imported_pipe: false
         imported_tools: Vec.new()
         exprs: Vec.new()
         stmts: Vec.new()
@@ -5831,6 +6521,366 @@ test "M3 Schema.Struct rejects more than 256 fields" {
         .Err(d) => {
             assert d.code == DiagCode.Syntax
             assert d.message == "Schema.Struct exceeds maximum field count (256)"
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "supports upstream Effect 4 pipe alias" {
+    let pipe_src = r#"import { Effect, pipe } from "effect"
+export default pipe(
+    Effect.succeed(3),
+    Effect.map((x) => x * 4)
+)"#
+    match check_m1(pipe_src, [], []) {
+        .Ok(ast) => {
+            assert ast.entry_effect.kind == EffectKind.Map
+            let maps: u32 = 0
+            for e in ast.effects {
+                if e.kind == EffectKind.Map {
+                    maps += 1
+                }
+            }
+            assert maps == 1
+        }
+        .Err(_) => assert false
+    }
+    let multi_src = r#"import { Effect, pipe } from "effect"
+export default Effect.gen(function* () {
+    const single = yield* pipe(Effect.succeed(2))
+    const value = yield* pipe(
+        Effect.succeed(single),
+        Effect.map((x) => x + 1),
+        Effect.flatMap((x) => Effect.succeed(x * 3)),
+        Effect.map((x) => x + 1),
+    )
+    return value
+})"#
+    match check_m1(multi_src, [], []) {
+        .Ok(ast) => {
+            let maps: u32 = 0
+            let flat_maps: u32 = 0
+            for e in ast.effects {
+                if e.kind == EffectKind.Map {
+                    maps += 1
+                } else if e.kind == EffectKind.FlatMap {
+                    flat_maps += 1
+                }
+            }
+            assert maps == 2
+            assert flat_maps == 1
+        }
+        .Err(_) => assert false
+    }
+    let nested_src = r#"import { Effect, pipe } from "effect"
+export default pipe(
+    pipe(
+        Effect.succeed(3),
+        Effect.map((x) => x + 1)
+    ),
+    Effect.flatMap((x) => Effect.succeed(x * 2)),
+    Effect.catch((e) => Effect.succeed(0))
+)"#
+    match check_m1(nested_src, [], []) {
+        .Ok(ast) => {
+            assert ast.entry_effect.kind == EffectKind.CatchAll
+            let fork_src = r#"import { Effect, pipe } from "effect"
+Effect.gen(function* () {
+    const f = yield* pipe(Effect.succeed(1), Effect.forkChild)
+    return f
+})"#
+            match check_m1(fork_src, [], []) {
+                .Ok(fork_ast) => {
+                    let forks: u32 = 0
+                    for e in fork_ast.effects {
+                        if e.kind == EffectKind.FiberFork {
+                            forks += 1
+                        }
+                    }
+                    assert forks == 1
+                }
+                .Err(_) => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+    let tool_src = r#"import { Effect, pipe } from "effect"
+import { search } from "tools"
+export default Effect.gen(function* () {
+    return yield* pipe("alpha", search)
+})"#
+    match check_m1(tool_src, [], ["search"]) {
+        .Ok(ast) => {
+            let calls: u32 = 0
+            for e in ast.effects {
+                if e.kind == EffectKind.ToolCall {
+                    calls += 1
+                }
+            }
+            assert calls == 1
+        }
+        .Err(_) => assert false
+    }
+    let tool_entry = r#"import { pipe } from "effect"
+import { search } from "tools"
+export default pipe("alpha", search)"#
+    match check_m1(tool_entry, [], ["search"]) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "entry must be an Effect expression"
+        }
+        .Ok(_) => assert false
+    }
+    let not_imported = r#"import { Effect } from "effect"
+export default pipe(Effect.succeed(1))"#
+    match check_m1(not_imported, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "pipe is not imported"
+            assert d.hint == "add import { pipe } from \"effect\""
+        }
+        .Ok(_) => assert false
+    }
+    let no_args = r#"import { Effect, pipe } from "effect"
+export default pipe()"#
+    match check_m1(no_args, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message == "pipe requires at least one argument"
+            assert d.hint.contains("pipe(value)")
+        }
+        .Ok(_) => assert false
+    }
+    let bare = r#"import { Effect, pipe } from "effect"
+export default Effect.gen(function* () {
+    const p = pipe
+    return p
+})"#
+    match check_m1(bare, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "pipe cannot be used as a value"
+            assert d.hint.contains("call pipe")
+        }
+        .Ok(_) => assert false
+    }
+    let bad_stage = r#"import { Effect, pipe } from "effect"
+export default Effect.gen(function* () {
+    return yield* pipe(Effect.succeed(1), Effect.sync(() => 2))
+})"#
+    match check_m1(bad_stage, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported pipe stage: Effect.sync"
+            assert d.hint.contains("allowed pipe stages")
+        }
+        .Ok(_) => assert false
+    }
+    let unknown_stage = r#"import { Effect, pipe } from "effect"
+export default Effect.gen(function* () {
+    return yield* pipe(Effect.succeed(1), fn)
+})"#
+    match check_m1(unknown_stage, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported pipe stage: fn"
+            assert d.hint.contains("Effect combinator")
+        }
+        .Ok(_) => assert false
+    }
+    let value_src = r#"import { Effect, Schema, pipe } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ name: Schema.String })
+    const raw = "{\"name\":\"Ada\"}"
+    return pipe(JSON.parse(raw), Schema.decodeUnknownSync(S),)
+})"#
+    match check_m1(value_src, [], []) {
+        .Ok(ast) => {
+            let decodes: u32 = 0
+            for e in ast.exprs {
+                match e.kind {
+                    .SchemaDecode { .. } => decodes += 1
+                    _ => {}
+                }
+            }
+            assert decodes == 1
+        }
+        .Err(_) => assert false
+    }
+    let bad_value_stage = r#"import { Effect, pipe } from "effect"
+Effect.gen(function* () {
+    return pipe(1, (x) => x + 1)
+})"#
+    match check_m1(bad_value_stage, [], []) {
+        .Err(d) => assert d.code == DiagCode.UnsupportedApi
+        .Ok(_) => assert false
+    }
+    let raw_pipe_input = r#"import { Effect, Schema, pipe } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ name: Schema.String })
+    const raw = "{\"name\":\"Ada\"}"
+    return pipe(raw, Schema.decodeUnknownSync(S))
+})"#
+    match check_m1(raw_pipe_input, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message == "Schema.decodeUnknownSync input must be JSON.parse(jsonString)"
+            assert d.hint.contains("pipe(JSON.parse(raw)")
+        }
+        .Ok(_) => assert false
+    }
+    let decode_stage = r#"import { Effect, Schema, pipe } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ name: Schema.String })
+    const raw = "{\"name\":\"Ada\"}"
+    return pipe(JSON.parse(raw), Schema.decode(S))
+})"#
+    match check_m1(decode_stage, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported pipe stage: Schema.decode"
+        }
+        .Ok(_) => assert false
+    }
+    let decode_sync_stage = r#"import { Effect, Schema, pipe } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ name: Schema.String })
+    const raw = "{\"name\":\"Ada\"}"
+    return pipe(JSON.parse(raw), Schema.decodeSync(S))
+})"#
+    match check_m1(decode_sync_stage, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported pipe stage: Schema.decodeSync"
+        }
+        .Ok(_) => assert false
+    }
+    let chained_decode = r#"import { Effect, Schema, pipe } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ name: Schema.String })
+    const raw = "{\"name\":\"Ada\"}"
+    return pipe(JSON.parse(raw), Schema.decodeUnknownSync(S), Schema.decodeUnknownSync(S))
+})"#
+    match check_m1(chained_decode, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "pipe supports a single Schema.decodeUnknownSync stage"
+        }
+        .Ok(_) => assert false
+    }
+    let json_without_stage = r#"import { Effect, Schema, pipe } from "effect"
+Effect.gen(function* () {
+    return pipe(JSON.parse("{}"))
+})"#
+    match check_m1(json_without_stage, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message == "JSON.parse pipe input requires Schema.decodeUnknownSync"
+        }
+        .Ok(_) => assert false
+    }
+    let reserved_pipe = r#"import { Effect, pipe } from "effect"
+Effect.gen(function* () {
+    const pipe = 1
+    return pipe
+})"#
+    match check_m1(reserved_pipe, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "cannot declare reserved name: pipe"
+        }
+        .Ok(_) => assert false
+    }
+    let and_then_pipe = r#"import { Effect, pipe } from "effect"
+Effect.gen(function* () {
+    const value = yield* Effect.andThen(
+        Effect.succeed(2),
+        pipe(Effect.succeed(3), Effect.map((x) => x * 2))
+    )
+    return value
+})"#
+    match check_m1(and_then_pipe, [], []) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+test "supports upstream Effect 4 Schema.decodeUnknownSync alias" {
+    let decode_src = r#"import { Effect, Schema } from "effect"
+import { fetchUser } from "tools"
+export default Effect.gen(function* () {
+    const User = Schema.Struct({
+        name: Schema.String,
+        age: Schema.Int,
+    })
+    const raw = yield* fetchUser({ id: "u1" })
+    const user = Schema.decodeUnknownSync(User)(JSON.parse(raw))
+    return user.name
+})"#
+    match check_m1(decode_src, [], ["fetchUser"]) {
+        .Ok(ast) => {
+            let decodes: u32 = 0
+            for e in ast.exprs {
+                match e.kind {
+                    .SchemaDecode { .. } => decodes += 1
+                    _ => {}
+                }
+            }
+            assert decodes == 1
+        }
+        .Err(_) => assert false
+    }
+    let inline_src = r#"import { Effect, Schema } from "effect"
+Effect.succeed(Schema.decodeUnknownSync(Schema.Struct({ a: Schema.Int }))(JSON.parse("{\"a\":1}")))"#
+    match check_m1(inline_src, [], []) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let raw_input = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ a: Schema.Int })
+    const raw = "{\"a\":1}"
+    return Schema.decodeUnknownSync(S)(raw)
+})"#
+    match check_m1(raw_input, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message == "Schema.decodeUnknownSync input must be JSON.parse(jsonString)"
+            assert d.hint.contains("JSON.parse(raw)")
+        }
+        .Ok(_) => assert false
+    }
+    let missing_call = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ a: Schema.Int })
+    return Schema.decodeUnknownSync(S)
+})"#
+    match check_m1(missing_call, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message == "Schema.decodeUnknownSync requires a second call"
+        }
+        .Ok(_) => assert false
+    }
+    let yielded = r#"import { Effect, Schema } from "effect"
+Effect.gen(function* () {
+    const S = Schema.Struct({ a: Schema.Int })
+    return yield* Schema.decodeUnknownSync(S)(JSON.parse("{\"a\":1}"))
+})"#
+    match check_m1(yielded, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported: yield* Schema.decodeUnknownSync"
+            assert d.hint.contains("Schema.decodeUnknownSync is synchronous")
+        }
+        .Ok(_) => assert false
+    }
+    let not_imported = r#"import { Effect } from "effect"
+Effect.succeed(Schema.decodeUnknownSync(Schema.Struct({ a: Schema.Int }))(JSON.parse("{\"a\":1}")))"#
+    match check_m1(not_imported, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "Schema is not imported"
         }
         .Ok(_) => assert false
     }
