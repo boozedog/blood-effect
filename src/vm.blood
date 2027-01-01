@@ -297,8 +297,8 @@ pub struct Vm {
     handlers_cap: u32
     array_ops_cap: u32
     ref_updates_cap: u32
-    arrays_elems_cap: u64
-    arrays_spans_cap: u64
+    arrays_elems_cap: u32
+    arrays_spans_cap: u32
     // Charged expansion capacities for the string/object arenas. Arena
     // lengths are u32-bounded; a growth target above u32 max fails `.Memory`
     // before charging, so u32 tracks every representable capacity while
@@ -308,6 +308,8 @@ pub struct Vm {
     objects_entries_cap: u32
     objects_spans_cap: u32
     ref_env_reuse: Vec<u8>
+    schema_cache: Vec<SchemaCacheEntry>
+    schema_cache_cap: u32
     pub live_fibers: u32
     active_fiber: u32
 }
@@ -330,6 +332,11 @@ priv struct SchemaFieldSpec {
     name: str
     kind: SchemaFieldKind
     optional: bool
+}
+
+priv struct SchemaCacheEntry {
+    desc_idx: u32
+    specs: Vec<SchemaFieldSpec>
 }
 
 priv struct DecodedField {
@@ -1165,6 +1172,8 @@ pub fn Vm.new(program: Program) -> Vm {
         objects_entries_cap: 0
         objects_spans_cap: 0
         ref_env_reuse: compute_ref_env_reuse(program)
+        schema_cache: Vec.new()
+        schema_cache_cap: 0
         live_fibers: 0
         active_fiber: std.u32.MAX
     }
@@ -1352,28 +1361,35 @@ pub fn Vm.array_alloc(mut vm: Vm, len: u32) -> Result<u32, LimitKind> {
     }
     let old_spans_len = vm.arrays.spans.len()
     let new_spans_len = memory_add_cost(old_spans_len, 1u64)?
+    let old_elems_cap = vm.arrays_elems_cap.to_u64()
+    let old_spans_cap = vm.arrays_spans_cap.to_u64()
     let elems_plan = vec_growth_plan(
-        vm.arrays_elems_cap,
+        old_elems_cap,
         end,
         mem_size_of_value(),
         1u64,
     )?
     let spans_plan = vec_growth_plan(
-        vm.arrays_spans_cap,
+        old_spans_cap,
         new_spans_len,
         mem_size_of_span_range(),
         1u64,
     )?
+    if elems_plan.target > std.u32.MAX.to_u64()
+        || spans_plan.target > std.u32.MAX.to_u64()
+    {
+        return .Err(.Memory)
+    }
     let cost = memory_add_cost(elems_plan.cost, spans_plan.cost)?
     charge_memory(mut vm, cost)?
-    if elems_plan.target > vm.arrays_elems_cap {
+    if elems_plan.target > old_elems_cap {
         std.Vec.reserve(mut vm.arrays.elems, elems_plan.target - off)
     }
-    if spans_plan.target > vm.arrays_spans_cap {
+    if spans_plan.target > old_spans_cap {
         std.Vec.reserve(mut vm.arrays.spans, spans_plan.target - old_spans_len)
     }
-    vm.arrays_elems_cap = elems_plan.target
-    vm.arrays_spans_cap = spans_plan.target
+    vm.arrays_elems_cap = elems_plan.target.to_u32()
+    vm.arrays_spans_cap = spans_plan.target.to_u32()
     let idx = old_spans_len.to_u32()
     let mut_i: u32 = 0
     while mut_i < len {
@@ -1463,18 +1479,21 @@ pub fn Vm.array_append_checked(mut vm: Vm, idx: u32, value: Value) -> Result<(),
     if new_elems_len > std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
-    let old_cap = vm.arrays_elems_cap
+    let old_cap = vm.arrays_elems_cap.to_u64()
     let plan = vec_growth_plan(
         old_cap,
         new_elems_len,
         mem_size_of_value(),
         1u64,
     )?
+    if plan.target > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
     charge_memory(mut vm, plan.cost)?
     if plan.target > old_cap {
         std.Vec.reserve(mut vm.arrays.elems, plan.target - old_elems_len)
     }
-    vm.arrays_elems_cap = plan.target
+    vm.arrays_elems_cap = plan.target.to_u32()
     if contig {
         vm.arrays.elems.push(value)
     } else {
@@ -1549,18 +1568,21 @@ pub fn Vm.array_set_checked(mut vm: Vm, idx: u32, pos: u64, value: Value) -> Res
     if new_elems_len > std.u32.MAX.to_u64() {
         return .Err(.Memory)
     }
-    let old_cap = vm.arrays_elems_cap
+    let old_cap = vm.arrays_elems_cap.to_u64()
     let plan = vec_growth_plan(
         old_cap,
         new_elems_len,
         mem_size_of_value(),
         1u64,
     )?
+    if plan.target > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
     charge_memory(mut vm, plan.cost)?
     if plan.target > old_cap {
         std.Vec.reserve(mut vm.arrays.elems, plan.target - old_elems_len)
     }
-    vm.arrays_elems_cap = plan.target
+    vm.arrays_elems_cap = plan.target.to_u32()
     if !contig {
         let i: u64 = 0
         while i < sp.len.to_u64() {
@@ -2597,10 +2619,69 @@ priv fn parse_schema_descriptor(vm: Vm, desc_idx: u32) -> Result<Vec<SchemaField
     .Ok(specs)
 }
 
+priv fn schema_cache_find(vm: Vm, desc_idx: u32) -> Option<u64> {
+    let i: u64 = 0
+    while i < vm.schema_cache.len() {
+        match vm.schema_cache.get_view(i) {
+            .Some(entry) => {
+                if entry.desc_idx == desc_idx {
+                    return .Some(i)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn schema_cache_store(
+    mut vm: Vm,
+    desc_idx: u32,
+    move specs: Vec<SchemaFieldSpec>,
+) -> Result<u64, LimitKind> {
+    let old_len = vm.schema_cache.len()
+    let new_len = memory_add_cost(old_len, 1u64)?
+    let entry_plan = vec_growth_plan(
+        vm.schema_cache_cap.to_u64(),
+        new_len,
+        std.mem.size_of<SchemaCacheEntry>(),
+        1u64,
+    )?
+    if entry_plan.target > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let specs_cap = vec_cap_grow(0u64, specs.len(), 1u64)?
+    let specs_cost = memory_mul_cost(
+        specs_cap,
+        std.mem.size_of<SchemaFieldSpec>(),
+    )?
+    let name_bytes: u64 = 0
+    let si: u64 = 0
+    while si < specs.len() {
+        match specs.get_view(si) {
+            .Some(spec) => {
+                name_bytes = memory_add_cost(name_bytes, spec.name.len())?
+            }
+            .None => {}
+        }
+        si += 1
+    }
+    let a = memory_add_cost(entry_plan.cost, specs_cost)?
+    let cost = memory_add_cost(a, name_bytes)?
+    charge_memory(mut vm, cost)?
+    if entry_plan.target > vm.schema_cache_cap.to_u64() {
+        std.Vec.reserve(mut vm.schema_cache, entry_plan.target - old_len)
+    }
+    vm.schema_cache_cap = entry_plan.target.to_u32()
+    vm.schema_cache.push(SchemaCacheEntry { desc_idx, specs })
+    .Ok(old_len)
+}
+
 priv fn decode_schema_input(
     vm: Vm,
     input_idx: u32,
-    specs: Vec<SchemaFieldSpec>,
+    specs: [SchemaFieldSpec],
 ) -> Result<SchemaDecodeInput, str> {
     let sp = match vm.strings.spans.get_cloned(input_idx.to_u64()) {
         .Some(sp) => sp
@@ -2662,23 +2743,16 @@ priv fn decode_schema_input(
                 let spec_idx: u32 = std.u32.MAX
                 let si: u64 = 0
                 while si < specs.len() && spec_idx == std.u32.MAX {
-                    match specs.get_view(si) {
-                        .Some(spec) => {
-                            if spec.name == key {
-                                spec_idx = si.to_u32()
-                            }
-                        }
-                        .None => {}
+                    let spec = specs[si]
+                    if spec.name == key {
+                        spec_idx = si.to_u32()
                     }
                     si += 1
                 }
                 if spec_idx == std.u32.MAX {
                     return .Err("DecodeError: unexpected field '${key}'")
                 }
-                let spec = match specs.get_cloned(spec_idx.to_u64()) {
-                    .Some(s) => s
-                    .None => return .Err("DecodeError: invalid schema descriptor")
-                }
+                let spec = specs[spec_idx.to_u64()]
                 let existing_slot = match slots.get_cloned(spec_idx.to_u64()) {
                     .Some(v) => v
                     .None => std.u32.MAX
@@ -2789,10 +2863,7 @@ priv fn decode_schema_input(
     }
     let mi: u64 = 0
     while mi < specs.len() {
-        let spec = match specs.get_cloned(mi) {
-            .Some(s) => s
-            .None => return .Err("DecodeError: invalid schema descriptor")
-        }
+        let spec = specs[mi]
         let slot = match slots.get_cloned(mi) {
             .Some(v) => v
             .None => std.u32.MAX
@@ -2822,23 +2893,14 @@ priv fn rollback_schema_decode(
     vm.objects.spans.truncate(objects_spans)
 }
 
-priv fn eval_schema_decode(
+/// Shared decode/build path. `specs` is valid for the whole call: a cached
+/// descriptor view stays stable because the cache is not mutated here, and an
+/// uncached descriptor owns its parsed specs for the call.
+priv fn decode_schema_with_specs(
     mut vm: Vm,
     input_val: Value,
-    desc_const_idx: u32,
+    specs: [SchemaFieldSpec],
 ) -> Result<Value, OpFail> {
-    let desc_val = match vm.program.const_pool.get_cloned(desc_const_idx.to_u64()) {
-        .Some(v) => v
-        .None => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
-    }
-    let desc_idx = match desc_val {
-        .Str { idx } => idx
-        _ => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
-    }
-    let specs = match parse_schema_descriptor(vm, desc_idx) {
-        .Ok(s) => s
-        .Err(msg) => return .Err(OpFail.Type { message: msg })
-    }
     let input_idx = match input_val {
         .Str { idx } => idx
         _ => return .Err(OpFail.Type { message: "DecodeError: expected JSON string" })
@@ -2862,19 +2924,17 @@ priv fn eval_schema_decode(
             .None => std.u32.MAX
         }
         if slot != std.u32.MAX {
-            let spec = match specs.get_cloned(build_i) {
-                .Some(s) => s
-                .None => {
-                    rollback_schema_decode(
-                        mut vm,
-                        old_strings_bytes,
-                        old_strings_spans,
-                        old_objects_entries,
-                        old_objects_spans,
-                    )
-                    return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
-                }
+            if build_i >= specs.len() {
+                rollback_schema_decode(
+                    mut vm,
+                    old_strings_bytes,
+                    old_strings_spans,
+                    old_objects_entries,
+                    old_objects_spans,
+                )
+                return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
             }
+            let spec_name: str = specs[build_i].name
             let df = match parsed.decoded.get_cloned(slot.to_u64()) {
                 .Some(d) => d
                 .None => {
@@ -2888,7 +2948,7 @@ priv fn eval_schema_decode(
                     return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
                 }
             }
-            let key_idx = match vm.intern_str(spec.name) {
+            let key_idx = match vm.intern_str(spec_name) {
                 .Ok(i) => i
                 .Err(kind) => {
                     rollback_schema_decode(
@@ -2942,6 +3002,53 @@ priv fn eval_schema_decode(
         build_i += 1
     }
     .Ok(Value.Object { idx: obj_idx })
+}
+
+priv fn eval_schema_decode(
+    mut vm: Vm,
+    input_val: Value,
+    desc_const_idx: u32,
+) -> Result<Value, OpFail> {
+    let desc_val = match vm.program.const_pool.get_cloned(desc_const_idx.to_u64()) {
+        .Some(v) => v
+        .None => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
+    }
+    let desc_idx = match desc_val {
+        .Str { idx } => idx
+        _ => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
+    }
+    match schema_cache_find(vm, desc_idx) {
+        .Some(cache_idx) => {
+            let specs_view: [SchemaFieldSpec] = match vm.schema_cache.get_view(cache_idx) {
+                .Some(entry) => std.Vec.view_of(entry.specs),
+                .None => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
+            }
+            decode_schema_with_specs(mut vm, input_val, specs_view)
+        }
+        .None => {
+            let parsed_specs = match parse_schema_descriptor(vm, desc_idx) {
+                .Ok(s) => s
+                .Err(msg) => return .Err(OpFail.Type { message: msg })
+            }
+            // Bound cache lookups to a small constant. Once full, decode
+            // directly from the parsed specs without storing.
+            if vm.schema_cache.len() < 64u64 {
+                match schema_cache_store(mut vm, desc_idx, parsed_specs) {
+                    .Ok(cache_idx) => {
+                        let specs_view: [SchemaFieldSpec] = match vm.schema_cache.get_view(cache_idx) {
+                            .Some(entry) => std.Vec.view_of(entry.specs),
+                            .None => return .Err(OpFail.Type { message: "DecodeError: invalid schema descriptor" })
+                        }
+                        decode_schema_with_specs(mut vm, input_val, specs_view)
+                    }
+                    .Err(kind) => return .Err(OpFail.Limit { kind })
+                }
+            } else {
+                let specs_view = std.Vec.view_of(parsed_specs)
+                decode_schema_with_specs(mut vm, input_val, specs_view)
+            }
+        }
+    }
 }
 
 priv fn make_runtime_error(mut vm: Vm, message: str) -> Result<Value, LimitKind> {
@@ -5912,12 +6019,12 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     .Some(f) => f
                     .None => Frame { fn_id: 0, ret_pc: 0, ret_dst: 0, base: 0, reg_count: 0, handler_base: 0, sync_cb: false, ref_update: false }
                 }
-                vm.frames.truncate(depth - 1)
                 if vm.handlers.len() > finished.handler_base.to_u64() {
                     vm.handlers.truncate(finished.handler_base.to_u64())
                 }
-                vm.frame_base = callee_frame.base
                 if finished.ref_update {
+                    vm.frames.truncate(depth - 1)
+                    vm.frame_base = callee_frame.base
                     zero_regs(mut vm, finished.base, finished.reg_count)
                     let nrefs = vm.ref_updates.len()
                     if nrefs == 0 {
@@ -5945,6 +6052,8 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     zero_regs(mut vm, finished.base, finished.reg_count)
                     let nops = vm.array_ops.len()
                     if nops == 0 {
+                        vm.frames.truncate(depth - 1)
+                        vm.frame_base = callee_frame.base
                         match route_runtime_message(mut vm, "TypeError: missing array callback state") {
                             .Handler { target } => continue(target),
                             .Failed { error } => {
@@ -5978,12 +6087,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     let mut_result: Value = Value.Unit
                     match state.kind {
                         .Map => {
-                            match vm.array_set_checked(state.result_idx, cur_index.to_u64(), value) {
-                                .Ok(_) => {}
-                                .Err(kind) => {
-                                    return limit_status_at(mut vm, kind, pc)
-                                }
-                            }
+                            vm.array_set_inbounds(state.result_idx, cur_index, value)
                             if next_index >= state.arr_len {
                                 mut_finish = true
                                 mut_result = Value.Array { idx: state.result_idx }
@@ -5998,6 +6102,10 @@ priv fn run(mut vm: Vm) -> VmStatus {
                                 match vm.array_append_checked(state.result_idx, item) {
                                     .Ok(_) => {}
                                     .Err(kind) => {
+                                        vm.frames.truncate(depth - 1)
+                                        vm.frame_base = callee_frame.base
+                                        vm.array_ops.truncate(nops - 1)
+                                        reclaim_ref_env(mut vm, state.env_idx)
                                         return limit_status_at(mut vm, kind, pc)
                                     }
                                 }
@@ -6028,6 +6136,8 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         }
                     }
                     if mut_finish {
+                        vm.frames.truncate(depth - 1)
+                        vm.frame_base = callee_frame.base
                         vm.array_ops.truncate(nops - 1)
                         reclaim_ref_env(mut vm, state.env_idx)
                         write_reg(mut vm, callee_frame.base, state.ret_dst, mut_result)
@@ -6055,36 +6165,71 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         let view = std.Vec.view_of_mut(mut vm.array_ops)
                         view[nops - 1] = updated
                     }
-                    match push_sync_callback_frame(
-                        mut vm,
-                        state.fn_id,
-                        next_item,
-                        next_index,
-                        state.env,
-                        state.ret_pc,
-                        state.ret_dst,
-                    ) {
-                        .Ok(entry_pc) => {
-                            let view = std.Vec.view_of_mut(mut vm.array_ops)
-                            view[nops - 1].frame_depth = vm.frames.len().to_u32()
+                    let reusable = state.frame_depth.to_u64() == depth
+                        && state.fn_id == finished.fn_id
+                        && state.ret_pc == finished.ret_pc
+                        && state.ret_dst == finished.ret_dst
+                        && vm.handlers.len() == finished.handler_base.to_u64()
+                    let entry_pc_opt = if reusable {
+                        match vm.program.functions.get_cloned(state.fn_id.to_u64()) {
+                            .Some(callee) => {
+                                if callee.param_count == 3 {
+                                    Option<u32>.Some(callee.entry_pc)
+                                } else {
+                                    Option<u32>.None
+                                }
+                            }
+                            .None => Option<u32>.None
+                        }
+                    } else {
+                        Option<u32>.None
+                    }
+                    match entry_pc_opt {
+                        .Some(entry_pc) => {
+                            write_reg(mut vm, finished.base, 0, next_item)
+                            write_reg(mut vm, finished.base, 1, Value.Int { value: next_index.to_i64() })
+                            write_reg(mut vm, finished.base, 2, state.env)
+                            vm.frame_base = finished.base
+                            vm.pc = entry_pc
                             continue(entry_pc)
                         }
-                        .Err(failure) => {
-                            vm.array_ops.truncate(nops - 1)
-                            reclaim_ref_env(mut vm, state.env_idx)
-                            match route_op_fail(mut vm, failure) {
-                                .Handler { target } => continue(target),
-                                .Failed { error } => {
-                                    vm.pc = pc
-                                    return slice_failed(error)
+                        .None => {
+                            vm.frames.truncate(depth - 1)
+                            vm.frame_base = callee_frame.base
+                            match push_sync_callback_frame(
+                                mut vm,
+                                state.fn_id,
+                                next_item,
+                                next_index,
+                                state.env,
+                                state.ret_pc,
+                                state.ret_dst,
+                            ) {
+                                .Ok(entry_pc) => {
+                                    let view = std.Vec.view_of_mut(mut vm.array_ops)
+                                    view[nops - 1].frame_depth = vm.frames.len().to_u32()
+                                    continue(entry_pc)
                                 }
-                                .Limit { kind } => {
-                                    return limit_status_at(mut vm, kind, pc)
+                                .Err(failure) => {
+                                    vm.array_ops.truncate(nops - 1)
+                                    reclaim_ref_env(mut vm, state.env_idx)
+                                    match route_op_fail(mut vm, failure) {
+                                        .Handler { target } => continue(target),
+                                        .Failed { error } => {
+                                            vm.pc = pc
+                                            return slice_failed(error)
+                                        }
+                                        .Limit { kind } => {
+                                            return limit_status_at(mut vm, kind, pc)
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                vm.frames.truncate(depth - 1)
+                vm.frame_base = callee_frame.base
                 write_reg(mut vm, callee_frame.base, finished.ret_dst, value)
                 vm.pc = finished.ret_pc
                 continue(finished.ret_pc)
@@ -7843,6 +7988,9 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
             logs: take_logs(mut vm)
         }
     }
+    // Parsed schema descriptors belong to this program; never carry stale
+    // entries across a fresh run. Clearing keeps the charged capacity.
+    vm.schema_cache.clear()
     // Host-supplied limits can exceed wasm32 addressable memory or practical
     // run time. Clamp the cumulative budgets to the safe default ceilings so
     // extreme values still fail cleanly with `limit_exceeded` instead of
