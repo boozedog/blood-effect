@@ -3779,6 +3779,504 @@ Effect.gen(function* () {
     }
 }
 
+test "M2 string trim borrows spans and handles ascii and unicode whitespace" {
+    match compile_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1)", [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            vm.limits.max_memory_bytes = std.u64.MAX
+            let plain = match vm.intern_str("plain") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let bytes_before = vm.strings.bytes.len()
+            let spans_before = vm.strings.spans.len()
+            match eval_str_trim(mut vm, Value.Str { idx: plain }) {
+                .Ok(Value.Str { idx }) => {
+                    assert idx == plain
+                    assert vm.strings.spans.len() == spans_before
+                    assert vm.strings.bytes.len() == bytes_before
+                }
+                _ => assert false
+            }
+
+            let cases: Vec<str> = Vec.new()
+            cases.push(" \t\n\r\u{000B}\u{000C}ascii \t\n")
+            cases.push("\u{00A0}nbsp\u{3000}")
+            cases.push("\u{FEFF}bom\u{00A0}")
+            cases.push(" \u{00A0}é🚀\u{3000} ")
+            cases.push("\u{00A0}\u{3000}\u{FEFF} ")
+            let expected: Vec<str> = Vec.new()
+            expected.push("ascii")
+            expected.push("nbsp")
+            expected.push("bom")
+            expected.push("é🚀")
+            expected.push("")
+            assert cases.len() == 5 && expected.len() == 5
+            let i: u64 = 0
+            while i < cases.len() {
+                let src = cases.get_cloned(i) ?? ""
+                let want = expected.get_cloned(i) ?? ""
+                let src_idx = match vm.intern_str(src) {
+                    .Ok(v) => v
+                    .Err(_) => {
+                        assert false
+                        0u32
+                    }
+                }
+                let b0 = vm.strings.bytes.len()
+                let s0 = vm.strings.spans.len()
+                match eval_str_trim(mut vm, Value.Str { idx: src_idx }) {
+                    .Ok(Value.Str { idx }) => {
+                        assert vm.get_str(idx) == .Some(want)
+                        assert vm.strings.bytes.len() == b0
+                        assert vm.strings.spans.len() == s0 + 1u64
+                        assert s0 > spans_before
+                    }
+                    _ => assert false
+                }
+                i += 1
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 string includes uses borrowed spans without copying" {
+    match compile_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1)", [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            vm.limits.max_memory_bytes = std.u64.MAX
+            let hay = match vm.intern_str("é🚀abc") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let empty = match vm.intern_str("") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let exact = match vm.intern_str("é🚀abc") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let present = match vm.intern_str("🚀a") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let miss = match vm.intern_str("zz") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let longer = match vm.intern_str("é🚀abcX") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let bytes_before = vm.strings.bytes.len()
+            let spans_before = vm.strings.spans.len()
+            match eval_str_includes(vm, Value.Str { idx: hay }, Value.Str { idx: empty }) {
+                .Ok(Value.Bool { value }) => assert value
+                _ => assert false
+            }
+            match eval_str_includes(vm, Value.Str { idx: hay }, Value.Str { idx: exact }) {
+                .Ok(Value.Bool { value }) => assert value
+                _ => assert false
+            }
+            match eval_str_includes(vm, Value.Str { idx: hay }, Value.Str { idx: present }) {
+                .Ok(Value.Bool { value }) => assert value
+                _ => assert false
+            }
+            match eval_str_includes(vm, Value.Str { idx: hay }, Value.Str { idx: miss }) {
+                .Ok(Value.Bool { value }) => assert !value
+                _ => assert false
+            }
+            match eval_str_includes(vm, Value.Str { idx: hay }, Value.Str { idx: longer }) {
+                .Ok(Value.Bool { value }) => assert !value
+                _ => assert false
+            }
+            assert vm.strings.bytes.len() == bytes_before
+            assert vm.strings.spans.len() == spans_before
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 string split borrows slices for ascii empty and multibyte separators" {
+    match compile_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1)", [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            vm.limits.max_memory_bytes = std.u64.MAX
+
+            let src1 = match vm.intern_str(",a,,b,") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let sep1 = match vm.intern_str(",") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let bytes_before1 = vm.strings.bytes.len()
+            let spans_before1 = vm.strings.spans.len()
+            let want1: Vec<str> = Vec.new()
+            want1.push("")
+            want1.push("a")
+            want1.push("")
+            want1.push("b")
+            want1.push("")
+            match eval_str_split(mut vm, Value.Str { idx: src1 }, Value.Str { idx: sep1 }) {
+                .Ok(Value.Array { idx }) => {
+                    assert vm.strings.bytes.len() == bytes_before1
+                    assert vm.strings.spans.len() == spans_before1 + 5u64
+                    match vm.array_len(idx) {
+                        .Some(len) => assert len == 5u32
+                        .None => assert false
+                    }
+                    let i: u64 = 0
+                    while i < want1.len() {
+                        let want = want1.get_cloned(i) ?? ""
+                        match vm.array_get(idx, i) {
+                            .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some(want)
+                            _ => assert false
+                        }
+                        i += 1
+                    }
+                }
+                _ => assert false
+            }
+
+            let src2 = match vm.intern_str("aé🚀b") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let sep2 = match vm.intern_str("") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let bytes_before2 = vm.strings.bytes.len()
+            let want2: Vec<str> = Vec.new()
+            want2.push("a")
+            want2.push("é")
+            want2.push("🚀")
+            want2.push("b")
+            match eval_str_split(mut vm, Value.Str { idx: src2 }, Value.Str { idx: sep2 }) {
+                .Ok(Value.Array { idx }) => {
+                    assert vm.strings.bytes.len() == bytes_before2
+                    match vm.array_len(idx) {
+                        .Some(len) => assert len == 4u32
+                        .None => assert false
+                    }
+                    let i: u64 = 0
+                    while i < want2.len() {
+                        let want = want2.get_cloned(i) ?? ""
+                        match vm.array_get(idx, i) {
+                            .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some(want)
+                            _ => assert false
+                        }
+                        i += 1
+                    }
+                }
+                _ => assert false
+            }
+
+            let src3 = match vm.intern_str("a::b::::") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let sep3 = match vm.intern_str("::") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let bytes_before3 = vm.strings.bytes.len()
+            let want3: Vec<str> = Vec.new()
+            want3.push("a")
+            want3.push("b")
+            want3.push("")
+            want3.push("")
+            match eval_str_split(mut vm, Value.Str { idx: src3 }, Value.Str { idx: sep3 }) {
+                .Ok(Value.Array { idx }) => {
+                    assert vm.strings.bytes.len() == bytes_before3
+                    match vm.array_len(idx) {
+                        .Some(len) => assert len == 4u32
+                        .None => assert false
+                    }
+                    let i: u64 = 0
+                    while i < want3.len() {
+                        let want = want3.get_cloned(i) ?? ""
+                        match vm.array_get(idx, i) {
+                            .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some(want)
+                            _ => assert false
+                        }
+                        i += 1
+                    }
+                }
+                _ => assert false
+            }
+
+            let src4 = match vm.intern_str("") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let bytes_before4 = vm.strings.bytes.len()
+            match eval_str_split(mut vm, Value.Str { idx: src4 }, Value.Str { idx: sep1 }) {
+                .Ok(Value.Array { idx }) => {
+                    assert vm.strings.bytes.len() == bytes_before4
+                    match vm.array_len(idx) {
+                        .Some(len) => assert len == 1u32
+                        .None => assert false
+                    }
+                    match vm.array_get(idx, 0u64) {
+                        .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("")
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+
+            let src5 = match vm.intern_str("aé🚀bé🚀") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let sep5 = match vm.intern_str("é🚀") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let bytes_before5 = vm.strings.bytes.len()
+            let want5: Vec<str> = Vec.new()
+            want5.push("a")
+            want5.push("b")
+            want5.push("")
+            match eval_str_split(mut vm, Value.Str { idx: src5 }, Value.Str { idx: sep5 }) {
+                .Ok(Value.Array { idx }) => {
+                    assert vm.strings.bytes.len() == bytes_before5
+                    match vm.array_len(idx) {
+                        .Some(len) => assert len == 3u32
+                        .None => assert false
+                    }
+                    let i: u64 = 0
+                    while i < want5.len() {
+                        let want = want5.get_cloned(i) ?? ""
+                        match vm.array_get(idx, i) {
+                            .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some(want)
+                            _ => assert false
+                        }
+                        i += 1
+                    }
+                }
+                _ => assert false
+            }
+
+            // Source ends exactly at the arena byte end; trailing empty part
+            // must intern at off == bytes.len() with len 0 without trapping.
+            let sep6 = match vm.intern_str(",") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let src6 = match vm.intern_str("tail,") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            match vm.strings.spans.get_cloned(src6.to_u64()) {
+                .Some(sp) => assert sp.off.to_u64() + sp.len.to_u64() == vm.strings.bytes.len()
+                .None => assert false
+            }
+            let bytes_before6 = vm.strings.bytes.len()
+            match eval_str_split(mut vm, Value.Str { idx: src6 }, Value.Str { idx: sep6 }) {
+                .Ok(Value.Array { idx }) => {
+                    assert vm.strings.bytes.len() == bytes_before6
+                    match vm.array_len(idx) {
+                        .Some(len) => assert len == 2u32
+                        .None => assert false
+                    }
+                    match vm.array_get(idx, 0u64) {
+                        .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("tail")
+                        _ => assert false
+                    }
+                    match vm.array_get(idx, 1u64) {
+                        .Some(.Str { idx: sidx }) => {
+                            match vm.strings.spans.get_cloned(sidx.to_u64()) {
+                                .Some(sp) => {
+                                    assert sp.off.to_u64() == vm.strings.bytes.len()
+                                    assert sp.len == 0u32
+                                }
+                                .None => assert false
+                            }
+                            assert vm.get_str(sidx) == .Some("")
+                        }
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "M2 split memory failure rolls back partial spans and arrays" {
+    match compile_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1)", [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            vm.limits.max_memory_bytes = std.u64.MAX
+            let src_idx = match vm.intern_str("aaaa,bbbb,cccc,dddd") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let sep_idx = match vm.intern_str(",") {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    0u32
+                }
+            }
+            let old_ss_len = vm.strings.spans.len()
+            let old_as_len = vm.arrays.spans.len()
+            let old_ae_len = vm.arrays.elems.len()
+            let old_ss_cap = vm.strings_spans_cap.to_u64()
+            let old_as_cap = vm.arrays_spans_cap.to_u64()
+            let old_ae_cap = vm.arrays_elems_cap.to_u64()
+            let base_mem = vm.memory_bytes
+            let arr_alloc_cost = match vec_growth_plan(
+                vm.arrays_spans_cap.to_u64(),
+                vm.arrays.spans.len() + 1u64,
+                mem_size_of_span_range(),
+                1u64,
+            ) {
+                .Ok(pl) => pl.cost
+                .Err(_) => {
+                    assert false
+                    0u64
+                }
+            } + match vec_growth_plan(
+                vm.arrays_elems_cap.to_u64(),
+                vm.arrays.elems.len(),
+                mem_size_of_value(),
+                1u64,
+            ) {
+                .Ok(pl) => pl.cost
+                .Err(_) => {
+                    assert false
+                    0u64
+                }
+            }
+            let first_slice_cost = match vec_growth_plan(
+                vm.strings_spans_cap.to_u64(),
+                vm.strings.spans.len() + 1u64,
+                mem_size_of_str_span(),
+                1u64,
+            ) {
+                .Ok(pl) => pl.cost
+                .Err(_) => {
+                    assert false
+                    0u64
+                }
+            }
+            let first_append_cost = match vec_growth_plan(
+                vm.arrays_elems_cap.to_u64(),
+                vm.arrays.elems.len() + 1u64,
+                mem_size_of_value(),
+                1u64,
+            ) {
+                .Ok(pl) => pl.cost
+                .Err(_) => {
+                    assert false
+                    0u64
+                }
+            }
+            let first_part_cost = arr_alloc_cost + first_slice_cost + first_append_cost
+            vm.limits.max_memory_bytes = base_mem + first_part_cost
+            let bytes_before = vm.strings.bytes.len()
+            match eval_str_split(mut vm, Value.Str { idx: src_idx }, Value.Str { idx: sep_idx }) {
+                .Err(.Limit { kind: .Memory }) => {}
+                _ => assert false
+            }
+            assert vm.strings.spans.len() == old_ss_len
+            assert vm.arrays.spans.len() == old_as_len
+            assert vm.arrays.elems.len() == old_ae_len
+            assert vm.strings.bytes.len() == bytes_before
+            assert vm.strings_spans_cap.to_u64() >= old_ss_cap
+            assert vm.arrays_spans_cap.to_u64() > old_as_cap
+            assert vm.arrays_elems_cap.to_u64() > old_ae_cap
+            assert vm.memory_bytes > base_mem
+
+            vm.limits.max_memory_bytes = 16_777_216u64
+            match eval_str_split(mut vm, Value.Str { idx: src_idx }, Value.Str { idx: sep_idx }) {
+                .Ok(Value.Array { idx }) => {
+                    assert vm.strings.bytes.len() == bytes_before
+                    match vm.array_len(idx) {
+                        .Some(len) => assert len == 4u32
+                        .None => assert false
+                    }
+                    match vm.array_get(idx, 0u64) {
+                        .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("aaaa")
+                        _ => assert false
+                    }
+                    match vm.array_get(idx, 3u64) {
+                        .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("dddd")
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
 test "M2 rejects unlisted mutating methods prototype access and mutation" {
     let method_errs = r#"import { Effect } from "effect"
 Effect.gen(function* () {

@@ -1263,6 +1263,58 @@ pub fn Vm.get_str(vm: Vm, idx: u32) -> Option<str> {
     }
 }
 
+/// Borrowed byte span of a string handle. Invalid or out-of-bounds spans read as
+/// the empty slice at offset zero, matching `get_str` returning `None`.
+priv fn Vm.str_span(vm: Vm, idx: u32) -> (u64, u64) {
+    match vm.strings.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => {
+            let off = sp.off.to_u64()
+            let end = off + sp.len.to_u64()
+            if end > vm.strings.bytes.len() {
+                return (0u64, 0u64)
+            }
+            (off, sp.len.to_u64())
+        }
+        .None => (0u64, 0u64)
+    }
+}
+
+/// Interns a sub-slice of the append-only string arena, charging only string
+/// span capacity growth. Bytes are never copied because existing spans stay
+/// immutable for the life of the arena.
+priv fn Vm.intern_str_slice(mut vm: Vm, off: u32, len: u32) -> Result<u32, LimitKind> {
+    if vm.strings.spans.len() >= std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let off64 = off.to_u64()
+    let end = match try { off64.checked_add(len.to_u64())? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    if end > vm.strings.bytes.len() || end > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let old_spans_len = vm.strings.spans.len()
+    let new_spans_len = memory_add_cost(old_spans_len, 1u64)?
+    let old_spans_cap = vm.strings_spans_cap.to_u64()
+    let spans_plan = vec_growth_plan(
+        old_spans_cap,
+        new_spans_len,
+        mem_size_of_str_span(),
+        1u64,
+    )?
+    if spans_plan.target > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    charge_memory(mut vm, spans_plan.cost)?
+    if spans_plan.target > old_spans_cap {
+        std.Vec.reserve(mut vm.strings.spans, spans_plan.target - old_spans_len)
+    }
+    vm.strings_spans_cap = spans_plan.target.to_u32()
+    vm.strings.spans.push(StrSpan { off: off, len: len })
+    .Ok(old_spans_len.to_u32())
+}
+
 /// Reads an owned copy of an error-arena entry.
 pub fn Vm.get_error(vm: Vm, idx: u32) -> Option<Value> {
     vm.errors.entries.get_cloned(idx.to_u64())
@@ -5254,15 +5306,18 @@ priv fn eval_str_includes(vm: Vm, hay_v: Value, needle_v: Value) -> Result<Value
         .Str { idx } => idx
         _ => return .Err(OpFail.Type { message: "TypeError: includes argument must be a string" })
     }
-    let hay = match vm.get_str(hay_idx) {
-        .Some(s) => s
-        .None => ""
+    let (hay_off, hay_len) = vm.str_span(hay_idx)
+    let (needle_off, needle_len) = vm.str_span(needle_idx)
+    if needle_len == 0u64 {
+        return .Ok(Value.Bool { value: true })
     }
-    let needle = match vm.get_str(needle_idx) {
-        .Some(s) => s
-        .None => ""
+    if needle_len > hay_len {
+        return .Ok(Value.Bool { value: false })
     }
-    .Ok(Value.Bool { value: std.text.contains(hay, needle) })
+    let hay = std.Vec.view_range(vm.strings.bytes, hay_off, hay_off + hay_len)
+    let needle = std.Vec.view_range(vm.strings.bytes, needle_off, needle_off + needle_len)
+    let found = std.bytes.find(hay, 0u64, hay_len, needle)
+    .Ok(Value.Bool { value: found < hay_len })
 }
 
 priv fn is_unicode_ws(cp: u32) -> bool {
@@ -5283,42 +5338,178 @@ priv fn is_unicode_ws(cp: u32) -> bool {
         || cp == 0xFEFF
 }
 
+priv fn bytes_byte_at(vm: Vm, off: u64, len: u64, pos: u64) -> u8 {
+    if pos >= len {
+        return 0u8
+    }
+    let bytes = std.Vec.view_range(vm.strings.bytes, off, off + len)
+    bytes[pos]
+}
+
+priv fn bytes_find_byte_in(
+    vm: Vm,
+    off: u64,
+    len: u64,
+    from: u64,
+    needle: u8,
+) -> u64 {
+    if from > len {
+        return len
+    }
+    let bytes = std.Vec.view_range(vm.strings.bytes, off, off + len)
+    std.bytes.find_byte(bytes, from, len, needle)
+}
+
+priv fn bytes_find_in(
+    vm: Vm,
+    off: u64,
+    len: u64,
+    from: u64,
+    needle_off: u64,
+    needle_len: u64,
+) -> u64 {
+    if from > len {
+        return len
+    }
+    let bytes = std.Vec.view_range(vm.strings.bytes, off, off + len)
+    let needle = std.Vec.view_range(vm.strings.bytes, needle_off, needle_off + needle_len)
+    std.bytes.find(bytes, from, len, needle)
+}
+
+priv fn bytes_utf8_len_in(vm: Vm, off: u64, len: u64, at: u64) -> u64 {
+    if at >= len {
+        return 0u64
+    }
+    let bytes = std.Vec.view_range(vm.strings.bytes, off, off + len)
+    let d = match try { std.bytes.decode_utf8_at(bytes, at)? } {
+        .Ok(v) => v
+        .Err(_) => return 1u64
+    }
+    if d.len == 0u64 {
+        return 1u64
+    }
+    d.len
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20
+        || b == 0x09
+        || b == 0x0A
+        || b == 0x0D
+        || b == 0x0B
+        || b == 0x0C
+}
+
+priv fn str_trim_bounds(vm: Vm, off: u64, len: u64) -> (u64, u64) {
+    if len == 0u64 {
+        return (0u64, 0u64)
+    }
+    let bytes = std.Vec.view_range(vm.strings.bytes, off, off + len)
+    let start: u64 = 0u64
+    while start < len {
+        let b = bytes[start]
+        if b < 0x80 {
+            if is_ascii_ws(b) {
+                start += 1u64
+            } else {
+                break
+            }
+        } else {
+            let d = match try { std.bytes.decode_utf8_at(bytes, start)? } {
+                .Ok(v) => v
+                .Err(_) => break
+            }
+            if !is_unicode_ws(d.c) {
+                break
+            }
+            start += d.len
+        }
+    }
+    let end: u64 = len
+    while end > start {
+        let b = bytes[end - 1u64]
+        if b < 0x80 {
+            if is_ascii_ws(b) {
+                end -= 1u64
+            } else {
+                break
+            }
+        } else {
+            let lead = end - 1u64
+            while lead > start && (bytes[lead] & 0xC0) == 0x80 {
+                lead -= 1u64
+            }
+            let d = match try { std.bytes.decode_utf8_at(bytes, lead)? } {
+                .Ok(v) => v
+                .Err(_) => break
+            }
+            if lead + d.len != end {
+                break
+            }
+            if !is_unicode_ws(d.c) {
+                break
+            }
+            end = lead
+        }
+    }
+    (start, end)
+}
+
 priv fn eval_str_trim(mut vm: Vm, v: Value) -> Result<Value, OpFail> {
     let idx = match v {
         .Str { idx } => idx
         _ => return .Err(OpFail.Type { message: "TypeError: trim requires a string" })
     }
-    let s = match vm.get_str(idx) {
-        .Some(s) => s
-        .None => ""
-    }
-    let n = s.len()
-    let start = n
-    let end: u64 = 0
-    let i: u64 = 0
-    while i < n {
-        let d = std.text.decode_char(s, i)
-        if !is_unicode_ws(d.c) {
-            if start == n {
-                start = i
+    let (src_off, src_len, span_valid) = match vm.strings.spans.get_cloned(idx.to_u64()) {
+        .Some(sp) => {
+            let off = sp.off.to_u64()
+            let len = sp.len.to_u64()
+            if off + len <= vm.strings.bytes.len() {
+                (off, len, true)
+            } else {
+                (0u64, 0u64, false)
             }
-            end = i + d.len
         }
-        i += d.len
+        .None => (0u64, 0u64, false)
     }
-    let text = if start >= end {
-        ""
+    let (start, end) = str_trim_bounds(vm, src_off, src_len)
+    if span_valid && start == 0u64 && end == src_len {
+        return .Ok(Value.Str { idx: idx })
+    }
+    let result = if start >= end {
+        vm.intern_str_slice(0u32, 0u32)
     } else {
-        s[start..end]
+        let part_off = src_off + start
+        let part_len = end - start
+        vm.intern_str_slice(part_off.to_u32(), part_len.to_u32())
     }
-    match vm.intern_str(text) {
+    match result {
         .Ok(new_idx) => .Ok(Value.Str { idx: new_idx })
         .Err(kind) => .Err(OpFail.Limit { kind })
     }
 }
 
-priv fn split_push_part(mut vm: Vm, arr_idx: u32, part: str) -> Result<(), LimitKind> {
-    let part_idx = vm.intern_str(part)?
+priv fn rollback_str_split(
+    mut vm: Vm,
+    strings_spans: u64,
+    arrays_spans: u64,
+    arrays_elems: u64,
+) {
+    vm.strings.spans.truncate(strings_spans)
+    vm.arrays.spans.truncate(arrays_spans)
+    vm.arrays.elems.truncate(arrays_elems)
+}
+
+priv fn split_push_slice(
+    mut vm: Vm,
+    arr_idx: u32,
+    off: u64,
+    len: u64,
+) -> Result<(), LimitKind> {
+    if off > std.u32.MAX.to_u64() || len > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let part_idx = vm.intern_str_slice(off.to_u32(), len.to_u32())?
     vm.array_append_checked(arr_idx, Value.Str { idx: part_idx })
 }
 
@@ -5331,66 +5522,84 @@ priv fn eval_str_split(mut vm: Vm, str_v: Value, sep_v: Value) -> Result<Value, 
         .Str { idx } => idx
         _ => return .Err(OpFail.Type { message: "TypeError: split separator must be a string" })
     }
-    let s = match vm.get_str(idx) {
-        .Some(s) => s
-        .None => ""
-    }
-    let sep = match vm.get_str(sep_idx) {
-        .Some(s) => s
-        .None => ""
-    }
+    let (src_off, n) = vm.str_span(idx)
+    let (sep_off, sep_len) = vm.str_span(sep_idx)
+    let old_strings_spans = vm.strings.spans.len()
+    let old_arrays_spans = vm.arrays.spans.len()
+    let old_arrays_elems = vm.arrays.elems.len()
     let arr_idx = match vm.array_alloc() {
         .Ok(i) => i
-        .Err(kind) => return .Err(OpFail.Limit { kind })
+        .Err(kind) => {
+            rollback_str_split(mut vm, old_strings_spans, old_arrays_spans, old_arrays_elems)
+            return .Err(OpFail.Limit { kind })
+        }
     }
-    let n = s.len()
-    if sep.len() == 0 {
-        let i: u64 = 0
+    if sep_len == 0u64 {
+        let i: u64 = 0u64
         while i < n {
-            let d = std.text.decode_char(s, i)
-            let part = s[i..(i + d.len)]
-            match split_push_part(mut vm, arr_idx, part) {
+            let step_len = bytes_utf8_len_in(vm, src_off, n, i)
+            match split_push_slice(mut vm, arr_idx, src_off + i, step_len) {
                 .Ok(_) => {}
-                .Err(kind) => return .Err(OpFail.Limit { kind })
+                .Err(kind) => {
+                    rollback_str_split(mut vm, old_strings_spans, old_arrays_spans, old_arrays_elems)
+                    return .Err(OpFail.Limit { kind })
+                }
             }
-            i += d.len
+            i += step_len
         }
         return .Ok(Value.Array { idx: arr_idx })
     }
-    let sep_len = sep.len()
-    let start: u64 = 0
-    let i: u64 = 0
-    while i < n {
-        let d = std.text.decode_char(s, i)
-        let matched = if i + sep_len <= n {
-            let ok = true
-            let k: u64 = 0
-            while k < sep_len && ok {
-                if s.byte(i + k) != sep.byte(k) {
-                    ok = false
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let sep0 = bytes_byte_at(vm, sep_off, sep_len, 0u64)
+    if sep_len == 1u64 && sep0 < 0x80 {
+        while i < n {
+            let hit = bytes_find_byte_in(vm, src_off, n, i, sep0)
+            if hit < n {
+                match split_push_slice(mut vm, arr_idx, src_off + start, hit - start) {
+                    .Ok(_) => {}
+                    .Err(kind) => {
+                        rollback_str_split(mut vm, old_strings_spans, old_arrays_spans, old_arrays_elems)
+                        return .Err(OpFail.Limit { kind })
+                    }
                 }
-                k += 1
+                i = hit + 1u64
+                start = i
+            } else {
+                break
             }
-            ok
-        } else {
-            false
         }
-        if matched {
-            let part = s[start..i]
-            match split_push_part(mut vm, arr_idx, part) {
-                .Ok(_) => {}
-                .Err(kind) => return .Err(OpFail.Limit { kind })
+        match split_push_slice(mut vm, arr_idx, src_off + start, n - start) {
+            .Ok(_) => {}
+            .Err(kind) => {
+                rollback_str_split(mut vm, old_strings_spans, old_arrays_spans, old_arrays_elems)
+                return .Err(OpFail.Limit { kind })
             }
-            i += sep_len
+        }
+        return .Ok(Value.Array { idx: arr_idx })
+    }
+    while i < n {
+        let hit = bytes_find_in(vm, src_off, n, i, sep_off, sep_len)
+        if hit < n {
+            match split_push_slice(mut vm, arr_idx, src_off + start, hit - start) {
+                .Ok(_) => {}
+                .Err(kind) => {
+                    rollback_str_split(mut vm, old_strings_spans, old_arrays_spans, old_arrays_elems)
+                    return .Err(OpFail.Limit { kind })
+                }
+            }
+            i = hit + sep_len
             start = i
         } else {
-            i += d.len
+            break
         }
     }
-    let tail = s[start..n]
-    match split_push_part(mut vm, arr_idx, tail) {
+    match split_push_slice(mut vm, arr_idx, src_off + start, n - start) {
         .Ok(_) => {}
-        .Err(kind) => return .Err(OpFail.Limit { kind })
+        .Err(kind) => {
+            rollback_str_split(mut vm, old_strings_spans, old_arrays_spans, old_arrays_elems)
+            return .Err(OpFail.Limit { kind })
+        }
     }
     .Ok(Value.Array { idx: arr_idx })
 }
