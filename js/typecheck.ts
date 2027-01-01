@@ -4,15 +4,19 @@
 import type {
   BloodEffectClient,
   CompiledBloodEffect,
+  CompileErr,
+  CompileOk,
   CompileResult,
   CompileSource,
   Diagnostic,
   DropResult,
   Handle,
   Limits,
+  NeedToolsStatus,
   RegistryInput,
   ResumeResultInput,
   RunOptions,
+  RunResult,
   Status,
   StepStatus,
   ToolHandler,
@@ -107,8 +111,28 @@ type _DropMethod = Expect<Equal<BloodEffectClient["drop"], (handle: Handle) => D
 type _RunMethod = Expect<
   Equal<
     BloodEffectClient["run"],
-    (source: string, options?: RunOptions) => Promise<CompileResult | Status>
+    (source: string, options?: RunOptions) => Promise<RunResult>
   >
+>;
+type _RunResultAssignable = Expect<Accepts<CompileResult | Status, RunResult>>;
+type _RunResultExcludesCompileOk = Expect<Equal<Accepts<RunResult, CompileOk>, false>>;
+type _RunResultExcludesNeedTools = Expect<Equal<Accepts<RunResult, NeedToolsStatus>, false>>;
+type _RunResultCompileErr = Expect<Equal<Extract<RunResult, { ok: false }>, CompileErr>>;
+type _ToolRequestSignal = Expect<Equal<ToolRequest["signal"], AbortSignal | undefined>>;
+type _ToolRequestSignalInput = Expect<
+  Accepts<
+    ToolRequest,
+    {
+      call_id: bigint;
+      tool_id: number;
+      tool: string;
+      args: unknown;
+      signal: AbortSignal;
+    }
+  >
+>;
+type _ToolRequestNoSignalInput = Expect<
+  Accepts<ToolRequest, { call_id: bigint; tool_id: number; tool: string; args: unknown }>
 >;
 type _StepHandle = Expect<Accepts<Parameters<BloodEffectClient["step"]>[0], bigint>>;
 type _DropHandle = Expect<Accepts<Parameters<BloodEffectClient["drop"]>[0], bigint>>;

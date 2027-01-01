@@ -107,6 +107,130 @@ assert(
   "compileBloodEffect accepts a promised Response",
 );
 
+// Response HTTP failures, WebAssembly.compileStreaming, and MIME fallback.
+let notFoundError;
+try {
+  await compileBloodEffect(new Response("missing", { status: 404, statusText: "Not Found" }));
+} catch (error) {
+  notFoundError = error;
+}
+assert(notFoundError instanceof Error, "non-OK Response rejects with Error");
+assert(
+  notFoundError.message.includes("404 Not Found"),
+  "non-OK Response error includes HTTP status",
+);
+let serverError;
+try {
+  await compileBloodEffect(Promise.resolve(new Response(wasmBytes, { status: 500 })));
+} catch (error) {
+  serverError = error;
+}
+assert(serverError instanceof Error, "500 Response rejects with Error");
+assert(serverError.message.includes("(500)"), "500 Response error formats status without trailing space");
+
+const originalCompileStreaming = WebAssembly.compileStreaming;
+let compileStreamingCalls = 0;
+WebAssembly.compileStreaming = (response) => {
+  compileStreamingCalls += 1;
+  return originalCompileStreaming.call(WebAssembly, response);
+};
+try {
+  const streamedResponse = new Response(wasmBytes, {
+    headers: { "content-type": "application/wasm" },
+  });
+  let streamedArrayBufferCalls = 0;
+  const rawStreamedArrayBuffer = streamedResponse.arrayBuffer.bind(streamedResponse);
+  streamedResponse.arrayBuffer = () => {
+    streamedArrayBufferCalls += 1;
+    return rawStreamedArrayBuffer();
+  };
+  const streamedCompiled = await compileBloodEffect(streamedResponse);
+  assertEqual(compileStreamingCalls, 1, "application/wasm Response uses compileStreaming");
+  assertEqual(streamedArrayBufferCalls, 0, "streamed Response does not call arrayBuffer");
+  assertEqual(streamedResponse.bodyUsed, true, "streamed Response body is consumed");
+  assert(
+    streamedCompiled.module instanceof WebAssembly.Module,
+    "compileStreaming Response yields a WebAssembly.Module",
+  );
+
+  const textFallbackResponse = new Response(wasmBytes, {
+    headers: { "content-type": "text/plain" },
+  });
+  let textArrayBufferCalls = 0;
+  const rawTextArrayBuffer = textFallbackResponse.arrayBuffer.bind(textFallbackResponse);
+  textFallbackResponse.arrayBuffer = () => {
+    textArrayBufferCalls += 1;
+    return rawTextArrayBuffer();
+  };
+  const mimeFallbackCompiled = await compileBloodEffect(textFallbackResponse);
+  assertEqual(compileStreamingCalls, 1, "text/plain Response skips compileStreaming");
+  assertEqual(textArrayBufferCalls, 1, "text/plain Response falls back to arrayBuffer");
+  assert(
+    mimeFallbackCompiled.module instanceof WebAssembly.Module,
+    "text/plain MIME fallback compiles via arrayBuffer",
+  );
+
+  const missingHeaderResponse = new Response(wasmBytes);
+  const missingHeaderCompiled = await compileBloodEffect(missingHeaderResponse);
+  assertEqual(compileStreamingCalls, 1, "missing Content-Type Response skips compileStreaming");
+  assert(
+    missingHeaderCompiled.module instanceof WebAssembly.Module,
+    "missing Content-Type fallback compiles via arrayBuffer",
+  );
+} finally {
+  WebAssembly.compileStreaming = originalCompileStreaming;
+}
+
+const corruptBytes = new Uint8Array(wasmBytes);
+corruptBytes[4] = 0xff;
+const corruptResponse = new Response(corruptBytes, {
+  headers: { "content-type": "application/wasm" },
+});
+let corruptArrayBufferCalls = 0;
+const rawCorruptArrayBuffer = corruptResponse.arrayBuffer.bind(corruptResponse);
+corruptResponse.arrayBuffer = () => {
+  corruptArrayBufferCalls += 1;
+  return rawCorruptArrayBuffer();
+};
+let corruptError;
+try {
+  await compileBloodEffect(corruptResponse);
+} catch (error) {
+  corruptError = error;
+}
+assertEqual(corruptArrayBufferCalls, 0, "corrupt application/wasm Response does not call arrayBuffer");
+assertEqual(corruptResponse.bodyUsed, true, "corrupt streamed Response body is consumed");
+assert(
+  corruptError instanceof WebAssembly.CompileError,
+  "corrupt application/wasm Response rejects with CompileError",
+);
+
+let usedResponseError;
+const usedResponse = new Response(wasmBytes, {
+  headers: { "content-type": "application/wasm" },
+});
+await usedResponse.arrayBuffer();
+try {
+  await compileBloodEffect(usedResponse);
+} catch (error) {
+  usedResponseError = error;
+}
+assert(usedResponseError instanceof Error, "already-used Response rejects");
+
+const lockedResponse = new Response(wasmBytes, {
+  headers: { "content-type": "application/wasm" },
+});
+const lockedReader = lockedResponse.body.getReader();
+let lockedResponseError;
+try {
+  await compileBloodEffect(lockedResponse);
+} catch (error) {
+  lockedResponseError = error;
+} finally {
+  lockedReader.releaseLock();
+}
+assert(lockedResponseError instanceof Error, "locked Response rejects");
+
 // Reusing one Module must give each raw instance its own linear memory.
 const rawA = await WebAssembly.instantiate(cached.module, {});
 const rawB = await WebAssembly.instantiate(cached.module, {});
@@ -390,6 +514,38 @@ try {
   assertEqual(cleanRun.value, 7, "non-aborted signal run value");
   assertEqual(addedListeners, 1, "non-aborted signal attaches one abort listener");
   assertEqual(removedListeners, 1, "non-aborted signal removes abort listener");
+
+  // Handlers observe the run's AbortSignal on ToolRequest when one is provided.
+  const forwardController = new AbortController();
+  let forwardedSignal;
+  const forwardRun = await client.run(mainSource, {
+    services: ["Console.log", "Clock.now"],
+    tools: ["search"],
+    handlers: {
+      search: (args, request) => {
+        forwardedSignal = request.signal;
+        return `ok-${args}`;
+      },
+    },
+    signal: forwardController.signal,
+  });
+  assertEqual(forwardRun.status, "done", "signal-forwarding run completes");
+  assertEqual(forwardRun.value, 7, "signal-forwarding run value");
+  assertEqual(forwardedSignal, forwardController.signal, "handler request.signal is the run signal");
+  let omittedSignal = "unset";
+  const omittedRun = await client.run(mainSource, {
+    services: ["Console.log", "Clock.now"],
+    tools: ["search"],
+    handlers: {
+      search: (args, request) => {
+        omittedSignal = request.signal;
+        return `ok-${args}`;
+      },
+    },
+  });
+  assertEqual(omittedRun.status, "done", "signal-omitted run completes");
+  assertEqual(omittedRun.value, 7, "signal-omitted run value");
+  assertEqual(omittedSignal, undefined, "handler request.signal is undefined without a run signal");
 
   // Abort synchronously from the first handler in a multi-tool batch; the
   // remaining handlers in the batch must not run.
@@ -1583,6 +1739,42 @@ if (schemaDollarIntRun.status === "done") {
     { $int: 42 },
     "M3 Schema.decode preserves single-key $int object",
   );
+}
+
+// ---------------------------------------------------------------------------
+// Signed i64 bigint range check at the JS wire boundary.
+// ---------------------------------------------------------------------------
+const bigintSource = `import { Effect } from "effect"
+import { echo } from "tools"
+Effect.gen(function* () {
+    const r = yield* echo("v")
+    return r
+})`;
+async function runBigint(value) {
+  return client.run(bigintSource, {
+    tools: ["echo"],
+    handlers: { echo: () => value },
+  });
+}
+for (const [label, value] of [
+  ["i64 max + 1", 2n ** 63n],
+  ["i64 min - 1", -(2n ** 63n) - 1n],
+]) {
+  let rangeError;
+  try {
+    await runBigint(value);
+  } catch (error) {
+    rangeError = error;
+  }
+  assert(rangeError instanceof RangeError, `out-of-range bigint ${label} throws RangeError`);
+}
+for (const [label, value] of [
+  ["i64 max", 2n ** 63n - 1n],
+  ["i64 min", -(2n ** 63n)],
+]) {
+  const run = await runBigint(value);
+  assertEqual(run.status, "done", `bigint ${label} run completes`);
+  assertEqual(run.value, value, `bigint ${label} round-trips through Wasm`);
 }
 
 console.log(`ok: ${assertions} assertions passed`);

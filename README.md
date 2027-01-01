@@ -57,6 +57,8 @@ const first = await compiled.instantiate(); // fresh WebAssembly.Instance + line
 const second = await compiled.instantiate();
 ```
 
+`compileBloodEffect` rejects non-OK `Response` sources, uses `WebAssembly.compileStreaming` when available, and falls back to `arrayBuffer()` plus `WebAssembly.compile` for non-streaming or MIME-incompatible responses. `run()` resolves to a narrow `RunResult` (never `CompileOk` or `need_tools`) and forwards its `AbortSignal` as optional `request.signal` to tool handlers. BigInt wire values must fit signed i64 (`-2^63` to `2^63 - 1`); out-of-range values throw `RangeError` at the JS boundary.
+
 Pass `signal` in `run(source, { signal })` to cancel a run cooperatively and drop its Wasm handle promptly. `limits.fuel` bounds logical VM operations, not host tool stalls or wall-clock time; use a Web Worker with `worker.terminate()` when you need a hard wall-clock deadline:
 
 ```ts

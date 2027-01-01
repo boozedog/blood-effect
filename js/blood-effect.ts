@@ -57,6 +57,7 @@ export interface ToolRequest {
   tool_id: number;
   tool: string;
   args: unknown;
+  signal?: AbortSignal;
 }
 
 export interface DoneStatus {
@@ -104,6 +105,14 @@ export type Status =
 // Alias for consumers referring to the step/resume result as StepStatus.
 export type StepStatus = Status;
 
+// Result of a complete run(): compile errors, a terminal status, or a limit.
+export type RunResult =
+  | CompileErr
+  | DoneStatus
+  | FailedStatus
+  | RejectedStatus
+  | LimitExceededStatus;
+
 export interface DropOk {
   v: 1;
   ok: true;
@@ -135,7 +144,7 @@ export interface BloodEffectClient {
   step(handle: Handle, limits?: Limits): Status;
   resume(handle: Handle, results: ResumeResultInput[]): Status;
   drop(handle: Handle): DropResult;
-  run(source: string, options?: RunOptions): Promise<CompileResult | Status>;
+  run(source: string, options?: RunOptions): Promise<RunResult>;
 }
 
 export type WasmSource =
@@ -176,6 +185,8 @@ interface BloodExports {
 }
 
 const SAFE_INT = 9007199254740991n;
+const I64_MIN = -(1n << 63n);
+const I64_MAX = (1n << 63n) - 1n;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
 const constructedInstances = new WeakSet<WebAssembly.Instance>();
@@ -487,6 +498,11 @@ function encodeWireValue(
   }
   if (type === "bigint") {
     const big = value as bigint;
+    if (big < I64_MIN || big > I64_MAX) {
+      throw new RangeError(
+        `blood-effect: bigint ${big.toString()} is out of signed i64 range (${path})`,
+      );
+    }
     if (big >= -SAFE_INT && big <= SAFE_INT) {
       return Number(big);
     }
@@ -657,6 +673,35 @@ async function compileModule(source: CompileSource): Promise<WebAssembly.Module>
   }
   let bytes: ArrayBuffer | ArrayBufferView;
   if (resolved instanceof Response) {
+    if (!resolved.ok) {
+      throw new Error(
+        `blood-effect: failed to fetch Wasm (${resolved.status}${resolved.statusText ? ` ${resolved.statusText}` : ""})`,
+      );
+    }
+    const contentType = resolved.headers
+      .get("content-type")
+      ?.split(";", 1)[0]
+      .trim()
+      .toLowerCase();
+    const canStream =
+      contentType === "application/wasm" &&
+      typeof WebAssembly.compileStreaming === "function" &&
+      !resolved.bodyUsed &&
+      !resolved.body?.locked;
+    if (canStream) {
+      try {
+        return await WebAssembly.compileStreaming(resolved);
+      } catch (error) {
+        if (
+          error instanceof WebAssembly.CompileError ||
+          resolved.bodyUsed ||
+          resolved.body?.locked
+        ) {
+          throw error;
+        }
+        // Pre-consumption MIME/non-streaming rejection: retry via compile(bytes).
+      }
+    }
     bytes = await resolved.arrayBuffer();
   } else if (resolved instanceof ArrayBuffer || ArrayBuffer.isView(resolved)) {
     bytes = resolved;
@@ -829,7 +874,7 @@ function bindInstance(instance: WebAssembly.Instance): BloodEffectClient {
     return dispatchRaw({ v: 1, op: "drop", handle: toBigInt(handle) }) as unknown as DropResult;
   }
 
-  async function run(source: string, options: RunOptions = {}): Promise<CompileResult | Status> {
+  async function run(source: string, options: RunOptions = {}): Promise<RunResult> {
     const signal = options.signal ?? undefined;
     throwIfAborted(signal);
     const compiled = compile(source, { services: options.services, tools: options.tools });
@@ -874,7 +919,9 @@ function bindInstance(instance: WebAssembly.Instance): BloodEffectClient {
               };
             }
             try {
-              const value = await handler(request.args, request);
+              const handlerRequest =
+                activeSignal === undefined ? request : { ...request, signal: activeSignal };
+              const value = await handler(request.args, handlerRequest);
               return { call_id: request.call_id, ok: true as const, value };
             } catch (error) {
               return { call_id: request.call_id, ok: false as const, error: errorPayload(error) };
