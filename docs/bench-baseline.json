@@ -4,29 +4,30 @@
   "size_fail_pct": 10,
   "platforms": {
     "linux-arm64": {
-      "raw_bytes": 547621,
-      "gzip_bytes": 206834,
-      "note": "Measured locally from target/blood_effect.wasm (release --opt z, arm64); see docs/benchmarks.md."
+      "raw_bytes": 526538,
+      "gzip_bytes": 215914,
+      "note": "Measured locally from target/blood_effect.wasm on a6e6b2a (release --opt z + wasm-opt -Oz, Binaryen 133, arm64); see docs/benchmarks.md."
     },
     "linux-x64": {
-      "raw_bytes": 520479,
-      "gzip_bytes": 206860,
-      "note": "Measured from v0.1.0 release artifact SIZES.md (workflow run 53046231639, release --opt z, x86_64-linux)."
+      "raw_bytes": 526538,
+      "gzip_bytes": 217089,
+      "note": "Measured from master CI run 53079896778 (a6e6b2a, release --opt z + wasm-opt -Oz, x86_64-linux)."
     }
   },
   "benchmarks": {
     "reference_platform": "linux-arm64",
-    "reference_build": "release --opt z",
+    "reference_build": "release --opt z + wasm-opt -Oz",
     "metrics": {
-      "cold_start_ms": { "median": 1.28, "p95": 2.73 },
-      "codemode_snippet_ms": { "median": 0.3557, "p95": 0.4564 },
-      "host_tool_fanout_ms": { "median": 5.1, "p95": 9.052 },
-      "fibers_20_ms": { "median": 0.2891, "p95": 0.5114 },
-      "fibers_50_ms": { "median": 0.6057, "p95": 0.6866 },
-      "fibers_20_growth_bytes": 131072,
-      "fibers_50_growth_bytes": 262144,
-      "schedule_retry_ms": { "median": 0.0605, "p95": 0.0868 },
-      "schema_decode_ms": { "median": 0.0569, "p95": 0.0786 }
+      "cold_start_ms": { "median": 1.6587, "p95": 2.7721 },
+      "cold_instance_ms": { "median": 0.1058, "p95": 0.3214 },
+      "codemode_snippet_ms": { "median": 0.2082, "p95": 0.2494 },
+      "host_tool_fanout_ms": { "median": 5.2582, "p95": 5.67 },
+      "fibers_20_ms": { "median": 0.1678, "p95": 0.3948 },
+      "fibers_50_ms": { "median": 0.3743, "p95": 0.4223 },
+      "fibers_20_growth_bytes": 65536,
+      "fibers_50_growth_bytes": 196608,
+      "schedule_retry_ms": { "median": 0.0435, "p95": 0.0575 },
+      "schema_decode_ms": { "median": 0.0379, "p95": 0.0505 }
     }
   }
 }
