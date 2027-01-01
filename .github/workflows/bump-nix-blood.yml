@@ -55,6 +55,30 @@ jobs:
           fi
 
           short_rev="${latest_rev:0:7}"
+
+          runs_json="$(gh api "repos/boozedog/nix-blood/actions/runs?head_sha=${latest_rev}&per_page=100")"
+          gate="$(jq -r --arg sha "$latest_rev" '
+            [ .workflow_runs[]
+              | select(.head_sha == $sha)
+              | select(.name == "CI" or .path == ".github/workflows/ci.yml")
+            ] as $ci
+            | if ($ci | length) == 0 then
+                "no CI workflow run found for \($sha)"
+              elif ($ci | map(select(.status != "completed")) | length) > 0 then
+                "CI not complete: " + ($ci | map(select(.status != "completed") | "\(.name) (\(.status))") | join(", "))
+              elif ($ci | map(select(.conclusion != "success")) | length) > 0 then
+                "CI not successful: " + ($ci | map(select(.conclusion != "success") | "\(.name) (\(.conclusion // "unknown"))") | join(", "))
+              else
+                "ready"
+              end
+          ' <<<"$runs_json")"
+          if [[ "$gate" != "ready" ]]; then
+            echo "nix-blood master ${short_rev} is not ready to bump: ${gate}"
+            printf 'should_bump=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "nix-blood master ${short_rev} has completed green CI"
+
           branch="bump/nix-blood-${short_rev}"
           if git ls-remote --exit-code --heads origin "refs/heads/${branch}" >/dev/null 2>&1; then
             echo "remote branch ${branch} already exists (existing branch/PR); skipping"
