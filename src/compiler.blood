@@ -29,9 +29,14 @@ priv struct LiftTask {
     is_ref_update: bool
 }
 
+priv const HASH_NONE: u32 = std.u32.MAX
+priv const HASH_INIT_CAP: u64 = 32
+
 priv struct Compiler {
     const_pool: Vec<Value>
+    const_index: Vec<u32>
     strings: Vec<str>
+    strings_index: Vec<u32>
     code: Vec<Inst>
     locals: Vec<Binding>
     next_reg: u16
@@ -231,21 +236,88 @@ priv fn Compiler.emit_return(mut c: Compiler, value_reg: u16) -> Result<(), Diag
 }
 
 @inline(never)
-priv fn Compiler.intern_string(mut c: Compiler, s: str) -> u32 {
+@overflow(wrap)
+priv fn str_hash(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        h = (h ^ s.byte(i).to_u64()) * 0x100000001b3u64
+        i += 1
+    }
+    h ^ (h >> 32)
+}
+
+@inline(never)
+priv fn Compiler.grow_strings_index(mut c: Compiler) {
+    let old_len = c.strings_index.len()
+    let new_len = old_len * 2
+    let table: Vec<u32> = Vec.filled(new_len, HASH_NONE)
+    let mask = new_len - 1
     let i: u64 = 0
     while i < c.strings.len() {
-        match c.strings.get_view(i) {
+        let h = match c.strings.get_view(i) {
+            .Some(existing) => str_hash(existing)
+            .None => 0u64
+        }
+        let slot_idx = h & mask
+        let slot = match table.get_cloned(slot_idx) {
+            .Some(v) => v
+            .None => HASH_NONE
+        }
+        let cur = slot_idx
+        let cur_slot = slot
+        while cur_slot != HASH_NONE {
+            cur = (cur + 1) & mask
+            cur_slot = match table.get_cloned(cur) {
+                .Some(v) => v
+                .None => HASH_NONE
+            }
+        }
+        {
+            let tv = std.Vec.view_of_mut(mut table)
+            tv[cur] = i.to_u32()
+        }
+        i += 1
+    }
+    c.strings_index = std.mem.take(mut table)
+}
+
+@inline(never)
+priv fn Compiler.intern_string(mut c: Compiler, s: str) -> u32 {
+    if (c.strings.len() + 1) * 2 > c.strings_index.len() {
+        c.grow_strings_index()
+    }
+    let mask = c.strings_index.len() - 1
+    let h = str_hash(s)
+    let cur = h & mask
+    let slot = match c.strings_index.get_cloned(cur) {
+        .Some(v) => v
+        .None => HASH_NONE
+    }
+    let cur_slot = slot
+    while cur_slot != HASH_NONE {
+        let at = cur_slot.to_u64()
+        match c.strings.get_view(at) {
             .Some(existing) => {
                 if existing == s {
-                    return i.to_u32()
+                    return cur_slot
                 }
             }
             .None => {}
         }
-        i += 1
+        cur = (cur + 1) & mask
+        cur_slot = match c.strings_index.get_cloned(cur) {
+            .Some(v) => v
+            .None => HASH_NONE
+        }
     }
     let idx = c.strings.len().to_u32()
     c.strings.push(s.clone())
+    {
+        let iv = std.Vec.view_of_mut(mut c.strings_index)
+        iv[cur] = idx
+    }
     idx
 }
 
@@ -262,21 +334,89 @@ priv fn const_equal(a: Value, b: Value) -> bool {
 }
 
 @inline(never)
-priv fn Compiler.intern_const(mut c: Compiler, v: Value) -> u32 {
+@overflow(wrap)
+priv fn const_hash(v: Value) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let x: u64 = match v {
+        .Unit => 0u64
+        .Null => 1u64
+        .Bool { value } => if value { 2u64 } else { 3u64 }
+        .Int { value } => value.cast_unsigned()
+        .Float { value } => std.f64.to_bits(value)
+        .Str { idx } => idx.to_u64() * 3u64 + 4u64
+        _ => 8u64
+    }
+    let z = (h ^ x) * 0x100000001b3u64
+    z ^ (z >> 32)
+}
+
+@inline(never)
+priv fn Compiler.grow_const_index(mut c: Compiler) {
+    let old_len = c.const_index.len()
+    let new_len = old_len * 2
+    let table: Vec<u32> = Vec.filled(new_len, HASH_NONE)
+    let mask = new_len - 1
     let i: u64 = 0
     while i < c.const_pool.len() {
-        match c.const_pool.get_cloned(i) {
+        let v = match c.const_pool.get_cloned(i) {
+            .Some(v) => v
+            .None => Value.Unit
+        }
+        let h = const_hash(v)
+        let cur = h & mask
+        let cur_slot = match table.get_cloned(cur) {
+            .Some(v) => v
+            .None => HASH_NONE
+        }
+        while cur_slot != HASH_NONE {
+            cur = (cur + 1) & mask
+            cur_slot = match table.get_cloned(cur) {
+                .Some(v) => v
+                .None => HASH_NONE
+            }
+        }
+        {
+            let tv = std.Vec.view_of_mut(mut table)
+            tv[cur] = i.to_u32()
+        }
+        i += 1
+    }
+    c.const_index = std.mem.take(mut table)
+}
+
+@inline(never)
+priv fn Compiler.intern_const(mut c: Compiler, v: Value) -> u32 {
+    if (c.const_pool.len() + 1) * 2 > c.const_index.len() {
+        c.grow_const_index()
+    }
+    let mask = c.const_index.len() - 1
+    let h = const_hash(v)
+    let cur = h & mask
+    let cur_slot = match c.const_index.get_cloned(cur) {
+        .Some(slot_val) => slot_val
+        .None => HASH_NONE
+    }
+    while cur_slot != HASH_NONE {
+        match c.const_pool.get_cloned(cur_slot.to_u64()) {
             .Some(existing) => {
                 if const_equal(existing, v) {
-                    return i.to_u32()
+                    return cur_slot
                 }
             }
             .None => {}
         }
-        i += 1
+        cur = (cur + 1) & mask
+        cur_slot = match c.const_index.get_cloned(cur) {
+            .Some(slot_val) => slot_val
+            .None => HASH_NONE
+        }
     }
     let idx = c.const_pool.len().to_u32()
     c.const_pool.push(v)
+    {
+        let iv = std.Vec.view_of_mut(mut c.const_index)
+        iv[cur] = idx
+    }
     idx
 }
 
@@ -1169,8 +1309,7 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
                     expr.span,
                 ))
             }
-            let count = len.to_u16()
-            let arg_base = c.alloc_regs(count)?
+            let elem_regs: Vec<u16> = Vec.with_capacity(len.to_u64())
             let i: u64 = 0
             while i < len.to_u64() {
                 let item_idx = match ast.list_items.get_cloned(start.to_u64() + i) {
@@ -1185,14 +1324,18 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
                     }
                 }
                 let r = compile_expr(mut c, ast, item_idx)?
-                c.emit_abc(.Move, arg_base + i.to_u16(), r, 0)
+                elem_regs.push(r)
                 i += 1
             }
             let arr_reg = c.alloc_reg()?
             c.emit_a(.ArrNew, arr_reg)
             let j: u64 = 0
             while j < len.to_u64() {
-                c.emit_abc(.ArrPush, arr_reg, arg_base + j.to_u16(), 0)
+                let elem_reg = match elem_regs.get_cloned(j) {
+                    .Some(r) => r
+                    .None => 0
+                }
+                c.emit_abc(.ArrPush, arr_reg, elem_reg, 0)
                 j += 1
             }
             .Ok(arr_reg)
@@ -1585,6 +1728,7 @@ priv fn compile_for_each_effect(
     c.emit_abc(.ArrAlloc, jobs_reg, len_reg, 0)
     let idx_reg = c.load_const(Value.Int { value: 0 })?
     let one_reg = c.load_const(Value.Int { value: 1 })?
+    let fn_reg = c.load_const(Value.Int { value: fn_id.to_i64() })?
     let loop_start = c.code.len().to_u32()
     let cond_reg = c.alloc_reg()?
     c.emit_abc(.Lt, cond_reg, idx_reg, len_reg)
@@ -1593,7 +1737,6 @@ priv fn compile_for_each_effect(
     c.emit_abc(.ArrGet, item_reg, array_reg, idx_reg)
     let job_reg = c.alloc_reg()?
     c.emit_a(.ArrNew, job_reg)
-    let fn_reg = c.load_const(Value.Int { value: fn_id.to_i64() })?
     c.emit_abc(.ArrPush, job_reg, fn_reg, 0)
     c.emit_abc(.ArrPush, job_reg, item_reg, 0)
     c.emit_abc(.ArrPush, job_reg, idx_reg, 0)
@@ -1603,16 +1746,7 @@ priv fn compile_for_each_effect(
     c.emit_jmp(loop_start)
     let end_pc = c.code.len().to_u32()
     c.patch_imm(end_jump, end_pc)
-    let conc_reg: u16 = if e.has_concurrency {
-        compile_expr(mut c, ast, e.concurrency_expr)?
-    } else {
-        c.load_const(Value.Int { value: 0 })?
-    }
-    let fibers_reg = c.alloc_reg()?
-    c.emit_abc(.ForkAll, fibers_reg, jobs_reg, conc_reg)
-    let result = c.alloc_reg()?
-    c.emit_abc(.AwaitAll, result, fibers_reg, 0)
-    .Ok(result)
+    compile_jobs_await(mut c, ast, e, jobs_reg)
 }
 
 @inline(never)
@@ -2253,16 +2387,15 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
         .ForOf { name_idx, mutable, iterable, body_start, body_len } => {
             let arr_reg = compile_expr(mut c, ast, iterable)?
             let idx_reg = c.load_const(Value.Int { value: 0 })?
+            let one_reg = c.load_const(Value.Int { value: 1 })?
             let len_reg = c.alloc_reg()?
             c.emit_abc_imm(.ArrLen, len_reg, arr_reg, 0, 1)
             let loop_start = c.code.len().to_u32()
             let cond_reg = c.alloc_reg()?
             c.emit_abc(.Lt, cond_reg, idx_reg, len_reg)
             let end_jump = c.emit_jmp_if_false(cond_reg)
-            let elem_reg = c.alloc_reg()?
-            c.emit_abc(.ArrGet, elem_reg, arr_reg, idx_reg)
             let var_reg = c.alloc_reg()?
-            c.emit_abc(.Move, var_reg, elem_reg, 0)
+            c.emit_abc(.ArrGet, var_reg, arr_reg, idx_reg)
             let before_mark = c.locals.len()
             c.push_binding(name_idx, var_reg, mutable)
             let mark = LoopMark {
@@ -2272,7 +2405,6 @@ priv fn compile_stmt(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result<(), D
             c.loop_marks.push(mark)
             compile_block(mut c, ast, body_start, body_len)?
             let cont_pc = c.code.len().to_u32()
-            let one_reg = c.load_const(Value.Int { value: 1 })?
             c.emit_abc(.Add, idx_reg, idx_reg, one_reg)
             c.emit_jmp(loop_start)
             let end_pc = c.code.len().to_u32()
@@ -2372,15 +2504,11 @@ priv fn compile_lifted_body(
             ))
         }
     }
-    let p1 = c.alloc_reg()?
-    c.emit_abc(.Move, p1, 0, 0)
     if cb.param_count >= 1 {
-        c.push_binding(cb.param_name_idx, p1, false)
+        c.push_binding(cb.param_name_idx, 0, false)
     }
     if !task.is_ref_update && cb.param_count >= 2 {
-        let p2 = c.alloc_reg()?
-        c.emit_abc(.Move, p2, 1, 0)
-        c.push_binding(cb.param_name2_idx, p2, false)
+        c.push_binding(cb.param_name2_idx, 1, false)
     }
     // Ref.update carries its hidden env in parameter 1; array callbacks and
     // Effect.forEach carry it in parameter 2. The env is read-only in the body,
@@ -2808,7 +2936,9 @@ priv fn peephole_program(move p: Program) -> Program {
 pub fn compile_m1(ast: ProgramAst) -> Result<Program, Diagnostic> {
     let c = Compiler {
         const_pool: Vec.new()
+        const_index: Vec.filled(HASH_INIT_CAP, HASH_NONE)
         strings: Vec.new()
+        strings_index: Vec.filled(HASH_INIT_CAP, HASH_NONE)
         code: Vec.new()
         locals: Vec.new()
         next_reg: 0
