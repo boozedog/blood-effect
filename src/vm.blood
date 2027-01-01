@@ -683,6 +683,8 @@ priv fn inst_mentions_reg(inst: Inst, reg: u16) -> bool {
         .AwaitAll | .ArrAlloc | .ArrLen | .StrLen | .StrTrim | .RefNew | .RefGet | .RefSet | .FiberFork | .FiberJoin | .ScheduleRecurs | .ScheduleSpaced | .SchemaDecode => a || b
         .ArrPush => a || b
         .ArrSlice => a || ref_env_range_has(inst.b, inst.c, reg)
+        .MoveLdConst | .LdConstMove | .ArrPush2 => a || b || c
+        .MoveMove => a || b || c || inst.imm.to_u64() == reg.to_u64()
     }
 }
 
@@ -768,7 +770,8 @@ priv fn ref_env_mark_mention(
             let pv = std.Vec.view_of_mut(mut s.a_pc)
             pv[idx] = pc
         }
-    } else if inst.op == .ArrPush && inst.a == reg && inst.b != reg {
+    } else if (inst.op == .ArrPush && inst.a == reg && inst.b != reg)
+        || (inst.op == .ArrPush2 && inst.a == reg && inst.b != reg && inst.c != reg) {
         let has = {
             let pany = std.Vec.view_of(s.p_any)
             pany[idx] != 0u8
@@ -869,6 +872,19 @@ priv fn ref_env_mark_inst(mut s: RefEnvSummary, pc: u64, inst: Inst) {
         .ArrSlice => {
             ref_env_mark_slot(mut s, pc, inst, inst.a)
             ref_env_mark_range_other(mut s, inst.b, inst.c)
+        }
+        .MoveLdConst | .LdConstMove | .ArrPush2 => {
+            ref_env_mark_slot(mut s, pc, inst, inst.a)
+            ref_env_mark_slot(mut s, pc, inst, inst.b)
+            ref_env_mark_slot(mut s, pc, inst, inst.c)
+        }
+        .MoveMove => {
+            ref_env_mark_slot(mut s, pc, inst, inst.a)
+            ref_env_mark_slot(mut s, pc, inst, inst.b)
+            ref_env_mark_slot(mut s, pc, inst, inst.c)
+            if inst.imm <= std.u16.MAX.to_u32() {
+                ref_env_mark_slot(mut s, pc, inst, inst.imm.to_u16())
+            }
         }
     }
 }
@@ -5036,6 +5052,48 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 write_reg(mut vm, base, inst.a, v)
                 continue(pc + 1)
             }
+            .MoveLdConst => {
+                let v = read_reg(vm, base, inst.b)
+                write_reg(mut vm, base, inst.a, v)
+                if vm.fuel_remaining == 0 {
+                    vm.pc = pc
+                    return limit_status(mut vm, .Fuel)
+                }
+                vm.fuel_remaining -= 1
+                let v2 = match vm.program.const_pool.get_cloned(inst.imm.to_u64()) {
+                    .Some(c) => c
+                    .None => Value.Unit
+                }
+                write_reg(mut vm, base, inst.c, v2)
+                continue(pc + 1)
+            }
+            .LdConstMove => {
+                let v = match vm.program.const_pool.get_cloned(inst.imm.to_u64()) {
+                    .Some(c) => c
+                    .None => Value.Unit
+                }
+                write_reg(mut vm, base, inst.a, v)
+                if vm.fuel_remaining == 0 {
+                    vm.pc = pc
+                    return limit_status(mut vm, .Fuel)
+                }
+                vm.fuel_remaining -= 1
+                let v2 = read_reg(vm, base, inst.c)
+                write_reg(mut vm, base, inst.b, v2)
+                continue(pc + 1)
+            }
+            .MoveMove => {
+                let v = read_reg(vm, base, inst.b)
+                write_reg(mut vm, base, inst.a, v)
+                if vm.fuel_remaining == 0 {
+                    vm.pc = pc
+                    return limit_status(mut vm, .Fuel)
+                }
+                vm.fuel_remaining -= 1
+                let v2 = read_reg(vm, base, inst.imm.to_u16())
+                write_reg(mut vm, base, inst.c, v2)
+                continue(pc + 1)
+            }
             .Add | .Sub | .Mul | .Div | .Mod | .StrConcat | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
                 let lhs = read_reg(vm, base, inst.b)
                 let rhs = read_reg(vm, base, inst.c)
@@ -6086,6 +6144,39 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                 }
                 match vm.array_append_checked(idx, value) {
+                    .Ok(_) => continue(pc + 1)
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+            }
+            .ArrPush2 => {
+                let arr_v = read_reg(vm, base, inst.a)
+                let value1 = read_reg(vm, base, inst.b)
+                let idx = match arr_v {
+                    .Array { idx } => idx
+                    _ => {
+                        match route_message_outcome(mut vm, "TypeError: array push requires an array", pc) {
+                            .Continue { target } => continue(target),
+                            .Stop { status } => return status,
+                        }
+                    }
+                }
+                match vm.array_append_checked(idx, value1) {
+                    .Ok(_) => {}
+                    .Err(kind) => {
+                        vm.pc = pc
+                        return limit_status(mut vm, kind)
+                    }
+                }
+                if vm.fuel_remaining == 0 {
+                    vm.pc = pc
+                    return limit_status(mut vm, .Fuel)
+                }
+                vm.fuel_remaining -= 1
+                let value2 = read_reg(vm, base, inst.c)
+                match vm.array_append_checked(idx, value2) {
                     .Ok(_) => continue(pc + 1)
                     .Err(kind) => {
                         vm.pc = pc
