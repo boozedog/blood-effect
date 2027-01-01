@@ -576,6 +576,12 @@ priv fn scan_expr_refs(
             scan_expr_refs(ast, base, mut used, mut declared, depth + 1)?
             scan_expr_refs(ast, sep, mut used, mut declared, depth + 1)?
         }
+        .ObjectKeys { base } => {
+            scan_expr_refs(ast, base, mut used, mut declared, depth + 1)?
+        }
+        .ObjectEntries { base } => {
+            scan_expr_refs(ast, base, mut used, mut declared, depth + 1)?
+        }
         .ScheduleRecurs { times } => {
             scan_expr_refs(ast, times, mut used, mut declared, depth + 1)?
         }
@@ -1255,6 +1261,18 @@ priv fn compile_expr_inner(mut c: Compiler, ast: ProgramAst, idx: u32) -> Result
             let sep_reg = compile_expr(mut c, ast, sep)?
             let dst = c.alloc_reg()?
             let _ = c.emit(Inst { op: .StrSplit, a: dst, b: base_reg, c: sep_reg, imm: 0 })
+            .Ok(dst)
+        }
+        .ObjectKeys { base } => {
+            let base_reg = compile_expr(mut c, ast, base)?
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .ObjKeys, a: dst, b: base_reg, c: 0, imm: 0 })
+            .Ok(dst)
+        }
+        .ObjectEntries { base } => {
+            let base_reg = compile_expr(mut c, ast, base)?
+            let dst = c.alloc_reg()?
+            let _ = c.emit(Inst { op: .ObjEntries, a: dst, b: base_reg, c: 0, imm: 0 })
             .Ok(dst)
         }
         .ScheduleRecurs { times } => {

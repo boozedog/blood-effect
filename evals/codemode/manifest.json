@@ -664,7 +664,7 @@
     {
       "name": "near_miss_object_entries",
       "category": "near-miss",
-      "description": "Object.entries over a tool-returned object.",
+      "description": "Object.entries over a tool-returned object, now accepted natively.",
       "path": "evals/codemode/tasks/near_miss_object_entries.ts",
       "registry": {
         "services": [],
@@ -687,19 +687,10 @@
         }
       },
       "expect": {
-        "compile": "reject",
-        "diagnostic": {
-          "code": "E_UNSUPPORTED_API",
-          "message": "unsupported: Object"
-        }
-      },
-      "repair": {
-        "path": "evals/codemode/repairs/near_miss_object_entries.ts",
-        "expect": {
-          "status": "done",
-          "value": 6,
-          "logs": []
-        }
+        "compile": "accept",
+        "status": "done",
+        "value": 6,
+        "logs": []
       }
     },
     {

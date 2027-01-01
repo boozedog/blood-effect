@@ -295,6 +295,8 @@ Operand notation below: `a=dst, b=src1, c=src2/aux, imm=immediate`.
 | `OBJ_GET` | `a=dst, b=obj, c=key` | Value or `Unit` if absent; non-object fails `TypeError`. |
 | `OBJ_SET` | `a=obj, b=key, c=value` | Set/update key. |
 | `OBJ_HAS` | `a=dst, b=obj, c=key` | Bool own-property check. |
+| `OBJ_KEYS` | `a=dst, b=value` | `Object.keys(value)`: new array of key strings in insertion order. |
+| `OBJ_ENTRIES` | `a=dst, b=value` | `Object.entries(value)`: new array of `[key, value]` arrays in insertion order. |
 | `STR_LEN` | `a=dst, b=str` | Unicode scalar count. |
 | `STR_INCLUDES` | `a=dst, b=str, c=needle` | Substring test (Unicode scalar semantics). |
 | `STR_TRIM` | `a=dst, b=str` | Trim Unicode whitespace. |
@@ -677,7 +679,8 @@ of truth shared by parser validation and opcode emission.
 | `yield* toolName(args)` | M1 | `args` is one expression (object expected); suspends for `NeedTools`. |
 | `for (const x of iterable) { ... }`, `break`, `continue` | M2 | `for..of` only; lowers to index/length loop; iterable is an Array. |
 | array literals `[...]`, object literals `{ key: value }` | M2 | Literal keys (identifier/string) only; built with `ARR_*`/`OBJ_*`. |
-| field read `obj.x`, index read `arr[i]` | M2 | `OBJ_GET`/`ARR_GET`; missing/out-of-range → `Unit`. Assignment to fields/indices is rejected. |
+| field read `obj.x`, index read `arr[i]`, computed read `obj[str]` | M2 | `OBJ_GET`/`ARR_GET`; missing/out-of-range → `Unit` (`undefined`). Computed object reads accept dynamic string-key locals, while literal computed `__proto__`/`constructor`/`prototype` keys are rejected. Assignment to fields/indices is rejected. |
+| `Object.keys(obj)`, `Object.entries(obj)` | M2 | `OBJ_KEYS`/`OBJ_ENTRIES`; pure and deterministic insertion order. Objects preserve creation order (literals, tool responses, `Schema.decode` struct fields); arrays and strings enumerate scalar index keys; other primitives yield `[]`; `null`/`undefined` and opaque `Ref`/`Fiber` handles fail with catchable `TypeError` (consistent with `eval_obj_get`/`eval_obj_has`). Other `Object.*` helpers remain rejected. |
 | Array methods: `.length`, `.map(fn)`, `.filter(fn)`, `.find(fn)`, `.slice(start, end?)` | M2 | `ARR_LEN`/`ARR_*`; callbacks lifted with trailing env. |
 | String methods: `.length`, `.includes(s)`, `.trim()`, `.split(sep)` | M2 | Unicode scalar semantics; `STR_*`. |
 | arrow functions as direct callback arguments | M2 | `(x) => expr` / `(x, i) => { ... }`; 1–2 user params; captured by value; no escaping closures. |
@@ -705,16 +708,19 @@ All are compile-time rejections (`E_UNSUPPORTED_SYNTAX` or
   ternary, regex literals, bitwise operators, `++`/`--`, compound assignments.
 - Dynamic or metaprogramming escape: `eval`, `Function`, `require`,
   dynamic `import()`, `import * as`, default/namespace imports, string
-  `import`, `Reflect`, `Proxy`, `Object.*`, `globalThis`, `window`, `process`,
-  `global`, `setTimeout`, `setInterval`, `fetch`, `Date`, `Math`, `JSON`,
-  `console` (un-imported global), prototype access (`__proto__`,
+  `import`, `Reflect`, `Proxy`, `Object.*` other than `Object.keys` and
+  `Object.entries` (for example `Object.assign`, `Object.values`,
+  `Object.fromEntries`, `Object.defineProperty`), `globalThis`, `window`,
+  `process`, `global`, `setTimeout`, `setInterval`, `fetch`, `Date`, `Math`,
+  `JSON`, `console` (un-imported global), prototype access (`__proto__`,
   `constructor`, `prototype`, including string/template-literal computed index
   keys such as `o["__proto__"]`), mutation via property/index assignment.
 - Unlisted or mutating methods: every method not in §7.1 (including `push`,
   `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `join`, `forEach`,
   `reduce`, `flat`, `concat`, `charAt`, `substring`, `replace`, `match`,
-  `startsWith`, `endsWith`, `toUpperCase`, `toLowerCase`, `Object.keys`,
-  `Array.isArray`, and all prototype methods).
+  `startsWith`, `endsWith`, `toUpperCase`, `toLowerCase`, `Array.isArray`,
+  and all prototype methods). `reduce` hints `for..of`; `startsWith` hints
+  `includes`/`split`; other methods report the allowed-method list.
 - Unlisted Effect APIs: any `Effect.*`, `Console.*`, `Clock.*`, `Ref.*`,
   `Fiber.*`, `Schedule.*`, `Schema.*` not listed for the active milestone
   (for example `Effect.sync`, `Effect.try`, `Effect.fork`, `Effect.sleep` in
@@ -756,7 +762,9 @@ All are compile-time rejections (`E_UNSUPPORTED_SYNTAX` or
 - `hint`: optional actionable alternative, e.g. `"use for..of or
   Effect.forEach"`, `"allowed array methods: length, map, filter, find,
   slice"`, `"use Effect.catchAll or Effect.orElse"`, `"use Effect.gen and
-  yield*"`, `"registered tools: search, fetch"`.
+  yield*"`, `"registered tools: search, fetch"`. Method-specific hints include
+  `reduce` → `"use for..of to accumulate state"` and `startsWith` →
+  `"use includes(...) or split(...)"`.
 - `span`: required; `start_line`/`start_col`/`end_line`/`end_col` are 1-based
   (columns count Unicode scalar values, end exclusive); `byte_start`/
   `byte_end` are 0-based UTF-8 byte offsets into the original source (end
@@ -819,6 +827,16 @@ differences are intentional and documented.
 - The virtual clock starts at `0`; upstream `Clock.currentTimeMillis` reports
   wall-clock Unix epoch milliseconds.
 - `.length` counts Unicode scalar values; JavaScript counts UTF-16 code units.
+- `Object.keys`/`Object.entries` on objects, arrays, and non-string primitives
+  match JavaScript ordering and values, except that objects preserve pure
+  insertion order: array-index string keys are not reordered into ascending
+  numeric order, so `{"2": "a", "1": "b"}` yields `["2", "1"]` here rather
+  than JavaScript's `["1", "2"]`. On primitive strings, index keys and
+  character entries use Unicode scalar indices (consistent with `.length`)
+  rather than JavaScript UTF-16 code units. Computed `obj[str]` reads with
+  dynamic keys return `Unit`/`undefined` for missing keys like JavaScript;
+  literal computed `__proto__`/`constructor`/`prototype` keys remain
+  compile-time rejections per §7.2.
 - Float `ToString` uses shortest scientific notation past 16 digits
   (`9.223372036854776e18` vs JavaScript `9223372036854776000`).
 - `Effect.retry`/`Effect.repeat` validate schedules eagerly, including before

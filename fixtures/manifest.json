@@ -882,6 +882,125 @@
         "logs": []
       },
       "diff_note": "blood-effect Schema.Int accepts the full signed i64 range; upstream Effect 4.2 decodes JSON via JavaScript Number and rejects integers beyond Number.MAX_SAFE_INTEGER (the differential shim catches the resulting SchemaError defect as a runtime error)."
+    },
+    {
+      "name": "object_computed_reads",
+      "path": "fixtures/effect4/object_computed_reads.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": {
+          "literal": "two",
+          "dynamic": 1,
+          "dynamicStr": "two",
+          "nullField": true,
+          "missingIsUndefined": true,
+          "missingIsNull": false,
+          "nestedRead": 7
+        },
+        "logs": []
+      },
+      "note": "Computed obj[key] reads with dynamic string keys return undefined for missing keys; computed __proto__/constructor/prototype literal keys remain compile-time rejections (see proto_computed_index and proto_computed_template)."
+    },
+    {
+      "name": "object_keys_entries",
+      "path": "fixtures/effect4/object_keys_entries.ts",
+      "registry": {
+        "services": [],
+        "tools": [
+          "fetchCounts"
+        ]
+      },
+      "handlers": {
+        "fetchCounts": {
+          "kind": "map",
+          "cases": {
+            "monday": {
+              "ok": true,
+              "value": {
+                "warnings": 1,
+                "alerts": 2,
+                "errors": 3
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "status": "done",
+        "value": {
+          "literalKeys": [
+            "beta",
+            "alpha",
+            "k-1"
+          ],
+          "literalEntries": [
+            ["beta", 2],
+            ["alpha", 1],
+            ["k-1", 0]
+          ],
+          "countKeys": [
+            "warnings",
+            "alerts",
+            "errors"
+          ],
+          "countEntries": [
+            ["warnings", 1],
+            ["alerts", 2],
+            ["errors", 3]
+          ],
+          "total": 6,
+          "decodedKeys": [
+            "a",
+            "b",
+            "c"
+          ],
+          "decodedEntries": [
+            ["a", "1"],
+            ["b", "2"],
+            ["c", "3"]
+          ]
+        },
+        "logs": []
+      },
+      "note": "Insertion order is preserved for object literals, tool responses (JSON field order), and Schema.decode output (schema field order, matching Effect 4.2)."
+    },
+    {
+      "name": "object_keys_entries_primitives",
+      "path": "fixtures/effect4/object_keys_entries_primitives.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "handlers": {},
+      "expect": {
+        "status": "done",
+        "value": {
+          "numKeys": [],
+          "boolKeys": [],
+          "strKeys": [
+            "0",
+            "1"
+          ],
+          "strEntries": [
+            ["0", "a"],
+            ["1", "b"]
+          ],
+          "arrKeys": [
+            "0",
+            "1"
+          ],
+          "arrEntries": [
+            ["0", 7],
+            ["1", 8]
+          ]
+        },
+        "logs": []
+      }
     }
   ],
   "rejects": [
@@ -1143,6 +1262,32 @@
         "status": "rejected",
         "code": "E_UNSUPPORTED_API",
         "message": "unsupported: prototype"
+      }
+    },
+    {
+      "name": "object_values",
+      "path": "fixtures/reject/object_values.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_API",
+        "message": "unsupported: Object"
+      }
+    },
+    {
+      "name": "object_assign",
+      "path": "fixtures/reject/object_assign.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_API",
+        "message": "unsupported: Object"
       }
     }
   ]
