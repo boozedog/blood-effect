@@ -2466,7 +2466,7 @@ priv fn env_reuse_flag_probe(site_op: Op, cb_escapes: bool) -> u8 {
     let vm = Vm.new(prog)
     match vm.ref_env_reuse.get_cloned(3u64) {
         .Some(v) => v
-        .None => 9u8
+        .None => 0u8
     }
 }
 
@@ -10175,6 +10175,126 @@ Effect.all([Effect.succeed(1), Effect.succeed(2)])"#
                 _ => assert false
             }
             assert vm_tight.memory_bytes <= tight.max_memory_bytes
+        }
+        .Err(_) => assert false
+    }
+}
+
+priv fn verify_probe_program(move code: Vec<Inst>, max_handler_depth: u16) -> Program {
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta {
+        entry_pc: 0
+        reg_count: 4
+        param_count: 0
+        max_handler_depth
+    })
+    Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+}
+
+priv fn missing_handler_budget_program() -> Program {
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    verify_probe_program(move code, 0)
+}
+
+test "Vm.new verifies crafted bytecode while new_verified trusts verified programs" {
+    let vm = Vm.new(missing_handler_budget_program())
+    assert !vm.program_verified
+    match vm.step(Limits.default_limits()) {
+        .Rejected { error, .. } => assert error.code == DiagCode.InvalidProgram
+        _ => assert false
+    }
+    let vm2 = Vm.new_verified(missing_handler_budget_program())
+    assert vm2.program_verified
+    match vm2.step(Limits.default_limits()) {
+        .Done { value: .Unit, .. } => {}
+        _ => assert false
+    }
+}
+
+test "verify_program skips handler depth pass without handler ops" {
+    let no_handler: Vec<Inst> = Vec.new()
+    no_handler.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    match verify_program(verify_probe_program(move no_handler, 0)) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let valid_handler: Vec<Inst> = Vec.new()
+    valid_handler.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 2 })
+    valid_handler.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+    valid_handler.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    match verify_program(verify_probe_program(move valid_handler, 1)) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let underflow: Vec<Inst> = Vec.new()
+    underflow.push(Inst { op: .PopHandler, a: 0, b: 0, c: 0, imm: 0 })
+    underflow.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    match verify_program(verify_probe_program(move underflow, 1)) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+
+    let nested_ret: Vec<Inst> = Vec.new()
+    nested_ret.push(Inst { op: .PushHandler, a: 0, b: 0, c: 0, imm: 2 })
+    nested_ret.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    nested_ret.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    match verify_program(verify_probe_program(move nested_ret, 1)) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+}
+
+test "ref_env_reuse fast path returns empty when no reuse site exists" {
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let vm = Vm.new(verify_probe_program(move code, 0))
+    assert vm.ref_env_reuse.len() == 0
+}
+
+test "min_runnable preserves lowest-index-first fiber schedule" {
+    let src = r#"import { Effect, Fiber, Console } from "effect"
+Effect.gen(function* () {
+    const a = yield* Fiber.fork(Effect.gen(function* () {
+        yield* Console.log("a1")
+        yield* Effect.sleep(5)
+        yield* Console.log("a2")
+    }))
+    const b = yield* Fiber.fork(Effect.gen(function* () {
+        yield* Console.log("b1")
+        yield* Effect.sleep(5)
+        yield* Console.log("b2")
+    }))
+    yield* Effect.sleep(5)
+    yield* Fiber.join(a)
+    yield* Fiber.join(b)
+    yield* Console.log("root")
+})"#
+    match compile_m1_source(src, ["Console.log"], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { logs, .. } => {
+                    assert logs.len() == 5
+                    assert logs[0] == "a1"
+                    assert logs[1] == "b1"
+                    assert logs[2] == "a2"
+                    assert logs[3] == "b2"
+                    assert logs[4] == "root"
+                }
+                _ => assert false
+            }
         }
         .Err(_) => assert false
     }

@@ -1517,7 +1517,7 @@ priv fn execute_compile(mut out: std.bytes.Bytes, move req: CompileRequest) {
             return
         }
     }
-    let vm = Vm.new(program)
+    let vm = Vm.new_verified(move program)
     match std.hot.try_box_new<Vm>(move vm) {
         .Ok(handle) => {
             out.push_str("{\"v\":1,\"ok\":true,\"handle\":")
