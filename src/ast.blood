@@ -275,7 +275,24 @@ pub struct ProgramAst {
 pub enum TokenKind {
     Eof
     Ident
-    Keyword
+    Import
+    From
+    Export
+    Default
+    Const
+    Let
+    Return
+    If
+    Else
+    Function
+    Yield
+    For
+    Break
+    Continue
+    True
+    False
+    Null
+    Undefined
     RejectedKeyword
     Int
     Float
