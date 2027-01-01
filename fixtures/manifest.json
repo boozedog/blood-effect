@@ -1118,6 +1118,32 @@
         "code": "E_SYNTAX",
         "message": "Schema.decodeUnknownSync input must be JSON.parse(jsonString)"
       }
+    },
+    {
+      "name": "proto_computed_index",
+      "path": "fixtures/reject/proto_computed_index.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_API",
+        "message": "unsupported: __proto__"
+      }
+    },
+    {
+      "name": "proto_computed_template",
+      "path": "fixtures/reject/proto_computed_template.ts",
+      "registry": {
+        "services": [],
+        "tools": []
+      },
+      "expect": {
+        "status": "rejected",
+        "code": "E_UNSUPPORTED_API",
+        "message": "unsupported: prototype"
+      }
     }
   ]
 }

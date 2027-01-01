@@ -19,6 +19,27 @@ priv fn no_text() -> u32 {
     std.u32.MAX
 }
 
+priv fn max_lex_tokens() -> u64 {
+    100_000
+}
+
+priv fn max_lex_template_depth() -> u64 {
+    64
+}
+
+priv fn max_lex_source_bytes() -> u64 {
+    524_288
+}
+
+priv fn token_limit_diag(st: LexState) -> Diagnostic {
+    diag(
+        .Syntax,
+        "token count exceeds limit",
+        "simplify the program; at most 100000 tokens are allowed",
+        current_span(st, st.line, st.col, st.pos),
+    )
+}
+
 priv fn byte_at(source: str, pos: u64) -> u8 {
     if pos < source.len() {
         source.byte(pos)
@@ -397,6 +418,15 @@ priv fn scan_template_start(source: str, mut st: LexState) -> Result<Token, Diag
             return .Ok(Token { kind: .TemplateFull, span, text: idx })
         }
         if b == '$' && byte_at(source, st.pos + 1) == '{' {
+            if st.template_depths.len() >= max_lex_template_depth() {
+                let span = current_span(st, start_line, start_col, start_byte)
+                return .Err(diag(
+                    .Syntax,
+                    "template nesting depth exceeds limit",
+                    "simplify deeply nested template literals; at most 64 levels are allowed",
+                    span,
+                ))
+            }
             bump_ascii(mut st)
             bump_ascii(mut st)
             st.template_depths.push(0)
@@ -570,6 +600,14 @@ priv fn push_punct(
 }
 
 pub fn lex(source: str) -> Result<LexResult, Diagnostic> {
+    if source.len() > max_lex_source_bytes() {
+        return .Err(diag(
+            .Syntax,
+            "source exceeds 512 KiB byte limit",
+            "shorten the source input",
+            zero_span(),
+        ))
+    }
     let st = LexState {
         tokens: Vec.new()
         strings: Vec.new()
@@ -579,6 +617,9 @@ pub fn lex(source: str) -> Result<LexResult, Diagnostic> {
         template_depths: Vec.new()
     }
     loop {
+        if st.tokens.len() >= max_lex_tokens() {
+            return .Err(token_limit_diag(st))
+        }
         // Whitespace and comments.
         loop {
             if st.pos >= source.len() {
@@ -681,6 +722,9 @@ pub fn lex(source: str) -> Result<LexResult, Diagnostic> {
                 let d = st.template_depths.get(n - 1) ?? 0
                 if d == 0 {
                     push_punct(mut st, .TemplateExprEnd, start_line, start_col, start_byte, 1)
+                    if st.tokens.len() >= max_lex_tokens() {
+                        return .Err(token_limit_diag(st))
+                    }
                     let tok = scan_template_cont(source, mut st)?
                     st.tokens.push(tok)
                 } else {
@@ -1057,5 +1101,61 @@ test "lexer handles nested template interpolation" {
             }
         }
         .Err(_) => assert false
+    }
+}
+
+test "lexer rejects source token and template depth ceilings" {
+    let src_chunk = std.text.with_capacity(256)
+    let ci: u64 = 0
+    while ci < 256 {
+        src_chunk.push("a")
+        ci += 1
+    }
+    let big_src = std.text.with_capacity(526_000)
+    while big_src.len() <= 524_288 {
+        big_src.push(src_chunk)
+    }
+    match lex(big_src) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("source exceeds 512 KiB")
+        }
+        .Ok(_) => assert false
+    }
+
+    let many = std.text.with_capacity(110_000)
+    let ti: u64 = 0
+    while ti < 50_001 {
+        many.push("1+")
+        ti += 1
+    }
+    match lex(many) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("token count exceeds limit")
+        }
+        .Ok(_) => assert false
+    }
+
+    let nested = std.text.with_capacity(512)
+    let di: u64 = 0
+    while di < 65 {
+        nested.push("`")
+        nested.push("$")
+        nested.push("{")
+        di += 1
+    }
+    nested.push("1")
+    di = 0
+    while di < 65 {
+        nested.push("}`")
+        di += 1
+    }
+    match lex(nested) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("template nesting depth exceeds limit")
+        }
+        .Ok(_) => assert false
     }
 }
