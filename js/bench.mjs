@@ -10,6 +10,9 @@
 //   EFFECT_NODE_MODULES=/tmp/blood-effect-m4/node_modules \
 //   node js/bench.mjs
 //
+// Usage:
+//   node js/bench.mjs [--runs <n>]
+//
 // Every timed run is interleaved and warmup is discarded. Report median + p95.
 
 import { readFileSync, existsSync } from "node:fs";
@@ -27,6 +30,50 @@ const repoRoot = path.resolve(here, "..");
 const wasmPath = process.env.BLOOD_EFFECT_WASM ?? path.join(repoRoot, "target", "blood_effect.wasm");
 const opt3WasmPath = process.env.BLOOD_EFFECT_OPT3_WASM ?? "/tmp/blood-effect-m4/blood_effect_opt3.wasm";
 const effectBundlePath = process.env.EFFECT_BUNDLE ?? "/tmp/blood-effect-m4/effect-bundle.js";
+
+function fail(message) {
+  console.error(`bench: ${message}`);
+  process.exit(1);
+}
+
+function parseArgs(argv) {
+  const options = { runsOverride: null };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") {
+      console.log("Usage: node js/bench.mjs [--runs <n>]");
+      process.exit(0);
+    }
+    let name = arg;
+    let inlineValue = null;
+    const eq = arg.indexOf("=");
+    if (arg.startsWith("--") && eq !== -1) {
+      name = arg.slice(0, eq);
+      inlineValue = arg.slice(eq + 1);
+    }
+    if (name === "--runs") {
+      const raw = inlineValue !== null ? inlineValue : argv[++i];
+      if (raw === undefined) fail("missing value for --runs");
+      const value = Number(raw);
+      if (!Number.isInteger(value) || value < 1) {
+        fail(`invalid --runs value: ${JSON.stringify(raw)} (expected a positive integer)`);
+      }
+      options.runsOverride = value;
+    } else {
+      fail(`unknown argument: ${arg}`);
+    }
+  }
+  return options;
+}
+
+const { runsOverride } = parseArgs(process.argv.slice(2));
+
+function measureOptions(defaultRuns, defaultWarmup) {
+  if (runsOverride !== null) {
+    return { runs: runsOverride, warmup: runsOverride <= 3 ? 1 : Math.min(defaultWarmup, 2) };
+  }
+  return { runs: defaultRuns, warmup: defaultWarmup };
+}
 
 function resolveNodeModules() {
   const candidates = [];
@@ -136,19 +183,10 @@ async function compare(label, impls, options = {}) {
 
 async function bloodColdRun(bytes, source) {
   const client = await loadBloodEffect(bytes);
-  const compiled = client.compile(source, {});
-  if (compiled.ok === false) {
-    throw new Error(`blood compile failed: ${JSON.stringify(compiled.error)}`);
-  }
-  const status = client.step(compiled.handle);
-  client.drop(compiled.handle);
-  if (status.status !== "done") {
-    throw new Error(`blood run failed: ${JSON.stringify(status)}`);
-  }
-  return status.value;
+  return bloodWarmClientRun(client, source);
 }
 
-async function bloodWarmRun(client, source, options = {}) {
+async function bloodWarmClientRun(client, source, options = {}) {
   const status = await client.run(source, options);
   if (status.ok === false) {
     throw new Error(`blood compile failed: ${JSON.stringify(status.error)}`);
@@ -548,7 +586,7 @@ if (effectBundleSource !== null) {
     expect: 42,
   });
 }
-await compare("Cold-start compile + run Effect.succeed(42)", coldImpls, { warmup: 1, runs: 7 });
+await compare("Cold-start compile + run Effect.succeed(42)", coldImpls, measureOptions(7, 1));
 
 // ---------------------------------------------------------------------------
 // 2. Pure codemode snippet: gen + arithmetic + filter/map/slice over 200 items
@@ -560,14 +598,14 @@ try {
   const snippetImpls = [
     {
       name: "blood-effect (opt z)",
-      fn: () => bloodWarmRun(bloodWarm, snippetBloodSource),
+      fn: () => bloodWarmClientRun(bloodWarm, snippetBloodSource),
       expect: snippetExpect,
     },
   ];
   if (opt3Warm !== null) {
     snippetImpls.push({
       name: "blood-effect (opt 3)",
-      fn: () => bloodWarmRun(opt3Warm, snippetBloodSource),
+      fn: () => bloodWarmClientRun(opt3Warm, snippetBloodSource),
       expect: snippetExpect,
     });
   }
@@ -586,7 +624,7 @@ try {
       expect: snippetExpect,
     });
   }
-  await compare("Pure codemode snippet (200 items, filter/map/slice)", snippetImpls, { warmup: 3, runs: 21 });
+  await compare("Pure codemode snippet (200 items, filter/map/slice)", snippetImpls, measureOptions(21, 3));
 } finally {
   snippetPlainCtx.dispose();
   snippetEffectCtx?.dispose();
@@ -638,14 +676,14 @@ try {
   const fanoutImpls = [
     {
       name: "blood-effect (opt z)",
-      fn: () => bloodWarmRun(bloodWarm, fanoutBloodSource, fanoutHandlerOptions),
+      fn: () => bloodWarmClientRun(bloodWarm, fanoutBloodSource, fanoutHandlerOptions),
       expect: 136,
     },
   ];
   if (opt3Warm !== null) {
     fanoutImpls.push({
       name: "blood-effect (opt 3)",
-      fn: () => bloodWarmRun(opt3Warm, fanoutBloodSource, fanoutHandlerOptions),
+      fn: () => bloodWarmClientRun(opt3Warm, fanoutBloodSource, fanoutHandlerOptions),
       expect: 136,
     });
   }
@@ -663,7 +701,7 @@ try {
     },
     expect: 136,
   });
-  await compare("Concurrent host tool fanout (16 items, concurrency 4, 1ms async mock)", fanoutImpls, { warmup: 2, runs: 15 });
+  await compare("Concurrent host tool fanout (16 items, concurrency 4, 1ms async mock)", fanoutImpls, measureOptions(15, 2));
 } finally {
   fanoutPlainCtx.dispose();
 }
@@ -679,14 +717,14 @@ for (const n of [20, 50]) {
     const fiberImpls = [
       {
         name: "blood-effect (opt z)",
-        fn: () => bloodWarmRun(bloodWarm, fibersBloodSource(n)),
+        fn: () => bloodWarmClientRun(bloodWarm, fibersBloodSource(n)),
         expect: n,
       },
     ];
     if (opt3Warm !== null) {
       fiberImpls.push({
         name: "blood-effect (opt 3)",
-        fn: () => bloodWarmRun(opt3Warm, fibersBloodSource(n)),
+        fn: () => bloodWarmClientRun(opt3Warm, fibersBloodSource(n)),
         expect: n,
       });
     }
@@ -708,7 +746,7 @@ for (const n of [20, 50]) {
         expect: n,
       });
     }
-    await compare(`Fiber spawn/join + Ref.update (${n} fibers)`, fiberImpls, { warmup: 2, runs: n === 20 ? 15 : 11 });
+    await compare(`Fiber spawn/join + Ref.update (${n} fibers)`, fiberImpls, measureOptions(n === 20 ? 15 : 11, 2));
   } finally {
     fiberPlainCtx.dispose();
     fiberEffectCtx?.dispose();
@@ -747,14 +785,14 @@ try {
   const retryImpls = [
     {
       name: "blood-effect (opt z)",
-      fn: () => bloodWarmRun(bloodWarm, retryBloodSource),
+      fn: () => bloodWarmClientRun(bloodWarm, retryBloodSource),
       expect: [4, 4],
     },
   ];
   if (opt3Warm !== null) {
     retryImpls.push({
       name: "blood-effect (opt 3)",
-      fn: () => bloodWarmRun(opt3Warm, retryBloodSource),
+      fn: () => bloodWarmClientRun(opt3Warm, retryBloodSource),
       expect: [4, 4],
     });
   }
@@ -773,7 +811,7 @@ try {
       expect: [4, 4],
     });
   }
-  await compare("Schedule.recurs(3) + Effect.retry", retryImpls, { warmup: 3, runs: 21 });
+  await compare("Schedule.recurs(3) + Effect.retry", retryImpls, measureOptions(21, 3));
 } finally {
   retryPlainCtx.dispose();
   retryEffectCtx?.dispose();
@@ -789,14 +827,14 @@ try {
   const schemaImpls = [
     {
       name: "blood-effect (opt z)",
-      fn: () => bloodWarmRun(bloodWarm, schemaBloodSource),
+      fn: () => bloodWarmClientRun(bloodWarm, schemaBloodSource),
       expect: schemaExpect,
     },
   ];
   if (opt3Warm !== null) {
     schemaImpls.push({
       name: "blood-effect (opt 3)",
-      fn: () => bloodWarmRun(opt3Warm, schemaBloodSource),
+      fn: () => bloodWarmClientRun(opt3Warm, schemaBloodSource),
       expect: schemaExpect,
     });
   }
@@ -812,7 +850,7 @@ try {
       expect: schemaExpect,
     });
   }
-  await compare("Schema.Struct JSON decode", schemaImpls, { warmup: 3, runs: 21 });
+  await compare("Schema.Struct JSON decode", schemaImpls, measureOptions(21, 3));
 } finally {
   schemaPlainCtx.dispose();
   schemaEffectCtx?.dispose();
