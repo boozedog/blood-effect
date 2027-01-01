@@ -77,9 +77,9 @@ priv fn current_span(st: LexState, start_line: u64, start_col: u64, start_byte: 
     }
 }
 
-priv fn push_string(mut st: LexState, s: str) -> u32 {
+priv fn push_string(mut st: LexState, move s: str) -> u32 {
     let idx = st.strings.len().to_u32()
-    st.strings.push(s.clone())
+    st.strings.push(s)
     idx
 }
 
@@ -105,59 +105,218 @@ priv fn is_space(b: u8) -> bool {
     b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
 }
 
-priv fn is_supported_keyword(w: str) -> bool {
-    w == "import"
-        || w == "from"
-        || w == "export"
-        || w == "default"
-        || w == "const"
-        || w == "let"
-        || w == "return"
-        || w == "if"
-        || w == "else"
-        || w == "function"
-        || w == "yield"
-        || w == "for"
-        || w == "break"
-        || w == "continue"
-        || w == "true"
-        || w == "false"
-        || w == "null"
-        || w == "undefined"
-}
-
-priv fn is_rejected_keyword(w: str) -> bool {
-    w == "while"
-        || w == "do"
-        || w == "switch"
-        || w == "case"
-        || w == "try"
-        || w == "catch"
-        || w == "finally"
-        || w == "throw"
-        || w == "var"
-        || w == "class"
-        || w == "extends"
-        || w == "new"
-        || w == "async"
-        || w == "await"
-        || w == "this"
-        || w == "super"
-        || w == "typeof"
-        || w == "instanceof"
-        || w == "in"
-        || w == "delete"
-        || w == "with"
-        || w == "debugger"
-        || w == "void"
-        || w == "enum"
-        || w == "implements"
-        || w == "interface"
-        || w == "package"
-        || w == "private"
-        || w == "protected"
-        || w == "public"
-        || w == "static"
+priv fn classify_word(w: str) -> TokenKind {
+    let n = w.len()
+    let s: [u8] = w
+    if n == 2 {
+        if s[0] == 'i' {
+            if s[1] == 'f' {
+                return .If
+            }
+            if s[1] == 'n' {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 'd' && s[1] == 'o' {
+            return .RejectedKeyword
+        }
+        return .Ident
+    }
+    if n == 3 {
+        if s[0] == 'f' && s[1] == 'o' && s[2] == 'r' {
+            return .For
+        }
+        if s[0] == 'l' && s[1] == 'e' && s[2] == 't' {
+            return .Let
+        }
+        if (s[0] == 'n' && s[1] == 'e' && s[2] == 'w')
+            || (s[0] == 't' && s[1] == 'r' && s[2] == 'y')
+            || (s[0] == 'v' && s[1] == 'a' && s[2] == 'r')
+        {
+            return .RejectedKeyword
+        }
+        return .Ident
+    }
+    if n == 4 {
+        if s[0] == 'f' {
+            if s[1] == 'r' && s[2] == 'o' && s[3] == 'm' {
+                return .From
+            }
+        } else if s[0] == 'c' {
+            if s[1] == 'a' && s[2] == 's' && s[3] == 'e' {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 't' {
+            if s[1] == 'h' && s[2] == 'i' && s[3] == 's' {
+                return .RejectedKeyword
+            }
+            if s[1] == 'r' && s[2] == 'u' && s[3] == 'e' {
+                return .True
+            }
+        } else if s[0] == 'w' {
+            if s[1] == 'i' && s[2] == 't' && s[3] == 'h' {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 'v' {
+            if s[1] == 'o' && s[2] == 'i' && s[3] == 'd' {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 'e' {
+            if s[1] == 'n' && s[2] == 'u' && s[3] == 'm' {
+                return .RejectedKeyword
+            }
+            if s[1] == 'l' && s[2] == 's' && s[3] == 'e' {
+                return .Else
+            }
+        } else if s[0] == 'n' {
+            if s[1] == 'u' && s[2] == 'l' && s[3] == 'l' {
+                return .Null
+            }
+        }
+        return .Ident
+    }
+    if n == 5 {
+        if s[0] == 'w' {
+            if s[1] == 'h' && s[2] == 'i' && s[3] == 'l' && s[4] == 'e' {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 'c' {
+            if s[1] == 'a' && s[2] == 't' && s[3] == 'c' && s[4] == 'h' {
+                return .RejectedKeyword
+            }
+            if s[1] == 'l' && s[2] == 'a' && s[3] == 's' && s[4] == 's' {
+                return .RejectedKeyword
+            }
+            if s[1] == 'o' && s[2] == 'n' && s[3] == 's' && s[4] == 't' {
+                return .Const
+            }
+        } else if s[0] == 't' {
+            if s[1] == 'h' && s[2] == 'r' && s[3] == 'o' && s[4] == 'w' {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 'a' {
+            if (s[1] == 's' && s[2] == 'y' && s[3] == 'n' && s[4] == 'c')
+                || (s[1] == 'w' && s[2] == 'a' && s[3] == 'i' && s[4] == 't')
+            {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 's' {
+            if s[1] == 'u' && s[2] == 'p' && s[3] == 'e' && s[4] == 'r' {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 'y' {
+            if s[1] == 'i' && s[2] == 'e' && s[3] == 'l' && s[4] == 'd' {
+                return .Yield
+            }
+        } else if s[0] == 'f' {
+            if s[1] == 'a' && s[2] == 'l' && s[3] == 's' && s[4] == 'e' {
+                return .False
+            }
+        } else if s[0] == 'b' {
+            if s[1] == 'r' && s[2] == 'e' && s[3] == 'a' && s[4] == 'k' {
+                return .Break
+            }
+        }
+        return .Ident
+    }
+    if n == 6 {
+        if s[0] == 'i' {
+            if s[1] == 'm' && s[2] == 'p' && s[3] == 'o' && s[4] == 'r' && s[5] == 't' {
+                return .Import
+            }
+        } else if s[0] == 'e' {
+            if s[1] == 'x' && s[2] == 'p' && s[3] == 'o' && s[4] == 'r' && s[5] == 't' {
+                return .Export
+            }
+        } else if s[0] == 's' {
+            if (s[1] == 'w' && s[2] == 'i' && s[3] == 't' && s[4] == 'c' && s[5] == 'h')
+                || (s[1] == 't' && s[2] == 'a' && s[3] == 't' && s[4] == 'i' && s[5] == 'c')
+            {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 't' {
+            if s[1] == 'y' && s[2] == 'p' && s[3] == 'e' && s[4] == 'o' && s[5] == 'f' {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 'd' {
+            if s[1] == 'e' && s[2] == 'l' && s[3] == 'e' && s[4] == 't' && s[5] == 'e' {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 'r' {
+            if s[1] == 'e' && s[2] == 't' && s[3] == 'u' && s[4] == 'r' && s[5] == 'n' {
+                return .Return
+            }
+        } else if s[0] == 'p' {
+            if s[1] == 'u' && s[2] == 'b' && s[3] == 'l' && s[4] == 'i' && s[5] == 'c' {
+                return .RejectedKeyword
+            }
+        }
+        return .Ident
+    }
+    if n == 7 {
+        if s[0] == 'f' {
+            if s[1] == 'i' && s[2] == 'n' && s[3] == 'a' && s[4] == 'l' && s[5] == 'l' && s[6] == 'y' {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 'e' {
+            if s[1] == 'x' && s[2] == 't' && s[3] == 'e' && s[4] == 'n' && s[5] == 'd' && s[6] == 's' {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 'd' {
+            if s[1] == 'e' && s[2] == 'f' && s[3] == 'a' && s[4] == 'u' && s[5] == 'l' && s[6] == 't' {
+                return .Default
+            }
+        } else if s[0] == 'p' {
+            if (s[1] == 'a' && s[2] == 'c' && s[3] == 'k' && s[4] == 'a' && s[5] == 'g' && s[6] == 'e')
+                || (s[1] == 'r' && s[2] == 'i' && s[3] == 'v' && s[4] == 'a' && s[5] == 't' && s[6] == 'e')
+            {
+                return .RejectedKeyword
+            }
+        }
+        return .Ident
+    }
+    if n == 8 {
+        if s[0] == 'd' {
+            if s[1] == 'e' && s[2] == 'b' && s[3] == 'u' && s[4] == 'g' && s[5] == 'g' && s[6] == 'e' && s[7] == 'r' {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 'f' {
+            if s[1] == 'u' && s[2] == 'n' && s[3] == 'c' && s[4] == 't' && s[5] == 'i' && s[6] == 'o' && s[7] == 'n' {
+                return .Function
+            }
+        } else if s[0] == 'c' {
+            if s[1] == 'o' && s[2] == 'n' && s[3] == 't' && s[4] == 'i' && s[5] == 'n' && s[6] == 'u' && s[7] == 'e' {
+                return .Continue
+            }
+        }
+        return .Ident
+    }
+    if n == 9 {
+        if s[0] == 'i' {
+            if s[1] == 'n' && s[2] == 't' && s[3] == 'e' && s[4] == 'r' && s[5] == 'f' && s[6] == 'a' && s[7] == 'c' && s[8] == 'e' {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 'p' {
+            if s[1] == 'r' && s[2] == 'o' && s[3] == 't' && s[4] == 'e' && s[5] == 'c' && s[6] == 't' && s[7] == 'e' && s[8] == 'd' {
+                return .RejectedKeyword
+            }
+        } else if s[0] == 'u' {
+            if s[1] == 'n' && s[2] == 'd' && s[3] == 'e' && s[4] == 'f' && s[5] == 'i' && s[6] == 'n' && s[7] == 'e' && s[8] == 'd' {
+                return .Undefined
+            }
+        }
+        return .Ident
+    }
+    if n == 10 {
+        if s[0] == 'i' {
+            if (s[1] == 'n' && s[2] == 's' && s[3] == 't' && s[4] == 'a' && s[5] == 'n' && s[6] == 'c' && s[7] == 'e' && s[8] == 'o' && s[9] == 'f')
+                || (s[1] == 'm' && s[2] == 'p' && s[3] == 'l' && s[4] == 'e' && s[5] == 'm' && s[6] == 'e' && s[7] == 'n' && s[8] == 't' && s[9] == 's')
+            {
+                return .RejectedKeyword
+            }
+        }
+        return .Ident
+    }
+    .Ident
 }
 
 priv fn hex_value(b: u8) -> u32 {
@@ -358,7 +517,33 @@ priv fn scan_string(source: str, mut st: LexState) -> Result<Token, Diagnostic> 
     let start_byte = st.pos
     let quote = byte_at(source, st.pos)
     bump_ascii(mut st)
+    let content_start = st.pos
+    loop {
+        if st.pos >= source.len() {
+            let span = current_span(st, start_line, start_col, start_byte)
+            return .Err(diag(
+                .Syntax,
+                "unterminated string literal"
+                "add a closing quote",
+                span,
+            ))
+        }
+        let b = byte_at(source, st.pos)
+        if b == quote {
+            let raw = source[content_start..st.pos].clone()
+            bump_ascii(mut st)
+            let span = current_span(st, start_line, start_col, start_byte)
+            let idx = push_string(mut st, move raw)
+            return .Ok(Token { kind: .Str, span, text: idx })
+        }
+        if b < 128 && b != '\\' && b != 10 && b != 13 {
+            bump_ascii(mut st)
+        } else {
+            break
+        }
+    }
     let out = std.bytes.Bytes.new()
+    out.push_bytes(source[content_start..st.pos])
     loop {
         if st.pos >= source.len() {
             let span = current_span(st, start_line, start_col, start_byte)
@@ -576,7 +761,7 @@ priv fn scan_number(source: str, mut st: LexState) -> Result<Token, Diagnostic> 
     } else {
         TokenKind.Int
     }
-    let idx = push_string(mut st, lex)
+    let idx = push_string(mut st, move lex)
     .Ok(Token { kind, span, text: idx })
 }
 
@@ -608,9 +793,17 @@ pub fn lex(source: str) -> Result<LexResult, Diagnostic> {
             zero_span(),
         ))
     }
+    let token_cap = source.len() / 3 + 8
+    if token_cap > 8192 {
+        token_cap = 8192
+    }
+    let string_cap = source.len() / 8 + 4
+    if string_cap > 2048 {
+        string_cap = 2048
+    }
     let st = LexState {
-        tokens: Vec.new()
-        strings: Vec.new()
+        tokens: Vec.with_capacity(token_cap)
+        strings: Vec.with_capacity(string_cap)
         pos: 0
         line: 1
         col: 1
@@ -627,7 +820,13 @@ pub fn lex(source: str) -> Result<LexResult, Diagnostic> {
             }
             let b = byte_at(source, st.pos)
             if is_space(b) {
-                let _ = advance_char(source, mut st)
+                if b == 10 {
+                    st.pos += 1
+                    st.line += 1
+                    st.col = 1
+                } else {
+                    bump_ascii(mut st)
+                }
             } else if b == '/' && byte_at(source, st.pos + 1) == '/' {
                 bump_ascii(mut st)
                 bump_ascii(mut st)
@@ -639,7 +838,11 @@ pub fn lex(source: str) -> Result<LexResult, Diagnostic> {
                     if c == 10 || c == 13 {
                         break
                     }
-                    let _ = advance_char(source, mut st)
+                    if c < 128 {
+                        bump_ascii(mut st)
+                    } else {
+                        let _ = advance_char(source, mut st)
+                    }
                 }
             } else if b == '/' && byte_at(source, st.pos + 1) == '*' {
                 let start_line = st.line
@@ -658,7 +861,16 @@ pub fn lex(source: str) -> Result<LexResult, Diagnostic> {
                         closed = true
                         break
                     }
-                    let _ = advance_char(source, mut st)
+                    let c = byte_at(source, st.pos)
+                    if c == 10 {
+                        st.pos += 1
+                        st.line += 1
+                        st.col = 1
+                    } else if c < 128 {
+                        bump_ascii(mut st)
+                    } else {
+                        let _ = advance_char(source, mut st)
+                    }
                 }
                 if !closed {
                     let span = current_span(st, start_line, start_col, start_byte)
@@ -690,15 +902,13 @@ pub fn lex(source: str) -> Result<LexResult, Diagnostic> {
                 bump_ascii(mut st)
             }
             let span = current_span(st, start_line, start_col, start_byte)
-            let word = source[start_byte..st.pos].clone()
-            let kind: TokenKind = if is_supported_keyword(word) {
-                TokenKind.Keyword
-            } else if is_rejected_keyword(word) {
-                TokenKind.RejectedKeyword
+            let kind = classify_word(source[start_byte..st.pos])
+            let idx: u32 = if kind == TokenKind.Ident || kind == TokenKind.RejectedKeyword {
+                let word = source[start_byte..st.pos].clone()
+                push_string(mut st, move word)
             } else {
-                TokenKind.Ident
+                no_text()
             }
-            let idx = push_string(mut st, word)
             push_token(mut st, kind, span, idx)
         } else if is_digit(b) {
             let tok = scan_number(source, mut st)?
@@ -1157,5 +1367,97 @@ test "lexer rejects source token and template depth ceilings" {
             assert d.message.contains("template nesting depth exceeds limit")
         }
         .Ok(_) => assert false
+    }
+}
+
+test "lexer classifies all supported and rejected keywords exactly" {
+    assert std.mem.size_of<TokenKind>() == 1
+    let supported_words: Vec<str> = [
+        "import", "from", "export", "default", "const", "let",
+        "return", "if", "else", "function", "yield", "for",
+        "break", "continue", "true", "false", "null", "undefined",
+    ]
+    let supported_kinds: Vec<TokenKind> = [
+        TokenKind.Import, TokenKind.From, TokenKind.Export, TokenKind.Default,
+        TokenKind.Const, TokenKind.Let, TokenKind.Return, TokenKind.If,
+        TokenKind.Else, TokenKind.Function, TokenKind.Yield, TokenKind.For,
+        TokenKind.Break, TokenKind.Continue, TokenKind.True, TokenKind.False,
+        TokenKind.Null, TokenKind.Undefined,
+    ]
+    assert supported_words.len() == 18
+    assert supported_words.len() == supported_kinds.len()
+    for i in 0..supported_words.len() {
+        let word = match supported_words.get_cloned(i) {
+            .Some(w) => w
+            .None => ""
+        }
+        let want = match supported_kinds.get_cloned(i) {
+            .Some(k) => k
+            .None => TokenKind.Semi
+        }
+        match lex(word) {
+            .Ok(r) => {
+                assert r.tokens.len() == 2
+                let tok = match r.tokens.get_cloned(0) {
+                    .Some(t) => t
+                    .None => missing_token()
+                }
+                assert tok.kind == want
+                assert tok.text == std.u32.MAX
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    let rejected_words: Vec<str> = [
+        "while", "do", "switch", "case", "try", "catch", "finally",
+        "throw", "var", "class", "extends", "new", "async", "await",
+        "this", "super", "typeof", "instanceof", "in", "delete",
+        "with", "debugger", "void", "enum", "implements", "interface",
+        "package", "private", "protected", "public", "static",
+    ]
+    assert rejected_words.len() == 31
+    for word in rejected_words {
+        match lex(word) {
+            .Ok(r) => {
+                assert r.tokens.len() == 2
+                let tok = match r.tokens.get_cloned(0) {
+                    .Some(t) => t
+                    .None => missing_token()
+                }
+                assert tok.kind == TokenKind.RejectedKeyword
+                assert tok.text != std.u32.MAX
+                match r.strings.get_cloned(tok.text.to_u64()) {
+                    .Some(s) => assert s == word
+                    .None => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+    }
+
+    let near_misses: Vec<str> = [
+        "publics", "public_", "Public", "imports", "iff", "tru",
+        "falsey", "nullish", "undefinedx", "returned", "forEach",
+        "catchy", "classy", "constexpr", "letter", "yielding",
+        "breakfast", "continuex", "defaults", "static_",
+    ]
+    for word in near_misses {
+        match lex(word) {
+            .Ok(r) => {
+                assert r.tokens.len() == 2
+                let tok = match r.tokens.get_cloned(0) {
+                    .Some(t) => t
+                    .None => missing_token()
+                }
+                assert tok.kind == TokenKind.Ident
+                assert tok.text != std.u32.MAX
+                match r.strings.get_cloned(tok.text.to_u64()) {
+                    .Some(s) => assert s == word
+                    .None => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
     }
 }

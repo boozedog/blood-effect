@@ -14,8 +14,9 @@ priv struct StmtRange {
     len: u32
 }
 
+@derive(Copy)
 priv struct ImportSpec {
-    name: str
+    name_idx: u32
     span: Span
 }
 
@@ -180,7 +181,6 @@ priv fn Parser.at(p: Parser, offset: u64) -> Token {
     }
 }
 
-@inline(never)
 priv fn Parser.previous(p: Parser) -> Token {
     if p.pos == 0 {
         missing_token()
@@ -200,6 +200,39 @@ priv fn Parser.advance(mut p: Parser) -> Token {
     t
 }
 
+priv fn is_word_keyword(kind: TokenKind) -> bool {
+    match kind {
+        .Import | .From | .Export | .Default | .Const | .Let | .Return
+        | .If | .Else | .Function | .Yield | .For | .Break | .Continue
+        | .True | .False | .Null | .Undefined => true
+        _ => false,
+    }
+}
+
+priv fn keyword_text(kind: TokenKind) -> str {
+    match kind {
+        .Import => "import"
+        .From => "from"
+        .Export => "export"
+        .Default => "default"
+        .Const => "const"
+        .Let => "let"
+        .Return => "return"
+        .If => "if"
+        .Else => "else"
+        .Function => "function"
+        .Yield => "yield"
+        .For => "for"
+        .Break => "break"
+        .Continue => "continue"
+        .True => "true"
+        .False => "false"
+        .Null => "null"
+        .Undefined => "undefined"
+        _ => ""
+    }
+}
+
 @inline(never)
 priv fn Parser.text_of(p: Parser, tok: Token) -> str {
     let idx = tok.text.to_u64()
@@ -213,7 +246,18 @@ priv fn Parser.text_of(p: Parser, tok: Token) -> str {
     }
 }
 
-@inline(never)
+priv fn Parser.text_idx_view(p: Parser, idx: u32) -> view str from { p } {
+    let i = idx.to_u64()
+    if i < p.strings.len() {
+        match p.strings.get_view(i) {
+            .Some(s) => s,
+            .None => "",
+        }
+    } else {
+        ""
+    }
+}
+
 priv fn Parser.text_idx_is(p: Parser, idx: u32, word: str) -> bool {
     let i = idx.to_u64()
     if i < p.strings.len() {
@@ -226,22 +270,37 @@ priv fn Parser.text_idx_is(p: Parser, idx: u32, word: str) -> bool {
     }
 }
 
+priv fn Parser.text_idx_eq(p: Parser, a: u32, b: u32) -> bool {
+    if a == std.u32.MAX || b == std.u32.MAX {
+        return false
+    }
+    let ai = a.to_u64()
+    let bi = b.to_u64()
+    if ai >= p.strings.len() || bi >= p.strings.len() {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    match p.strings.get_view(ai) {
+        .Some(x) => match p.strings.get_view(bi) {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
 @inline(never)
 priv fn Parser.word_at(p: Parser, offset: u64, word: str) -> bool {
     let t = p.at(offset)
-    if t.kind == TokenKind.Ident || t.kind == TokenKind.Keyword || t.kind == TokenKind.RejectedKeyword {
+    if t.kind == TokenKind.Ident || t.kind == TokenKind.RejectedKeyword {
         p.text_idx_is(t.text, word)
     } else {
         false
     }
 }
 
-@inline(never)
-priv fn Parser.is_keyword(p: Parser, word: str) -> bool {
-    p.at(0).kind == TokenKind.Keyword && p.word_at(0, word)
-}
-
-@inline(never)
 priv fn Parser.expect_kind(mut p: Parser, kind: TokenKind, what: str) -> Result<Token, Diagnostic> {
     let t = p.at(0)
     if t.kind == kind {
@@ -257,23 +316,6 @@ priv fn Parser.expect_kind(mut p: Parser, kind: TokenKind, what: str) -> Result<
     }
 }
 
-@inline(never)
-priv fn Parser.expect_keyword(mut p: Parser, word: str) -> Result<Token, Diagnostic> {
-    let t = p.at(0)
-    if t.kind == TokenKind.Keyword && p.word_at(0, word) {
-        p.advance()
-        .Ok(t)
-    } else {
-        .Err(diag(
-            .Syntax,
-            "expected '$word'",
-            "check the M1 grammar",
-            t.span,
-        ))
-    }
-}
-
-@inline(never)
 priv fn Parser.expect_ident(mut p: Parser, what: str) -> Result<Token, Diagnostic> {
     let t = p.at(0)
     if t.kind == TokenKind.Ident {
@@ -293,8 +335,12 @@ priv fn Parser.expect_ident(mut p: Parser, what: str) -> Result<Token, Diagnosti
 
 @inline(never)
 priv fn Parser.unsupported_token(p: Parser, tok: Token) -> Diagnostic {
-    if tok.kind == TokenKind.RejectedKeyword || tok.kind == TokenKind.Keyword {
-        let word = p.text_of(tok)
+    if tok.kind == TokenKind.RejectedKeyword || is_word_keyword(tok.kind) {
+        let word = if tok.kind == TokenKind.RejectedKeyword {
+            p.text_of(tok)
+        } else {
+            keyword_text(tok.kind)
+        }
         if word == "while" {
             diag(.UnsupportedSyntax, "unsupported: while", "use for..of or Effect.forEach", tok.span)
         } else if word == "do" {
@@ -361,8 +407,20 @@ priv fn Parser.unsupported_token(p: Parser, tok: Token) -> Diagnostic {
 }
 
 @inline(never)
-priv fn Parser.banned_global(p: Parser, name: str, span: Span) -> Option<Diagnostic> {
-    let _ = p
+priv fn Parser.banned_global(p: Parser, name_idx: u32, span: Span) -> Option<Diagnostic> {
+    let name = p.text_idx_view(name_idx)
+    let n = name.len()
+    if n < 4 || n > 11 {
+        return .None
+    }
+    let b0 = name.byte(0)
+    let candidate = b0 == 'e' || b0 == 'F' || b0 == 'r' || b0 == 'R' || b0 == 'P'
+        || b0 == 'O' || b0 == 'A' || b0 == 'c' || b0 == 'g' || b0 == 'w'
+        || b0 == 'p' || b0 == 'f' || b0 == 's' || b0 == 'M' || b0 == 'J'
+        || b0 == 'D' || b0 == 'S' || b0 == 'N' || b0 == 'B' || b0 == '_'
+    if !candidate {
+        return .None
+    }
     if name == "eval" {
         .Some(diag(.UnsupportedApi, "unsupported: eval", "dynamic code generation is not available", span))
     } else if name == "Function" {
@@ -402,11 +460,23 @@ priv fn Parser.banned_global(p: Parser, name: str, span: Span) -> Option<Diagnos
     }
 }
 
+priv fn Parser.find_local(p: Parser, name_idx: u32) -> Option<Local> {
+    let i = p.locals.len()
+    while i > 0 {
+        i -= 1
+        let entry = p.locals[i]
+        if p.text_idx_eq(entry.name_idx, name_idx) {
+            return .Some(entry)
+        }
+    }
+    .None
+}
+
 @inline(never)
-priv fn Parser.find_local(p: Parser, name: str) -> Option<Local> {
+priv fn Parser.find_local_at_depth(p: Parser, name_idx: u32, depth: u32) -> Option<Local> {
     let found = Option<Local>.None
     for entry in p.locals {
-        if p.text_idx_is(entry.name_idx, name) {
+        if entry.depth == depth && p.text_idx_eq(entry.name_idx, name_idx) {
             found = .Some(entry)
         }
     }
@@ -414,18 +484,8 @@ priv fn Parser.find_local(p: Parser, name: str) -> Option<Local> {
 }
 
 @inline(never)
-priv fn Parser.find_local_at_depth(p: Parser, name: str, depth: u32) -> Option<Local> {
-    let found = Option<Local>.None
-    for entry in p.locals {
-        if entry.depth == depth && p.text_idx_is(entry.name_idx, name) {
-            found = .Some(entry)
-        }
-    }
-    found
-}
-
-@inline(never)
-priv fn Parser.find_tool(p: Parser, name: str) -> Option<u32> {
+priv fn Parser.find_tool(p: Parser, name_idx: u32) -> Option<u32> {
+    let name = p.text_idx_view(name_idx)
     let i: u32 = 0
     for t in p.tools {
         if t == name {
@@ -437,7 +497,8 @@ priv fn Parser.find_tool(p: Parser, name: str) -> Option<u32> {
 }
 
 @inline(never)
-priv fn Parser.find_imported_tool(p: Parser, name: str) -> Option<u32> {
+priv fn Parser.find_imported_tool(p: Parser, name_idx: u32) -> Option<u32> {
+    let name = p.text_idx_view(name_idx)
     for id in p.imported_tools {
         let idx = id.to_u64()
         if idx < p.tools.len() {
@@ -484,16 +545,17 @@ priv fn Parser.declare_local(
     mutable: bool,
     schema_idx: u32,
 ) -> Result<u32, Diagnostic> {
-    let name = p.text_of(tok)
-    let reserved = name == "Effect"
-        || name == "Console"
-        || name == "Clock"
-        || name == "Ref"
-        || name == "Fiber"
-        || name == "Schedule"
-        || name == "Schema"
-        || name == "pipe"
-    if reserved || p.banned_global(name, tok.span).is_some() {
+    let name_idx = tok.text
+    let reserved = p.text_idx_is(name_idx, "Effect")
+        || p.text_idx_is(name_idx, "Console")
+        || p.text_idx_is(name_idx, "Clock")
+        || p.text_idx_is(name_idx, "Ref")
+        || p.text_idx_is(name_idx, "Fiber")
+        || p.text_idx_is(name_idx, "Schedule")
+        || p.text_idx_is(name_idx, "Schema")
+        || p.text_idx_is(name_idx, "pipe")
+    if reserved || p.banned_global(name_idx, tok.span).is_some() {
+        let name = p.text_idx_view(name_idx)
         return .Err(diag(
             .UnsupportedApi,
             "cannot declare reserved name: ${name}",
@@ -501,8 +563,9 @@ priv fn Parser.declare_local(
             tok.span,
         ))
     }
-    match p.find_local_at_depth(name, p.depth) {
+    match p.find_local_at_depth(name_idx, p.depth) {
         .Some(_) => {
+            let name = p.text_idx_view(name_idx)
             return .Err(diag(
                 .Syntax,
                 "duplicate declaration: ${name}",
@@ -512,7 +575,6 @@ priv fn Parser.declare_local(
         }
         .None => {}
     }
-    let name_idx = tok.text
     p.locals.push(Local { name_idx, mutable, depth: p.depth, schema_idx })
     p.local_names.push(name_idx)
     .Ok(name_idx)
@@ -662,7 +724,6 @@ priv fn Parser.effect_span(p: Parser, idx: u32) -> Span {
     }
 }
 
-@inline(never)
 priv fn Parser.finish_statement(mut p: Parser, end_span: Span) -> Result<(), Diagnostic> {
     let cur = p.at(0)
     if cur.kind == TokenKind.Semi {
@@ -777,22 +838,21 @@ priv fn Parser.parse_schedule_expr(mut p: Parser, base: Token) -> Result<u32, Di
     }
     p.advance()
     let mtok = p.expect_ident("Schedule member name")?
-    let member = p.text_of(mtok)
-    if member == "recurs" {
+    if p.text_idx_is(mtok.text, "recurs") {
         let parsed = p.parse_single_expr_call("Schedule.recurs")?
         return .Ok(p.push_expr(
             ExprKind.ScheduleRecurs { times: parsed.0 },
             base.span.merge(parsed.1),
         ))
     }
-    if member == "spaced" {
+    if p.text_idx_is(mtok.text, "spaced") {
         let parsed = p.parse_single_expr_call("Schedule.spaced")?
         return .Ok(p.push_expr(
             ExprKind.ScheduleSpaced { ms: parsed.0 },
             base.span.merge(parsed.1),
         ))
     }
-    if member == "exponential" {
+    if p.text_idx_is(mtok.text, "exponential") {
         let lp = p.at(0)
         if lp.kind != TokenKind.LParen {
             return .Err(diag(
@@ -848,6 +908,7 @@ priv fn Parser.parse_schedule_expr(mut p: Parser, base: Token) -> Result<u32, Di
             base.span.merge(close.span),
         ))
     }
+    let member = p.text_of(mtok)
     .Err(diag(
         .UnsupportedApi,
         "unsupported Schedule API: Schedule.${member}",
@@ -877,7 +938,7 @@ priv fn Parser.schema_is_primitive(p: Parser, idx: u32) -> bool {
 @inline(never)
 priv fn Parser.parse_schema_node(mut p: Parser, depth: u32) -> Result<u32, Diagnostic> {
     let t = p.at(0)
-    if t.kind != TokenKind.Ident || p.text_of(t) != "Schema" {
+    if t.kind != TokenKind.Ident || !p.text_idx_is(t.text, "Schema") {
         return .Err(diag(
             .UnsupportedApi,
             "expected a Schema expression",
@@ -913,20 +974,19 @@ priv fn Parser.parse_schema_node(mut p: Parser, depth: u32) -> Result<u32, Diagn
     }
     p.advance()
     let mtok = p.expect_ident("Schema member name")?
-    let member = p.text_of(mtok)
-    if member == "String" {
+    if p.text_idx_is(mtok.text, "String") {
         return .Ok(p.push_schema(SchemaKind.Str))
     }
-    if member == "Number" {
+    if p.text_idx_is(mtok.text, "Number") {
         return .Ok(p.push_schema(SchemaKind.Number))
     }
-    if member == "Int" {
+    if p.text_idx_is(mtok.text, "Int") {
         return .Ok(p.push_schema(SchemaKind.Int))
     }
-    if member == "Boolean" {
+    if p.text_idx_is(mtok.text, "Boolean") {
         return .Ok(p.push_schema(SchemaKind.Boolean))
     }
-    if member == "optional" {
+    if p.text_idx_is(mtok.text, "optional") {
         let lp = p.at(0)
         if lp.kind != TokenKind.LParen {
             return .Err(diag(
@@ -984,7 +1044,7 @@ priv fn Parser.parse_schema_node(mut p: Parser, depth: u32) -> Result<u32, Diagn
         let _close = p.expect_kind(TokenKind.RParen, "')' closing Schema.optional(...)")?
         return .Ok(p.push_schema(SchemaKind.Optional { inner }))
     }
-    if member == "Struct" {
+    if p.text_idx_is(mtok.text, "Struct") {
         let lp = p.at(0)
         if lp.kind != TokenKind.LParen {
             return .Err(diag(
@@ -1005,7 +1065,7 @@ priv fn Parser.parse_schema_node(mut p: Parser, depth: u32) -> Result<u32, Diagn
             ))
         }
         p.advance()
-        let local_names: Vec<str> = Vec.new()
+        let local_names: Vec<u32> = Vec.new()
         let local_fields: Vec<SchemaField> = Vec.new()
         if p.at(0).kind != TokenKind.RBrace {
             let more = true
@@ -1045,9 +1105,9 @@ priv fn Parser.parse_schema_node(mut p: Parser, depth: u32) -> Result<u32, Diagn
                 }
                 p.advance()
                 let key_idx = kt.text
-                let key_name = p.text_of(kt)
                 for existing in local_names {
-                    if existing == key_name {
+                    if p.text_idx_eq(existing, key_idx) {
+                        let key_name = p.text_of(kt)
                         return .Err(diag(
                             .Syntax,
                             "duplicate schema field: ${key_name}",
@@ -1088,7 +1148,7 @@ priv fn Parser.parse_schema_node(mut p: Parser, depth: u32) -> Result<u32, Diagn
                         fspan,
                     ))
                 }
-                local_names.push(key_name.clone())
+                local_names.push(key_idx)
                 local_fields.push(SchemaField { key_idx, schema: field_schema })
                 if p.at(0).kind == TokenKind.Comma {
                     p.advance()
@@ -1109,6 +1169,7 @@ priv fn Parser.parse_schema_node(mut p: Parser, depth: u32) -> Result<u32, Diagn
         let len = p.schema_fields.len().to_u32() - start
         return .Ok(p.push_schema(SchemaKind.Object { start, len }))
     }
+    let member = p.text_of(mtok)
     .Err(diag(
         .UnsupportedApi,
         "unsupported Schema API: Schema.${member}",
@@ -1128,11 +1189,10 @@ priv fn Parser.parse_schema_arg(mut p: Parser) -> Result<u32, Diagnostic> {
             t.span,
         ))
     }
-    let name = p.text_of(t)
-    let schema_idx: u32 = if name == "Schema" {
+    let schema_idx: u32 = if p.text_idx_is(t.text, "Schema") {
         p.parse_schema_node(0)?
     } else {
-        match p.find_local(name) {
+        match p.find_local(t.text) {
             .Some(b) => {
                 if b.schema_idx == std.u32.MAX {
                     return .Err(diag(
@@ -1146,6 +1206,7 @@ priv fn Parser.parse_schema_arg(mut p: Parser) -> Result<u32, Diagnostic> {
                 b.schema_idx
             }
             .None => {
+                let name = p.text_of(t)
                 return .Err(diag(
                     .Syntax,
                     "undefined identifier: ${name}",
@@ -1242,10 +1303,10 @@ priv fn Parser.parse_schema_decode(mut p: Parser, base: Token) -> Result<u32, Di
 @inline(never)
 priv fn Parser.parse_json_parse_input(mut p: Parser) -> Result<u32, Diagnostic> {
     let input_tok = p.at(0)
-    if !(input_tok.kind == TokenKind.Ident && p.text_of(input_tok) == "JSON"
+    if !(input_tok.kind == TokenKind.Ident && p.text_idx_is(input_tok.text, "JSON")
         && p.at(1).kind == TokenKind.Dot
         && p.at(2).kind == TokenKind.Ident
-        && p.text_of(p.at(2)) == "parse")
+        && p.text_idx_is(p.at(2).text, "parse"))
     {
         return .Err(diag(
             .Syntax,
@@ -1390,8 +1451,10 @@ priv fn Parser.parse_object_expr(mut p: Parser, base: Token) -> Result<u32, Diag
     let dot = p.at(1)
     let member_tok = p.at(2)
     if dot.kind == TokenKind.Dot && member_tok.kind == TokenKind.Ident {
-        let member = p.text_of(member_tok)
-        if member == "keys" || member == "entries" {
+        let is_keys = p.text_idx_is(member_tok.text, "keys")
+        let is_entries = p.text_idx_is(member_tok.text, "entries")
+        if is_keys || is_entries {
+            let member = if is_keys { "keys" } else { "entries" }
             let lp = p.at(3)
             if lp.kind != TokenKind.LParen {
                 return .Err(diag(
@@ -1423,7 +1486,7 @@ priv fn Parser.parse_object_expr(mut p: Parser, base: Token) -> Result<u32, Diag
                 ))
             }
             let close = p.expect_kind(TokenKind.RParen, "')' closing Object.${member}(...)")?
-            let kind: ExprKind = if member == "keys" {
+            let kind: ExprKind = if is_keys {
                 ExprKind.ObjectKeys { base: arg }
             } else {
                 ExprKind.ObjectEntries { base: arg }
@@ -1449,11 +1512,11 @@ priv fn Parser.parse_schema_expr(mut p: Parser, base: Token) -> Result<u32, Diag
         ))
     }
     if p.at(1).kind == TokenKind.Dot && p.at(2).kind == TokenKind.Ident {
-        let member = p.text_of(p.at(2))
-        if member == "decode" {
+        let member_idx = p.at(2).text
+        if p.text_idx_is(member_idx, "decode") {
             return p.parse_schema_decode(base)
         }
-        if member == "decodeUnknownSync" {
+        if p.text_idx_is(member_idx, "decodeUnknownSync") {
             return p.parse_schema_decode_unknown_sync(base)
         }
     }
@@ -1475,73 +1538,78 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
         p.advance()
         let idx = p.push_expr(ExprKind.String { idx: t.text }, t.span)
         return .Ok(idx)
-    } else if t.kind == TokenKind.Keyword {
-        let word = p.text_of(t)
-        if word == "true" || word == "false" {
-            p.advance()
-            return .Ok(p.push_expr(ExprKind.Bool { value: word == "true" }, t.span))
-        } else if word == "null" {
-            p.advance()
-            return .Ok(p.push_expr(ExprKind.Null, t.span))
-        } else if word == "undefined" {
-            p.advance()
-            return .Ok(p.push_expr(ExprKind.Undefined, t.span))
-        } else if word == "function" {
-            return .Err(diag(
+    } else if is_word_keyword(t.kind) {
+        return match t.kind {
+            .True => {
+                p.advance()
+                .Ok(p.push_expr(ExprKind.Bool { value: true }, t.span))
+            }
+            .False => {
+                p.advance()
+                .Ok(p.push_expr(ExprKind.Bool { value: false }, t.span))
+            }
+            .Null => {
+                p.advance()
+                .Ok(p.push_expr(ExprKind.Null, t.span))
+            }
+            .Undefined => {
+                p.advance()
+                .Ok(p.push_expr(ExprKind.Undefined, t.span))
+            }
+            .Function => .Err(diag(
                 .UnsupportedSyntax,
                 "unsupported: function expression",
                 "only Effect.gen(function* () { ... }) is allowed",
                 t.span,
-            ))
-        } else if word == "import" {
-            if p.at(1).kind == TokenKind.LParen {
-                return .Err(diag(
-                    .UnsupportedApi,
-                    "unsupported: dynamic import()",
-                    "use static named imports from \"effect\" or \"tools\"",
-                    t.span.merge(p.at(1).span),
-                ))
+            )),
+            .Import => {
+                if p.at(1).kind == TokenKind.LParen {
+                    .Err(diag(
+                        .UnsupportedApi,
+                        "unsupported: dynamic import()",
+                        "use static named imports from \"effect\" or \"tools\"",
+                        t.span.merge(p.at(1).span),
+                    ))
+                } else {
+                    .Err(diag(
+                        .UnsupportedApi,
+                        "unsupported: import expression",
+                        "use static named imports from \"effect\" or \"tools\"",
+                        t.span,
+                    ))
+                }
             }
-            return .Err(diag(
-                .UnsupportedApi,
-                "unsupported: import expression",
-                "use static named imports from \"effect\" or \"tools\"",
-                t.span,
-            ))
-        } else if word == "yield" {
-            return .Err(diag(
+            .Yield => .Err(diag(
                 .UnsupportedSyntax,
                 "unsupported: yield expression",
                 "use yield* effectExpr as a statement",
                 t.span,
-            ))
-        } else {
-            return .Err(p.unsupported_token(t))
+            )),
+            _ => .Err(p.unsupported_token(t)),
         }
     } else if t.kind == TokenKind.RejectedKeyword || t.kind == TokenKind.RejectedOp || t.kind == TokenKind.FatArrow {
         return .Err(p.unsupported_token(t))
     } else if t.kind == TokenKind.Ident {
-        let name = p.text_of(t)
-        if name == "pipe" {
+        if p.text_idx_is(t.text, "pipe") {
             return p.parse_pipe_expr(t)
         }
-        if name == "Schedule" {
+        if p.text_idx_is(t.text, "Schedule") {
             return p.parse_schedule_expr(t)
         }
-        if name == "Schema" {
+        if p.text_idx_is(t.text, "Schema") {
             return p.parse_schema_expr(t)
         }
-        if name == "Object" {
+        if p.text_idx_is(t.text, "Object") {
             return p.parse_object_expr(t)
         }
-        if name == "Effect" || name == "Console" || name == "Clock" || name == "Ref" || name == "Fiber" {
+        if p.text_idx_is(t.text, "Effect") || p.text_idx_is(t.text, "Console")
+            || p.text_idx_is(t.text, "Clock") || p.text_idx_is(t.text, "Ref")
+            || p.text_idx_is(t.text, "Fiber")
+        {
+            let name = p.text_of(t)
             return .Err(p.namespace_misuse(t, name))
         }
-        match p.banned_global(name, t.span) {
-            .Some(d) => return .Err(d),
-            .None => {}
-        }
-        match p.find_local(name) {
+        match p.find_local(t.text) {
             .Some(binding) => {
                 if binding.schema_idx != std.u32.MAX {
                     return .Err(schema_runtime_value_diag(t.span))
@@ -1551,6 +1619,11 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
                 return .Ok(idx)
             }
             .None => {
+                match p.banned_global(t.text, t.span) {
+                    .Some(d) => return .Err(d),
+                    .None => {}
+                }
+                let name = p.text_of(t)
                 return .Err(diag(
                     .Syntax,
                     "undefined identifier: ${name}",
@@ -1614,8 +1687,12 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
                         key_tok.span,
                     ))
                 }
-                let key_name = p.text_of(key_tok)
-                if key_name == "__proto__" || key_name == "constructor" || key_name == "prototype" {
+                let key_name_idx = key_tok.text
+                if p.text_idx_is(key_name_idx, "__proto__")
+                    || p.text_idx_is(key_name_idx, "constructor")
+                    || p.text_idx_is(key_name_idx, "prototype")
+                {
+                    let key_name = p.text_of(key_tok)
                     return .Err(diag(
                         .UnsupportedApi,
                         "unsupported: ${key_name}",
@@ -1628,15 +1705,16 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
                     p.advance()
                     value_idx = parse_expr(mut p)?
                 } else if is_ident_key && (p.at(0).kind == TokenKind.Comma || p.at(0).kind == TokenKind.RBrace) {
-                    let reserved = key_name == "Effect"
-                        || key_name == "Console"
-                        || key_name == "Clock"
-                        || key_name == "Ref"
-                        || key_name == "Fiber"
-                        || key_name == "Schedule"
-                        || key_name == "Schema"
-                        || key_name == "pipe"
-                    if reserved || p.banned_global(key_name, key_tok.span).is_some() {
+                    let reserved = p.text_idx_is(key_name_idx, "Effect")
+                        || p.text_idx_is(key_name_idx, "Console")
+                        || p.text_idx_is(key_name_idx, "Clock")
+                        || p.text_idx_is(key_name_idx, "Ref")
+                        || p.text_idx_is(key_name_idx, "Fiber")
+                        || p.text_idx_is(key_name_idx, "Schedule")
+                        || p.text_idx_is(key_name_idx, "Schema")
+                        || p.text_idx_is(key_name_idx, "pipe")
+                    if reserved || p.banned_global(key_name_idx, key_tok.span).is_some() {
+                        let key_name = p.text_of(key_tok)
                         return .Err(diag(
                             .UnsupportedApi,
                             "cannot reference reserved name: ${key_name}",
@@ -1644,7 +1722,7 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
                             key_tok.span,
                         ))
                     }
-                    match p.find_local(key_name) {
+                    match p.find_local(key_name_idx) {
                         .Some(binding) => {
                             if binding.schema_idx != std.u32.MAX {
                                 return .Err(schema_runtime_value_diag(key_tok.span))
@@ -1655,6 +1733,7 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
                             )
                         }
                         .None => {
+                            let key_name = p.text_of(key_tok)
                             return .Err(diag(
                                 .Syntax,
                                 "undefined identifier: ${key_name}",
@@ -1751,10 +1830,14 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
 priv fn Parser.parse_method_call(
     mut p: Parser,
     base: u32,
-    name: str,
+    name_idx: u32,
     span: Span,
 ) -> Result<u32, Diagnostic> {
-    if name == "map" || name == "filter" || name == "find" {
+    let is_map = p.text_idx_is(name_idx, "map")
+    let is_filter = p.text_idx_is(name_idx, "filter")
+    let is_find = p.text_idx_is(name_idx, "find")
+    if is_map || is_filter || is_find {
+        let name = if is_map { "map" } else if is_filter { "filter" } else { "find" }
         if p.at(0).kind != TokenKind.LParen {
             return .Err(diag(.Syntax, "expected '(' after ${name}", "call ${name}(callback)", p.at(0).span))
         }
@@ -1799,16 +1882,16 @@ priv fn Parser.parse_method_call(
             ))
         }
         let close = p.expect_kind(TokenKind.RParen, "')' closing ${name}(...)")?
-        let kind: ExprKind = if name == "map" {
+        let kind: ExprKind = if is_map {
             ExprKind.ArrMap { base, callback: cb_idx }
-        } else if name == "filter" {
+        } else if is_filter {
             ExprKind.ArrFilter { base, callback: cb_idx }
         } else {
             ExprKind.ArrFind { base, callback: cb_idx }
         }
         return .Ok(p.push_expr(kind, span.merge(close.span)))
     }
-    if name == "slice" {
+    if p.text_idx_is(name_idx, "slice") {
         if p.at(0).kind != TokenKind.LParen {
             return .Err(diag(.Syntax, "expected '(' after slice", "call slice(start, end?)", p.at(0).span))
         }
@@ -1849,7 +1932,10 @@ priv fn Parser.parse_method_call(
             span.merge(close.span),
         ))
     }
-    if name == "includes" || name == "split" {
+    let is_includes = p.text_idx_is(name_idx, "includes")
+    let is_split = p.text_idx_is(name_idx, "split")
+    if is_includes || is_split {
+        let name = if is_includes { "includes" } else { "split" }
         if p.at(0).kind != TokenKind.LParen {
             return .Err(diag(.Syntax, "expected '(' after ${name}", "call ${name}(value)", p.at(0).span))
         }
@@ -1872,14 +1958,14 @@ priv fn Parser.parse_method_call(
             ))
         }
         let close = p.expect_kind(TokenKind.RParen, "')' closing ${name}(...)")?
-        let kind: ExprKind = if name == "includes" {
+        let kind: ExprKind = if is_includes {
             ExprKind.StrIncludes { base, needle: arg }
         } else {
             ExprKind.StrSplit { base, sep: arg }
         }
         return .Ok(p.push_expr(kind, span.merge(close.span)))
     }
-    if name == "trim" {
+    if p.text_idx_is(name_idx, "trim") {
         if p.at(0).kind != TokenKind.LParen {
             return .Err(diag(.Syntax, "expected '(' after trim", "call trim()", p.at(0).span))
         }
@@ -1896,11 +1982,12 @@ priv fn Parser.parse_method_call(
         return .Ok(p.push_expr(ExprKind.StrTrim { base }, span.merge(close.span)))
     }
     let hint = "allowed methods: length, map, filter, find, slice, includes, trim, split"
-    if name == "reduce" {
+    if p.text_idx_is(name_idx, "reduce") {
         hint = "use for..of to accumulate state"
-    } else if name == "startsWith" {
+    } else if p.text_idx_is(name_idx, "startsWith") {
         hint = "use includes(...) or split(...)"
     }
+    let name = p.text_idx_view(name_idx)
     .Err(diag(
         .UnsupportedApi,
         "unsupported method: ${name}",
@@ -1922,7 +2009,7 @@ priv fn Parser.parse_postfix(mut p: Parser) -> Result<u32, Diagnostic> {
             p.enter_nesting(cur.span)?
             chain += 1
             let acc = p.at(1)
-            if !(acc.kind == TokenKind.Ident || acc.kind == TokenKind.Keyword) {
+            if !(acc.kind == TokenKind.Ident || is_word_keyword(acc.kind)) {
                 return .Err(diag(
                     .UnsupportedApi,
                     "unsupported: property access",
@@ -1930,8 +2017,18 @@ priv fn Parser.parse_postfix(mut p: Parser) -> Result<u32, Diagnostic> {
                     p.expr_span(result).merge(cur.span),
                 ))
             }
-            let name = p.text_of(acc)
-            if name == "__proto__" || name == "constructor" || name == "prototype" {
+            let name_idx = if acc.kind == TokenKind.Ident {
+                acc.text
+            } else {
+                let idx = p.strings.len().to_u32()
+                p.strings.push(keyword_text(acc.kind).clone())
+                idx
+            }
+            if p.text_idx_is(name_idx, "__proto__")
+                || p.text_idx_is(name_idx, "constructor")
+                || p.text_idx_is(name_idx, "prototype")
+            {
+                let name = p.text_idx_view(name_idx)
                 return .Err(diag(
                     .UnsupportedApi,
                     "unsupported: ${name}",
@@ -1942,18 +2039,18 @@ priv fn Parser.parse_postfix(mut p: Parser) -> Result<u32, Diagnostic> {
             if p.at(2).kind == TokenKind.LParen {
                 p.advance()
                 p.advance()
-                result = p.parse_method_call(result, name, p.expr_span(result).merge(acc.span))?
+                result = p.parse_method_call(result, name_idx, p.expr_span(result).merge(acc.span))?
                 had_suffix = true
                 last_index = false
             } else {
                 p.advance()
                 p.advance()
                 let span = p.expr_span(result).merge(acc.span)
-                if name == "length" {
+                if p.text_idx_is(name_idx, "length") {
                     result = p.push_expr(ExprKind.Length { base: result }, span)
                 } else {
                     result = p.push_expr(
-                        ExprKind.Field { base: result, name_idx: acc.text },
+                        ExprKind.Field { base: result, name_idx },
                         span,
                     )
                 }
@@ -2010,7 +2107,9 @@ priv fn Parser.parse_postfix(mut p: Parser) -> Result<u32, Diagnostic> {
             more = false
         }
     }
-    p.leave_chain(chain)
+    if chain > 0 {
+        p.leave_chain(chain)
+    }
     .Ok(result)
 }
 
@@ -2047,122 +2146,63 @@ priv fn parse_unary_inner(mut p: Parser) -> Result<u32, Diagnostic> {
     }
 }
 
-@inline(never)
-priv fn Parser.parse_mul(mut p: Parser) -> Result<u32, Diagnostic> {
-    let lhs = p.parse_unary()?
-    let result = lhs
+priv fn binary_prec(kind: TokenKind) -> u32 {
+    match kind {
+        .PipePipe => 1,
+        .AmpAmp => 2,
+        .EqEqEq | .NotEqEq => 3,
+        .Lt | .Le | .Gt | .Ge => 4,
+        .Plus | .Minus => 5,
+        .Star | .Slash | .Percent => 6,
+        _ => 0,
+    }
+}
+
+priv fn binary_op(kind: TokenKind) -> BinOp {
+    match kind {
+        .PipePipe => .Or,
+        .AmpAmp => .And,
+        .EqEqEq => .Eq,
+        .NotEqEq => .Ne,
+        .Lt => .Lt,
+        .Le => .Le,
+        .Gt => .Gt,
+        .Ge => .Ge,
+        .Plus => .Add,
+        .Minus => .Sub,
+        .Star => .Mul,
+        .Slash => .Div,
+        .Percent => .Mod,
+        _ => .Add,
+    }
+}
+
+priv fn Parser.parse_binary(mut p: Parser, min_prec: u32) -> Result<u32, Diagnostic> {
+    let result = p.parse_unary()?
     let chain: u32 = 0
-    while p.at(0).kind == TokenKind.Star || p.at(0).kind == TokenKind.Slash || p.at(0).kind == TokenKind.Percent {
-        let tok = p.advance()
-        p.enter_nesting(tok.span)?
-        chain += 1
-        let rhs = p.parse_unary()?
-        let op: BinOp = if tok.kind == TokenKind.Star {
-            BinOp.Mul
-        } else if tok.kind == TokenKind.Slash {
-            BinOp.Div
+    let more = true
+    while more {
+        let tok = p.at(0)
+        let prec = binary_prec(tok.kind)
+        if prec == 0 || prec < min_prec {
+            more = false
         } else {
-            BinOp.Mod
+            p.advance()
+            p.enter_nesting(tok.span)?
+            chain += 1
+            let rhs = if prec == 6 {
+                p.parse_unary()?
+            } else {
+                p.parse_binary(prec + 1)?
+            }
+            let op = binary_op(tok.kind)
+            let span = p.expr_span(result).merge(p.expr_span(rhs))
+            result = p.push_expr(ExprKind.Binary { op, lhs: result, rhs }, span)
         }
-        let span = p.expr_span(result).merge(p.expr_span(rhs))
-        result = p.push_expr(ExprKind.Binary { op, lhs: result, rhs }, span)
     }
-    p.leave_chain(chain)
-    .Ok(result)
-}
-
-@inline(never)
-priv fn Parser.parse_add(mut p: Parser) -> Result<u32, Diagnostic> {
-    let lhs = p.parse_mul()?
-    let result = lhs
-    let chain: u32 = 0
-    while p.at(0).kind == TokenKind.Plus || p.at(0).kind == TokenKind.Minus {
-        let tok = p.advance()
-        p.enter_nesting(tok.span)?
-        chain += 1
-        let rhs = p.parse_mul()?
-        let op: BinOp = if tok.kind == TokenKind.Plus { BinOp.Add } else { BinOp.Sub }
-        let span = p.expr_span(result).merge(p.expr_span(rhs))
-        result = p.push_expr(ExprKind.Binary { op, lhs: result, rhs }, span)
+    if chain > 0 {
+        p.leave_chain(chain)
     }
-    p.leave_chain(chain)
-    .Ok(result)
-}
-
-@inline(never)
-priv fn Parser.parse_relational(mut p: Parser) -> Result<u32, Diagnostic> {
-    let lhs = p.parse_add()?
-    let result = lhs
-    let chain: u32 = 0
-    while p.at(0).kind == TokenKind.Lt || p.at(0).kind == TokenKind.Le || p.at(0).kind == TokenKind.Gt || p.at(0).kind == TokenKind.Ge {
-        let tok = p.advance()
-        p.enter_nesting(tok.span)?
-        chain += 1
-        let rhs = p.parse_add()?
-        let op: BinOp = if tok.kind == TokenKind.Lt {
-            BinOp.Lt
-        } else if tok.kind == TokenKind.Le {
-            BinOp.Le
-        } else if tok.kind == TokenKind.Gt {
-            BinOp.Gt
-        } else {
-            BinOp.Ge
-        }
-        let span = p.expr_span(result).merge(p.expr_span(rhs))
-        result = p.push_expr(ExprKind.Binary { op, lhs: result, rhs }, span)
-    }
-    p.leave_chain(chain)
-    .Ok(result)
-}
-
-@inline(never)
-priv fn Parser.parse_equality(mut p: Parser) -> Result<u32, Diagnostic> {
-    let lhs = p.parse_relational()?
-    let result = lhs
-    let chain: u32 = 0
-    while p.at(0).kind == TokenKind.EqEqEq || p.at(0).kind == TokenKind.NotEqEq {
-        let tok = p.advance()
-        p.enter_nesting(tok.span)?
-        chain += 1
-        let rhs = p.parse_relational()?
-        let op: BinOp = if tok.kind == TokenKind.EqEqEq { BinOp.Eq } else { BinOp.Ne }
-        let span = p.expr_span(result).merge(p.expr_span(rhs))
-        result = p.push_expr(ExprKind.Binary { op, lhs: result, rhs }, span)
-    }
-    p.leave_chain(chain)
-    .Ok(result)
-}
-
-@inline(never)
-priv fn Parser.parse_and(mut p: Parser) -> Result<u32, Diagnostic> {
-    let lhs = p.parse_equality()?
-    let result = lhs
-    let chain: u32 = 0
-    while p.at(0).kind == TokenKind.AmpAmp {
-        let tok = p.advance()
-        p.enter_nesting(tok.span)?
-        chain += 1
-        let rhs = p.parse_equality()?
-        let span = p.expr_span(result).merge(p.expr_span(rhs))
-        result = p.push_expr(ExprKind.Binary { op: BinOp.And, lhs: result, rhs }, span)
-    }
-    p.leave_chain(chain)
-    .Ok(result)
-}
-
-priv fn Parser.parse_or(mut p: Parser) -> Result<u32, Diagnostic> {
-    let lhs = p.parse_and()?
-    let result = lhs
-    let chain: u32 = 0
-    while p.at(0).kind == TokenKind.PipePipe {
-        let tok = p.advance()
-        p.enter_nesting(tok.span)?
-        chain += 1
-        let rhs = p.parse_and()?
-        let span = p.expr_span(result).merge(p.expr_span(rhs))
-        result = p.push_expr(ExprKind.Binary { op: BinOp.Or, lhs: result, rhs }, span)
-    }
-    p.leave_chain(chain)
     .Ok(result)
 }
 
@@ -2177,7 +2217,7 @@ priv fn parse_expr_inner(mut p: Parser) -> Result<u32, Diagnostic> {
     if p.arrow_ahead() {
         return .Err(p.arrow_escape_diag(p.at(0)))
     }
-    let idx = p.parse_or()?
+    let idx = p.parse_binary(1)?
     let t = p.at(0)
     if t.kind == TokenKind.FatArrow || t.kind == TokenKind.RejectedOp || t.kind == TokenKind.RejectedKeyword {
         return .Err(p.unsupported_token(t))
@@ -2239,16 +2279,19 @@ priv fn Parser.starts_effect_expr(p: Parser) -> bool {
     if t.kind != TokenKind.Ident {
         return false
     }
-    let name = p.text_of(t)
-    if name == "Effect" || name == "Console" || name == "Clock" || name == "Ref" || name == "Fiber" || name == "Schedule" || name == "pipe" {
+    if p.text_idx_is(t.text, "Effect") || p.text_idx_is(t.text, "Console")
+        || p.text_idx_is(t.text, "Clock") || p.text_idx_is(t.text, "Ref")
+        || p.text_idx_is(t.text, "Fiber") || p.text_idx_is(t.text, "Schedule")
+        || p.text_idx_is(t.text, "pipe")
+    {
         return true
     }
     if p.at(1).kind == TokenKind.LParen {
-        match p.find_imported_tool(name) {
+        match p.find_imported_tool(t.text) {
             .Some(_) => return true
             .None => {}
         }
-        match p.find_tool(name) {
+        match p.find_tool(t.text) {
             .Some(_) => return true
             .None => {}
         }
@@ -2258,16 +2301,17 @@ priv fn Parser.starts_effect_expr(p: Parser) -> bool {
 
 @inline(never)
 priv fn Parser.bind_callback_param(mut p: Parser, tok: Token) -> Result<u32, Diagnostic> {
-    let name = p.text_of(tok)
-    let reserved = name == "Effect"
-        || name == "Console"
-        || name == "Clock"
-        || name == "Ref"
-        || name == "Fiber"
-        || name == "Schedule"
-        || name == "Schema"
-        || name == "pipe"
-    if reserved || p.banned_global(name, tok.span).is_some() {
+    let name_idx = tok.text
+    let reserved = p.text_idx_is(name_idx, "Effect")
+        || p.text_idx_is(name_idx, "Console")
+        || p.text_idx_is(name_idx, "Clock")
+        || p.text_idx_is(name_idx, "Ref")
+        || p.text_idx_is(name_idx, "Fiber")
+        || p.text_idx_is(name_idx, "Schedule")
+        || p.text_idx_is(name_idx, "Schema")
+        || p.text_idx_is(name_idx, "pipe")
+    if reserved || p.banned_global(name_idx, tok.span).is_some() {
+        let name = p.text_idx_view(name_idx)
         return .Err(diag(
             .UnsupportedApi,
             "cannot declare reserved name: ${name}",
@@ -2275,8 +2319,9 @@ priv fn Parser.bind_callback_param(mut p: Parser, tok: Token) -> Result<u32, Dia
             tok.span,
         ))
     }
-    match p.find_local_at_depth(name, p.depth + 1) {
+    match p.find_local_at_depth(name_idx, p.depth + 1) {
         .Some(_) => {
+            let name = p.text_idx_view(name_idx)
             return .Err(diag(
                 .Syntax,
                 "duplicate declaration: ${name}",
@@ -2286,7 +2331,6 @@ priv fn Parser.bind_callback_param(mut p: Parser, tok: Token) -> Result<u32, Dia
         }
         .None => {}
     }
-    let name_idx = tok.text
     p.locals.push(Local {
         name_idx
         mutable: false
@@ -3054,8 +3098,8 @@ priv fn Parser.parse_pipe_effect_stage(
             stage.span,
         ))
     }
-    let name = p.text_of(stage)
-    if name == "Effect" {
+    let name_idx = stage.text
+    if p.text_idx_is(name_idx, "Effect") {
         if !prev_is_effect {
             return .Err(diag(
                 .UnsupportedApi,
@@ -3161,7 +3205,7 @@ priv fn Parser.parse_pipe_effect_stage(
             stage_span.merge(mtok.span),
         ))
     }
-    match p.find_imported_tool(name) {
+    match p.find_imported_tool(name_idx) {
         .Some(tool_id) => {
             if !allow_tools {
                 return .Err(diag(
@@ -3172,6 +3216,7 @@ priv fn Parser.parse_pipe_effect_stage(
                 ))
             }
             if prev_is_effect {
+                let name = p.text_of(stage)
                 return .Err(diag(
                     .UnsupportedApi,
                     "cannot pipe an Effect into tool ${name}",
@@ -3181,6 +3226,7 @@ priv fn Parser.parse_pipe_effect_stage(
             }
             let call = p.at(1)
             if call.kind == TokenKind.LParen {
+                let name = p.text_of(stage)
                 return .Err(diag(
                     .Syntax,
                     "pipe stage ${name} takes no arguments",
@@ -3204,19 +3250,25 @@ priv fn Parser.parse_pipe_effect_stage(
             ))
         }
         .None => {
-            match p.find_tool(name) {
-                .Some(_) => .Err(diag(
-                    .UnsupportedApi,
-                    "tool not imported: ${name}",
-                    "add import { ${name} } from \"tools\"",
-                    stage.span,
-                )),
-                .None => .Err(diag(
-                    .UnsupportedApi,
-                    "unsupported pipe stage: ${name}",
-                    "use an Effect combinator such as Effect.map(fn) or an imported tool",
-                    stage.span,
-                )),
+            match p.find_tool(name_idx) {
+                .Some(_) => {
+                    let name = p.text_of(stage)
+                    .Err(diag(
+                        .UnsupportedApi,
+                        "tool not imported: ${name}",
+                        "add import { ${name} } from \"tools\"",
+                        stage.span,
+                    ))
+                }
+                .None => {
+                    let name = p.text_of(stage)
+                    .Err(diag(
+                        .UnsupportedApi,
+                        "unsupported pipe stage: ${name}",
+                        "use an Effect combinator such as Effect.map(fn) or an imported tool",
+                        stage.span,
+                    ))
+                }
             }
         }
     }
@@ -3256,7 +3308,7 @@ priv fn Parser.parse_pipe_effect(
     }
     let first_tok = p.at(0)
     let mut_prev_is_effect = p.starts_effect_expr()
-        || (first_tok.kind == TokenKind.Ident && p.text_of(first_tok) == "pipe")
+        || (first_tok.kind == TokenKind.Ident && p.text_idx_is(first_tok.text, "pipe"))
     let mut_current: u32 = if mut_prev_is_effect {
         p.parse_effect(allow_tools)?
     } else {
@@ -3333,8 +3385,7 @@ priv fn Parser.parse_pipe_decode_stage(mut p: Parser) -> Result<(u32, Span), Dia
             stage.span,
         ))
     }
-    let name = p.text_of(stage)
-    if name == "Effect" {
+    if p.text_idx_is(stage.text, "Effect") {
         return .Err(diag(
             .UnsupportedApi,
             "pipe with Effect combinators is an Effect expression",
@@ -3342,7 +3393,8 @@ priv fn Parser.parse_pipe_decode_stage(mut p: Parser) -> Result<(u32, Span), Dia
             stage.span,
         ))
     }
-    if name != "Schema" {
+    if !p.text_idx_is(stage.text, "Schema") {
+        let name = p.text_of(stage)
         return .Err(diag(
             .UnsupportedApi,
             "unsupported pipe stage: ${name}",
@@ -3361,8 +3413,9 @@ priv fn Parser.parse_pipe_decode_stage(mut p: Parser) -> Result<(u32, Span), Dia
     if p.at(1).kind != TokenKind.Dot || p.at(2).kind != TokenKind.Ident {
         return .Err(schema_runtime_value_diag(stage.span))
     }
-    let member = p.text_of(p.at(2))
-    if member != "decodeUnknownSync" {
+    let member_idx = p.at(2).text
+    if !p.text_idx_is(member_idx, "decodeUnknownSync") {
+        let member = p.text_of(p.at(2))
         return .Err(diag(
             .UnsupportedApi,
             "unsupported pipe stage: Schema.${member}",
@@ -3443,10 +3496,10 @@ priv fn Parser.parse_pipe_expr(mut p: Parser, base: Token) -> Result<u32, Diagno
     }
     let first_tok = p.at(0)
     let first_is_json_parse = first_tok.kind == TokenKind.Ident
-        && p.text_of(first_tok) == "JSON"
+        && p.text_idx_is(first_tok.text, "JSON")
         && p.at(1).kind == TokenKind.Dot
         && p.at(2).kind == TokenKind.Ident
-        && p.text_of(p.at(2)) == "parse"
+        && p.text_idx_is(p.at(2).text, "parse")
     let first_span = first_tok.span
     let mut_prev_is_json = false
     let mut_current: u32 = if first_is_json_parse {
@@ -3539,11 +3592,11 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             base.span,
         ))
     }
-    let base_name = p.text_of(base)
-    if base_name == "pipe" {
+    if p.text_idx_is(base.text, "pipe") {
         return p.parse_pipe_effect(base, allow_tools)
     }
-    if base_name == "Schema" {
+    if p.text_idx_is(base.text, "Schema") {
+        let base_name = p.text_of(base)
         let has_member = p.at(1).kind == TokenKind.Dot && p.at(2).kind == TokenKind.Ident
         let member = if has_member { p.text_of(p.at(2)) } else { "" }
         let api = if has_member {
@@ -3567,7 +3620,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             span,
         ))
     }
-    if base_name == "Schedule" {
+    if p.text_idx_is(base.text, "Schedule") {
         let has_member = p.at(1).kind == TokenKind.Dot && p.at(2).kind == TokenKind.Ident
         let member = if has_member { p.text_of(p.at(2)) } else { "" }
         let api = if has_member { "Schedule.${member}" } else { "Schedule" }
@@ -3588,20 +3641,20 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
         ))
     }
     let imported_tool: Option<u32> = if allow_tools {
-        p.find_imported_tool(base_name)
+        p.find_imported_tool(base.text)
     } else {
         .None
     }
     match imported_tool {
         .Some(_) => {}
         .None => {
-            match p.banned_global(base_name, base.span) {
+            match p.banned_global(base.text, base.span) {
                 .Some(d) => return .Err(d),
                 .None => {}
             }
         }
     }
-    if base_name == "Effect" {
+    if p.text_idx_is(base.text, "Effect") {
         p.advance()
         let dot = p.at(0)
         if dot.kind != TokenKind.Dot {
@@ -3641,7 +3694,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             }
             p.advance()
             let fn_tok = p.at(0)
-            if !(fn_tok.kind == TokenKind.Keyword && p.word_at(0, "function")) {
+            if fn_tok.kind != TokenKind.Function {
                 return .Err(diag(
                     .Syntax,
                     "expected function* () { ... }",
@@ -4039,7 +4092,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
                 api_span,
             ))
         }
-    } else if base_name == "Console" {
+    } else if p.text_idx_is(base.text, "Console") {
         if !p.imported_console {
             return .Err(diag(
                 .UnsupportedApi,
@@ -4095,7 +4148,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             0,
             std.u32.MAX,
         ))
-    } else if base_name == "Clock" {
+    } else if p.text_idx_is(base.text, "Clock") {
         if !p.imported_clock {
             return .Err(diag(
                 .UnsupportedApi,
@@ -4153,7 +4206,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
         }
         let effect = EffectExpr.blank(EffectKind.ClockNow, api_span)
         return .Ok(p.push_effect(effect))
-    } else if base_name == "Ref" {
+    } else if p.text_idx_is(base.text, "Ref") {
         if !p.imported_ref {
             return .Err(diag(
                 .UnsupportedApi,
@@ -4286,7 +4339,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             "allowed Ref APIs: make, get, set, update",
             api_span,
         ))
-    } else if base_name == "Fiber" {
+    } else if p.text_idx_is(base.text, "Fiber") {
         if !p.imported_fiber {
             return .Err(diag(
                 .UnsupportedApi,
@@ -4343,6 +4396,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
     }
     let call = p.at(1)
     if call.kind != TokenKind.LParen {
+        let base_name = p.text_of(base)
         return .Err(diag(
             .Syntax,
             "expected '(' after tool name: ${base_name}",
@@ -4353,8 +4407,9 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
     let tool_id = match imported_tool {
         .Some(id) => id,
         .None => {
-            match p.find_tool(base_name) {
+            match p.find_tool(base.text) {
                 .Some(_) => {
+                    let base_name = p.text_of(base)
                     return .Err(diag(
                         .UnsupportedApi,
                         "tool not imported: ${base_name}",
@@ -4363,6 +4418,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
                     ))
                 }
                 .None => {
+                    let base_name = p.text_of(base)
                     return .Err(diag(
                         .UnknownTool,
                         "unknown tool: ${base_name}",
@@ -4376,6 +4432,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
     p.advance()
     let lp = p.at(0)
     if lp.kind != TokenKind.LParen {
+        let base_name = p.text_of(base)
         return .Err(diag(
             .Syntax,
             "expected '(' after tool name: ${base_name}",
@@ -4472,7 +4529,7 @@ priv fn Parser.parse_decl(mut p: Parser, mutable: bool) -> Result<Stmt, Diagnost
         ))
     }
     p.advance()
-    if p.is_keyword("yield") {
+    if p.at(0).kind == TokenKind.Yield {
         let parsed = p.parse_yield_star_effect()?
         let effect_idx = parsed.0
         let span = kw.span.merge(parsed.1)
@@ -4486,11 +4543,11 @@ priv fn Parser.parse_decl(mut p: Parser, mutable: bool) -> Result<Stmt, Diagnost
         return .Ok(Stmt { kind, span })
     }
     let direct_schema = p.at(0).kind == TokenKind.Ident
-        && p.text_of(p.at(0)) == "Schema"
+        && p.text_idx_is(p.at(0).text, "Schema")
         && p.at(1).kind == TokenKind.Dot
         && p.at(2).kind == TokenKind.Ident
-        && p.text_of(p.at(2)) != "decode"
-        && p.text_of(p.at(2)) != "decodeUnknownSync"
+        && !p.text_idx_is(p.at(2).text, "decode")
+        && !p.text_idx_is(p.at(2).text, "decodeUnknownSync")
     if direct_schema {
         let base_tok = p.at(0)
         let node = p.parse_schema_node(0)?
@@ -4546,8 +4603,7 @@ priv fn Parser.parse_decl(mut p: Parser, mutable: bool) -> Result<Stmt, Diagnost
 
 priv fn Parser.parse_assign(mut p: Parser) -> Result<Stmt, Diagnostic> {
     let name_tok = p.at(0)
-    let name = p.text_of(name_tok)
-    match p.banned_global(name, name_tok.span) {
+    match p.banned_global(name_tok.text, name_tok.span) {
         .Some(d) => return .Err(d),
         .None => {}
     }
@@ -4565,9 +4621,10 @@ priv fn Parser.parse_assign(mut p: Parser) -> Result<Stmt, Diagnostic> {
     }
     p.advance()
     p.advance()
-    let binding = match p.find_local(name) {
+    let binding = match p.find_local(name_tok.text) {
         .Some(b) => b,
         .None => {
+            let name = p.text_of(name_tok)
             return .Err(diag(
                 .Syntax,
                 "undefined local: ${name}",
@@ -4577,6 +4634,7 @@ priv fn Parser.parse_assign(mut p: Parser) -> Result<Stmt, Diagnostic> {
         }
     }
     if !binding.mutable {
+        let name = p.text_of(name_tok)
         return .Err(diag(
             .UnsupportedSyntax,
             "cannot reassign const: ${name}",
@@ -4584,7 +4642,7 @@ priv fn Parser.parse_assign(mut p: Parser) -> Result<Stmt, Diagnostic> {
             name_tok.span,
         ))
     }
-    if p.is_keyword("yield") {
+    if p.at(0).kind == TokenKind.Yield {
         let parsed = p.parse_yield_star_effect()?
         let effect_idx = parsed.0
         let span = name_tok.span.merge(parsed.1)
@@ -4624,7 +4682,7 @@ priv fn Parser.parse_return(mut p: Parser) -> Result<Stmt, Diagnostic> {
             span
         })
     }
-    if same_line && p.is_keyword("yield") && p.at(1).kind == TokenKind.Star {
+    if same_line && p.at(0).kind == TokenKind.Yield && p.at(1).kind == TokenKind.Star {
         let parsed = p.parse_yield_star_effect()?
         let effect_idx = parsed.0
         let span = kw.span.merge(parsed.1)
@@ -4701,9 +4759,9 @@ priv fn parse_if_stmt_inner(mut p: Parser) -> Result<Stmt, Diagnostic> {
     let then_range = parse_block(mut p)?
     let else_range = StmtRange { start: p.stmts.len().to_u32(), len: 0 }
     let selected_else = else_range
-    if p.is_keyword("else") {
+    if p.at(0).kind == TokenKind.Else {
         p.advance()
-        if p.is_keyword("if") {
+        if p.at(0).kind == TokenKind.If {
             let nested = p.parse_if_stmt()?
             let start = p.stmts.len().to_u32()
             p.stmts.push(nested)
@@ -4769,7 +4827,7 @@ priv fn parse_for_stmt_inner(mut p: Parser) -> Result<Stmt, Diagnostic> {
             next.span,
         ))
     }
-    if !(next.kind == TokenKind.Keyword && (p.word_at(0, "const") || p.word_at(0, "let"))) {
+    if !(next.kind == TokenKind.Const || next.kind == TokenKind.Let) {
         if next.kind == TokenKind.Ident && p.word_at(1, "in") {
             return .Err(diag(
                 .UnsupportedSyntax,
@@ -4793,7 +4851,7 @@ priv fn parse_for_stmt_inner(mut p: Parser) -> Result<Stmt, Diagnostic> {
             next.span,
         ))
     }
-    let mutable = p.word_at(0, "let")
+    let mutable = p.at(0).kind == TokenKind.Let
     p.advance()
     let name_tok = p.at(0)
     if name_tok.kind == TokenKind.LBrace || name_tok.kind == TokenKind.LBracket {
@@ -4893,53 +4951,41 @@ priv fn Parser.parse_statement(mut p: Parser) -> Result<Stmt, Diagnostic> {
     if p.arrow_ahead() {
         return .Err(p.arrow_escape_diag(t))
     }
-    if t.kind == TokenKind.Keyword {
-        if p.word_at(0, "const") {
-            return p.parse_decl(false)
-        } else if p.word_at(0, "let") {
-            return p.parse_decl(true)
-        } else if p.word_at(0, "return") {
-            return p.parse_return()
-        } else if p.word_at(0, "if") {
-            return p.parse_if_stmt()
-        } else if p.word_at(0, "for") {
-            return p.parse_for_stmt()
-        } else if p.word_at(0, "break") {
-            return p.parse_loop_control(true)
-        } else if p.word_at(0, "continue") {
-            return p.parse_loop_control(false)
-        } else if p.word_at(0, "yield") {
-            return p.parse_yield()
-        } else if p.word_at(0, "function") {
-            return .Err(diag(
+    if is_word_keyword(t.kind) {
+        return match t.kind {
+            .Const => p.parse_decl(false),
+            .Let => p.parse_decl(true),
+            .Return => p.parse_return(),
+            .If => p.parse_if_stmt(),
+            .For => p.parse_for_stmt(),
+            .Break => p.parse_loop_control(true),
+            .Continue => p.parse_loop_control(false),
+            .Yield => p.parse_yield(),
+            .Function => .Err(diag(
                 .UnsupportedSyntax,
                 "unsupported: function declaration",
                 "only Effect.gen(function* () { ... }) is allowed",
                 t.span,
-            ))
-        } else if p.word_at(0, "import") {
-            return .Err(diag(
+            )),
+            .Import => .Err(diag(
                 .Syntax,
                 "imports must appear before the program",
                 "move all import statements to the top of the file",
                 t.span,
-            ))
-        } else if p.word_at(0, "export") {
-            return .Err(diag(
+            )),
+            .Export => .Err(diag(
                 .UnsupportedSyntax,
                 "unsupported: export inside Effect.gen",
                 "only one export default <effect> at the program entry is allowed",
                 t.span,
-            ))
-        } else {
-            return .Err(p.unsupported_token(t))
+            )),
+            _ => .Err(p.unsupported_token(t)),
         }
     }
     if t.kind == TokenKind.RejectedKeyword || t.kind == TokenKind.RejectedOp || t.kind == TokenKind.FatArrow {
         return .Err(p.unsupported_token(t))
     }
     if t.kind == TokenKind.Ident {
-        let name = p.text_of(t)
         let next = p.at(1)
         if next.kind == TokenKind.Equal {
             return p.parse_assign()
@@ -4956,7 +5002,7 @@ priv fn Parser.parse_statement(mut p: Parser) -> Result<Stmt, Diagnostic> {
                 t.span,
             ))
         }
-        match p.banned_global(name, t.span) {
+        match p.banned_global(t.text, t.span) {
             .Some(d) => return .Err(d),
             .None => {}
         }
@@ -5038,7 +5084,7 @@ priv fn parse_block_inner(mut p: Parser) -> Result<StmtRange, Diagnostic> {
 }
 
 priv fn Parser.parse_import(mut p: Parser) -> Result<(), Diagnostic> {
-    let kw = p.expect_keyword("import")?
+    let kw = p.expect_kind(TokenKind.Import, "'import'")?
     let cur = p.at(0)
     if cur.kind == TokenKind.Star {
         return .Err(diag(
@@ -5106,7 +5152,6 @@ priv fn Parser.parse_import(mut p: Parser) -> Result<(), Diagnostic> {
             ))
         }
         p.advance()
-        let name = p.text_of(name_tok)
         if p.at(0).kind == TokenKind.Ident && p.word_at(0, "as") {
             return .Err(diag(
                 .UnsupportedSyntax,
@@ -5115,7 +5160,7 @@ priv fn Parser.parse_import(mut p: Parser) -> Result<(), Diagnostic> {
                 p.at(0).span,
             ))
         }
-        specs.push(ImportSpec { name, span: name_tok.span })
+        specs.push(ImportSpec { name_idx: name_tok.text, span: name_tok.span })
         let sep = p.at(0)
         if sep.kind == TokenKind.Comma {
             p.advance()
@@ -5136,7 +5181,7 @@ priv fn Parser.parse_import(mut p: Parser) -> Result<(), Diagnostic> {
         }
     }
     let _ = p.expect_kind(TokenKind.RBrace, "'}' closing import list")?
-    let _ = p.expect_keyword("from")?
+    let _ = p.expect_kind(TokenKind.From, "'from'")?
     let module_tok = p.at(0)
     if module_tok.kind != TokenKind.Str {
         return .Err(diag(
@@ -5147,47 +5192,48 @@ priv fn Parser.parse_import(mut p: Parser) -> Result<(), Diagnostic> {
         ))
     }
     p.advance()
-    let module = p.text_of(module_tok)
-    if module == "effect" {
+    if p.text_idx_is(module_tok.text, "effect") {
         for spec in specs {
-            if spec.name == "Effect" {
+            if p.text_idx_is(spec.name_idx, "Effect") {
                 p.imported_effect = true
-            } else if spec.name == "Console" {
+            } else if p.text_idx_is(spec.name_idx, "Console") {
                 p.imported_console = true
-            } else if spec.name == "Clock" {
+            } else if p.text_idx_is(spec.name_idx, "Clock") {
                 p.imported_clock = true
-            } else if spec.name == "Ref" {
+            } else if p.text_idx_is(spec.name_idx, "Ref") {
                 p.imported_ref = true
-            } else if spec.name == "Fiber" {
+            } else if p.text_idx_is(spec.name_idx, "Fiber") {
                 p.imported_fiber = true
-            } else if spec.name == "Schedule" {
+            } else if p.text_idx_is(spec.name_idx, "Schedule") {
                 p.imported_schedule = true
-            } else if spec.name == "Schema" {
+            } else if p.text_idx_is(spec.name_idx, "Schema") {
                 p.imported_schema = true
-            } else if spec.name == "pipe" {
+            } else if p.text_idx_is(spec.name_idx, "pipe") {
                 p.imported_pipe = true
             } else {
+                let spec_name = p.text_idx_view(spec.name_idx)
                 return .Err(diag(
                     .UnsupportedApi,
-                    "unsupported effect import: ${spec.name}",
+                    "unsupported effect import: ${spec_name}",
                     "allowed effect imports: Effect, Console, Clock, Ref, Fiber, Schedule, Schema, pipe",
                     spec.span,
                 ))
             }
         }
-    } else if module == "tools" {
+    } else if p.text_idx_is(module_tok.text, "tools") {
         for spec in specs {
-            match p.find_tool(spec.name) {
+            match p.find_tool(spec.name_idx) {
                 .Some(id) => {
-                    match p.find_imported_tool(spec.name) {
+                    match p.find_imported_tool(spec.name_idx) {
                         .Some(_) => {}
                         .None => p.imported_tools.push(id),
                     }
                 }
                 .None => {
+                    let spec_name = p.text_idx_view(spec.name_idx)
                     return .Err(diag(
                         .UnknownTool,
-                        "unknown tool: ${spec.name}",
+                        "unknown tool: ${spec_name}",
                         p.tools_hint(),
                         spec.span,
                     ))
@@ -5195,6 +5241,7 @@ priv fn Parser.parse_import(mut p: Parser) -> Result<(), Diagnostic> {
             }
         }
     } else {
+        let module = p.text_of(module_tok)
         return .Err(diag(
             .UnsupportedApi,
             "unsupported module: \"${module}\"",
@@ -5211,16 +5258,16 @@ priv fn Parser.parse_import(mut p: Parser) -> Result<(), Diagnostic> {
 priv fn parse_program(mut p: Parser) -> Result<ProgramAst, Diagnostic> {
     let imports_done = false
     while !imports_done {
-        if p.is_keyword("import") {
+        if p.at(0).kind == TokenKind.Import {
             p.parse_import()?
         } else {
             imports_done = true
         }
     }
     let has_export_default = false
-    if p.is_keyword("export") {
+    if p.at(0).kind == TokenKind.Export {
         let export_tok = p.advance()
-        if p.is_keyword("default") {
+        if p.at(0).kind == TokenKind.Default {
             p.advance()
             has_export_default = true
         } else {
@@ -5247,7 +5294,7 @@ priv fn parse_program(mut p: Parser) -> Result<ProgramAst, Diagnostic> {
     }
     let tail = p.at(0)
     if tail.kind != TokenKind.Eof {
-        if tail.kind == TokenKind.Keyword && p.word_at(0, "import") {
+        if tail.kind == TokenKind.Import {
             return .Err(diag(
                 .Syntax,
                 "imports must appear before the program",
