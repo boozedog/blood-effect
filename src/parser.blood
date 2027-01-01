@@ -52,6 +52,7 @@ priv struct Parser {
     loop_depth: u32
 }
 
+@inline(never)
 priv fn Parser.enter_nesting(mut p: Parser, span: Span) -> Result<(), Diagnostic> {
     if p.nest_depth >= 64 {
         return .Err(diag(
@@ -65,12 +66,14 @@ priv fn Parser.enter_nesting(mut p: Parser, span: Span) -> Result<(), Diagnostic
     .Ok(())
 }
 
+@inline(never)
 priv fn Parser.leave_nesting(mut p: Parser) {
     if p.nest_depth > 0 {
         p.nest_depth -= 1
     }
 }
 
+@inline(never)
 priv fn Parser.leave_chain(mut p: Parser, count: u32) {
     let i: u32 = 0
     while i < count {
@@ -100,6 +103,7 @@ priv fn valid_tool_name(name: str) -> bool {
     ok
 }
 
+@inline(never)
 priv fn list_has_str(xs: Vec<str>, needle: str) -> bool {
     for x in xs {
         if x == needle {
@@ -153,6 +157,7 @@ priv fn validate_registry(registry: Registry) -> Result<(), Diagnostic> {
     .Ok(())
 }
 
+@inline(never)
 priv fn missing_token() -> Token {
     Token { kind: TokenKind.Eof, span: zero_span(), text: std.u32.MAX }
 }
@@ -175,6 +180,7 @@ priv fn Parser.at(p: Parser, offset: u64) -> Token {
     }
 }
 
+@inline(never)
 priv fn Parser.previous(p: Parser) -> Token {
     if p.pos == 0 {
         missing_token()
@@ -194,6 +200,7 @@ priv fn Parser.advance(mut p: Parser) -> Token {
     t
 }
 
+@inline(never)
 priv fn Parser.text_of(p: Parser, tok: Token) -> str {
     let idx = tok.text.to_u64()
     if idx < p.strings.len() {
@@ -206,6 +213,7 @@ priv fn Parser.text_of(p: Parser, tok: Token) -> str {
     }
 }
 
+@inline(never)
 priv fn Parser.text_idx_is(p: Parser, idx: u32, word: str) -> bool {
     let i = idx.to_u64()
     if i < p.strings.len() {
@@ -218,6 +226,7 @@ priv fn Parser.text_idx_is(p: Parser, idx: u32, word: str) -> bool {
     }
 }
 
+@inline(never)
 priv fn Parser.word_at(p: Parser, offset: u64, word: str) -> bool {
     let t = p.at(offset)
     if t.kind == TokenKind.Ident || t.kind == TokenKind.Keyword || t.kind == TokenKind.RejectedKeyword {
@@ -227,10 +236,12 @@ priv fn Parser.word_at(p: Parser, offset: u64, word: str) -> bool {
     }
 }
 
+@inline(never)
 priv fn Parser.is_keyword(p: Parser, word: str) -> bool {
     p.at(0).kind == TokenKind.Keyword && p.word_at(0, word)
 }
 
+@inline(never)
 priv fn Parser.expect_kind(mut p: Parser, kind: TokenKind, what: str) -> Result<Token, Diagnostic> {
     let t = p.at(0)
     if t.kind == kind {
@@ -246,6 +257,7 @@ priv fn Parser.expect_kind(mut p: Parser, kind: TokenKind, what: str) -> Result<
     }
 }
 
+@inline(never)
 priv fn Parser.expect_keyword(mut p: Parser, word: str) -> Result<Token, Diagnostic> {
     let t = p.at(0)
     if t.kind == TokenKind.Keyword && p.word_at(0, word) {
@@ -261,6 +273,7 @@ priv fn Parser.expect_keyword(mut p: Parser, word: str) -> Result<Token, Diagnos
     }
 }
 
+@inline(never)
 priv fn Parser.expect_ident(mut p: Parser, what: str) -> Result<Token, Diagnostic> {
     let t = p.at(0)
     if t.kind == TokenKind.Ident {
@@ -278,6 +291,7 @@ priv fn Parser.expect_ident(mut p: Parser, what: str) -> Result<Token, Diagnosti
     }
 }
 
+@inline(never)
 priv fn Parser.unsupported_token(p: Parser, tok: Token) -> Diagnostic {
     if tok.kind == TokenKind.RejectedKeyword || tok.kind == TokenKind.Keyword {
         let word = p.text_of(tok)
@@ -346,6 +360,7 @@ priv fn Parser.unsupported_token(p: Parser, tok: Token) -> Diagnostic {
     }
 }
 
+@inline(never)
 priv fn Parser.banned_global(p: Parser, name: str, span: Span) -> Option<Diagnostic> {
     let _ = p
     if name == "eval" {
@@ -387,6 +402,7 @@ priv fn Parser.banned_global(p: Parser, name: str, span: Span) -> Option<Diagnos
     }
 }
 
+@inline(never)
 priv fn Parser.find_local(p: Parser, name: str) -> Option<Local> {
     let found = Option<Local>.None
     for entry in p.locals {
@@ -397,6 +413,7 @@ priv fn Parser.find_local(p: Parser, name: str) -> Option<Local> {
     found
 }
 
+@inline(never)
 priv fn Parser.find_local_at_depth(p: Parser, name: str, depth: u32) -> Option<Local> {
     let found = Option<Local>.None
     for entry in p.locals {
@@ -407,6 +424,7 @@ priv fn Parser.find_local_at_depth(p: Parser, name: str, depth: u32) -> Option<L
     found
 }
 
+@inline(never)
 priv fn Parser.find_tool(p: Parser, name: str) -> Option<u32> {
     let i: u32 = 0
     for t in p.tools {
@@ -418,6 +436,7 @@ priv fn Parser.find_tool(p: Parser, name: str) -> Option<u32> {
     .None
 }
 
+@inline(never)
 priv fn Parser.find_imported_tool(p: Parser, name: str) -> Option<u32> {
     for id in p.imported_tools {
         let idx = id.to_u64()
@@ -435,6 +454,7 @@ priv fn Parser.find_imported_tool(p: Parser, name: str) -> Option<u32> {
     .None
 }
 
+@inline(never)
 priv fn Parser.has_service(p: Parser, name: str) -> bool {
     for s in p.services {
         if s == name {
@@ -444,6 +464,7 @@ priv fn Parser.has_service(p: Parser, name: str) -> bool {
     false
 }
 
+@inline(never)
 priv fn Parser.tools_hint(p: Parser) -> str {
     if p.tools.is_empty() {
         "registered tools: (none)"
@@ -456,6 +477,7 @@ priv fn Parser.tools_hint(p: Parser) -> str {
     }
 }
 
+@inline(never)
 priv fn Parser.declare_local(
     mut p: Parser,
     tok: Token,
@@ -502,6 +524,7 @@ priv fn Parser.push_expr(mut p: Parser, kind: ExprKind, span: Span) -> u32 {
     idx
 }
 
+@inline(never)
 priv fn Parser.expr_span(p: Parser, idx: u32) -> Span {
     match p.exprs.get_cloned(idx.to_u64()) {
         .Some(e) => e.span,
@@ -545,22 +568,11 @@ priv fn Parser.proto_key_name(p: Parser, idx: u32) -> Option<str> {
     }
 }
 
-priv fn Parser.push_effect(mut p: Parser, move effect: EffectExpr) -> u32 {
-    let idx = p.effects.len().to_u32()
-    p.effects.push(effect)
-    idx
-}
-
-priv fn Parser.push_expr_effect(
-    mut p: Parser,
-    kind: EffectKind,
-    span: Span,
-    expr: u32,
-) -> u32 {
-    let effect = EffectExpr {
+priv fn EffectExpr.blank(kind: EffectKind, span: Span) -> EffectExpr {
+    EffectExpr {
         kind
         span
-        expr
+        expr: 0
         start: 0
         len: 0
         name_idx: 0
@@ -573,34 +585,38 @@ priv fn Parser.push_expr_effect(
         expr2: 0
         second_effect: 0
     }
+}
+
+@inline(never)
+priv fn Parser.push_effect(mut p: Parser, move effect: EffectExpr) -> u32 {
+    let idx = p.effects.len().to_u32()
+    p.effects.push(effect)
+    idx
+}
+
+@inline(never)
+priv fn Parser.push_expr_effect(
+    mut p: Parser,
+    kind: EffectKind,
+    span: Span,
+    expr: u32,
+) -> u32 {
+    let effect = EffectExpr { expr, ..EffectExpr.blank(kind, span) }
     p.push_effect(effect)
 }
 
+@inline(never)
 priv fn Parser.push_first_effect(
     mut p: Parser,
     kind: EffectKind,
     span: Span,
     first_effect: u32,
 ) -> u32 {
-    let effect = EffectExpr {
-        kind
-        span
-        expr: 0
-        start: 0
-        len: 0
-        name_idx: 0
-        tool_idx: std.u32.MAX
-        first_effect
-        second_kind: .None
-        second_idx: 0
-        concurrency_expr: 0
-        has_concurrency: false
-        expr2: 0
-        second_effect: 0
-    }
+    let effect = EffectExpr { first_effect, ..EffectExpr.blank(kind, span) }
     p.push_effect(effect)
 }
 
+@inline(never)
 priv fn Parser.push_binary_effect(
     mut p: Parser,
     kind: EffectKind,
@@ -610,24 +626,15 @@ priv fn Parser.push_binary_effect(
     second_idx: u32,
 ) -> u32 {
     let effect = EffectExpr {
-        kind
-        span
-        expr: 0
-        start: 0
-        len: 0
-        name_idx: 0
-        tool_idx: std.u32.MAX
-        first_effect
-        second_kind
-        second_idx
-        concurrency_expr: 0
-        has_concurrency: false
-        expr2: 0
-        second_effect: 0
+        first_effect,
+        second_kind,
+        second_idx,
+        ..EffectExpr.blank(kind, span)
     }
     p.push_effect(effect)
 }
 
+@inline(never)
 priv fn Parser.push_call_effect(
     mut p: Parser,
     kind: EffectKind,
@@ -638,24 +645,16 @@ priv fn Parser.push_call_effect(
     tool_idx: u32,
 ) -> u32 {
     let effect = EffectExpr {
-        kind
-        span
-        expr: 0
-        start
-        len
-        name_idx
-        tool_idx
-        first_effect: 0
-        second_kind: .None
-        second_idx: 0
-        concurrency_expr: 0
-        has_concurrency: false
-        expr2: 0
-        second_effect: 0
+        start,
+        len,
+        name_idx,
+        tool_idx,
+        ..EffectExpr.blank(kind, span)
     }
     p.push_effect(effect)
 }
 
+@inline(never)
 priv fn Parser.effect_span(p: Parser, idx: u32) -> Span {
     match p.effects.get_view(idx.to_u64()) {
         .Some(e) => e.span
@@ -663,6 +662,7 @@ priv fn Parser.effect_span(p: Parser, idx: u32) -> Span {
     }
 }
 
+@inline(never)
 priv fn Parser.finish_statement(mut p: Parser, end_span: Span) -> Result<(), Diagnostic> {
     let cur = p.at(0)
     if cur.kind == TokenKind.Semi {
@@ -856,12 +856,14 @@ priv fn Parser.parse_schedule_expr(mut p: Parser, base: Token) -> Result<u32, Di
     ))
 }
 
+@inline(never)
 priv fn Parser.push_schema(mut p: Parser, kind: SchemaKind) -> u32 {
     let idx = p.schemas.len().to_u32()
     p.schemas.push(SchemaNode { kind })
     idx
 }
 
+@inline(never)
 priv fn Parser.schema_is_primitive(p: Parser, idx: u32) -> bool {
     match p.schemas.get_cloned(idx.to_u64()) {
         .Some(n) => match n.kind {
@@ -872,6 +874,7 @@ priv fn Parser.schema_is_primitive(p: Parser, idx: u32) -> bool {
     }
 }
 
+@inline(never)
 priv fn Parser.parse_schema_node(mut p: Parser, depth: u32) -> Result<u32, Diagnostic> {
     let t = p.at(0)
     if t.kind != TokenKind.Ident || p.text_of(t) != "Schema" {
@@ -1114,6 +1117,7 @@ priv fn Parser.parse_schema_node(mut p: Parser, depth: u32) -> Result<u32, Diagn
     ))
 }
 
+@inline(never)
 priv fn Parser.parse_schema_arg(mut p: Parser) -> Result<u32, Diagnostic> {
     let t = p.at(0)
     if t.kind != TokenKind.Ident {
@@ -1235,6 +1239,7 @@ priv fn Parser.parse_schema_decode(mut p: Parser, base: Token) -> Result<u32, Di
     ))
 }
 
+@inline(never)
 priv fn Parser.parse_json_parse_input(mut p: Parser) -> Result<u32, Diagnostic> {
     let input_tok = p.at(0)
     if !(input_tok.kind == TokenKind.Ident && p.text_of(input_tok) == "JSON"
@@ -1371,6 +1376,7 @@ priv fn Parser.parse_schema_decode_unknown_sync(
     ))
 }
 
+@inline(never)
 priv fn schema_runtime_value_diag(span: Span) -> Diagnostic {
     diag(
         .UnsupportedApi,
@@ -1456,13 +1462,14 @@ priv fn Parser.parse_schema_expr(mut p: Parser, base: Token) -> Result<u32, Diag
 
 priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
     let t = p.at(0)
-    if t.kind == TokenKind.Int {
+    if t.kind == TokenKind.Int || t.kind == TokenKind.Float {
         p.advance()
-        let idx = p.push_expr(ExprKind.Number { lexeme: t.text, number_kind: NumberKind.Int }, t.span)
-        return .Ok(idx)
-    } else if t.kind == TokenKind.Float {
-        p.advance()
-        let idx = p.push_expr(ExprKind.Number { lexeme: t.text, number_kind: NumberKind.Float }, t.span)
+        let number_kind: NumberKind = if t.kind == TokenKind.Int {
+            NumberKind.Int
+        } else {
+            NumberKind.Float
+        }
+        let idx = p.push_expr(ExprKind.Number { lexeme: t.text, number_kind }, t.span)
         return .Ok(idx)
     } else if t.kind == TokenKind.Str {
         p.advance()
@@ -1470,12 +1477,9 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
         return .Ok(idx)
     } else if t.kind == TokenKind.Keyword {
         let word = p.text_of(t)
-        if word == "true" {
+        if word == "true" || word == "false" {
             p.advance()
-            return .Ok(p.push_expr(ExprKind.Bool { value: true }, t.span))
-        } else if word == "false" {
-            p.advance()
-            return .Ok(p.push_expr(ExprKind.Bool { value: false }, t.span))
+            return .Ok(p.push_expr(ExprKind.Bool { value: word == "true" }, t.span))
         } else if word == "null" {
             p.advance()
             return .Ok(p.push_expr(ExprKind.Null, t.span))
@@ -2010,6 +2014,7 @@ priv fn Parser.parse_postfix(mut p: Parser) -> Result<u32, Diagnostic> {
     .Ok(result)
 }
 
+@inline(never)
 priv fn Parser.parse_unary(mut p: Parser) -> Result<u32, Diagnostic> {
     p.enter_nesting(p.at(0).span)?
     let result = parse_unary_inner(mut p)
@@ -2042,6 +2047,7 @@ priv fn parse_unary_inner(mut p: Parser) -> Result<u32, Diagnostic> {
     }
 }
 
+@inline(never)
 priv fn Parser.parse_mul(mut p: Parser) -> Result<u32, Diagnostic> {
     let lhs = p.parse_unary()?
     let result = lhs
@@ -2065,6 +2071,7 @@ priv fn Parser.parse_mul(mut p: Parser) -> Result<u32, Diagnostic> {
     .Ok(result)
 }
 
+@inline(never)
 priv fn Parser.parse_add(mut p: Parser) -> Result<u32, Diagnostic> {
     let lhs = p.parse_mul()?
     let result = lhs
@@ -2082,6 +2089,7 @@ priv fn Parser.parse_add(mut p: Parser) -> Result<u32, Diagnostic> {
     .Ok(result)
 }
 
+@inline(never)
 priv fn Parser.parse_relational(mut p: Parser) -> Result<u32, Diagnostic> {
     let lhs = p.parse_add()?
     let result = lhs
@@ -2107,6 +2115,7 @@ priv fn Parser.parse_relational(mut p: Parser) -> Result<u32, Diagnostic> {
     .Ok(result)
 }
 
+@inline(never)
 priv fn Parser.parse_equality(mut p: Parser) -> Result<u32, Diagnostic> {
     let lhs = p.parse_relational()?
     let result = lhs
@@ -2124,6 +2133,7 @@ priv fn Parser.parse_equality(mut p: Parser) -> Result<u32, Diagnostic> {
     .Ok(result)
 }
 
+@inline(never)
 priv fn Parser.parse_and(mut p: Parser) -> Result<u32, Diagnostic> {
     let lhs = p.parse_equality()?
     let result = lhs
@@ -2183,6 +2193,7 @@ priv fn parse_expr_inner(mut p: Parser) -> Result<u32, Diagnostic> {
     .Ok(idx)
 }
 
+@inline(never)
 priv fn Parser.arrow_ahead(p: Parser) -> bool {
     let t0 = p.at(0)
     if t0.kind == TokenKind.Ident && p.at(1).kind == TokenKind.FatArrow {
@@ -2211,6 +2222,7 @@ priv fn Parser.arrow_ahead(p: Parser) -> bool {
     false
 }
 
+@inline(never)
 priv fn Parser.arrow_escape_diag(p: Parser, tok: Token) -> Diagnostic {
     let _ = p
     diag(
@@ -2221,6 +2233,7 @@ priv fn Parser.arrow_escape_diag(p: Parser, tok: Token) -> Diagnostic {
     )
 }
 
+@inline(never)
 priv fn Parser.starts_effect_expr(p: Parser) -> bool {
     let t = p.at(0)
     if t.kind != TokenKind.Ident {
@@ -2243,6 +2256,7 @@ priv fn Parser.starts_effect_expr(p: Parser) -> bool {
     false
 }
 
+@inline(never)
 priv fn Parser.bind_callback_param(mut p: Parser, tok: Token) -> Result<u32, Diagnostic> {
     let name = p.text_of(tok)
     let reserved = name == "Effect"
@@ -2283,6 +2297,7 @@ priv fn Parser.bind_callback_param(mut p: Parser, tok: Token) -> Result<u32, Dia
     .Ok(name_idx)
 }
 
+@inline(never)
 priv fn Parser.parse_arrow_callback(
     mut p: Parser,
     effect_body: bool,
@@ -2468,6 +2483,7 @@ priv fn parse_arrow_callback_inner(
     .Ok(idx)
 }
 
+@inline(never)
 priv fn Parser.range_definitely_returns(
     p: Parser,
     start: u32,
@@ -2549,11 +2565,13 @@ priv fn Parser.validate_callback_arity(
     }
 }
 
+@inline(never)
 priv fn is_effect_combinator(member: str) -> bool {
     member == "map" || member == "flatMap" || member == "andThen"
         || member == "catchAll" || member == "catch" || member == "orElse"
 }
 
+@inline(never)
 priv fn effect_combinator_kind(member: str) -> EffectKind {
     if member == "map" {
         EffectKind.Map
@@ -2599,6 +2617,7 @@ priv fn Parser.parse_combinator_effect(
     p.parse_combinator_effect_rest(base, member, kind, effect_body, first_effect)
 }
 
+@inline(never)
 priv fn Parser.parse_combinator_effect_rest(
     mut p: Parser,
     base: Token,
@@ -2660,6 +2679,7 @@ priv fn Parser.parse_combinator_effect_rest(
     ))
 }
 
+@inline(never)
 priv fn Parser.parse_timeout_effect_rest(
     mut p: Parser,
     base: Token,
@@ -2693,24 +2713,14 @@ priv fn Parser.parse_timeout_effect_rest(
     }
     p.advance()
     let effect = EffectExpr {
-        kind: EffectKind.Timeout
-        span: base.span.merge(close.span)
-        expr: duration
-        start: 0
-        len: 0
-        name_idx: 0
-        tool_idx: std.u32.MAX
-        first_effect
-        second_kind: .None
-        second_idx: 0
-        concurrency_expr: 0
-        has_concurrency: false
-        expr2: 0
-        second_effect: 0
+        expr: duration,
+        first_effect,
+        ..EffectExpr.blank(EffectKind.Timeout, base.span.merge(close.span))
     }
     .Ok(p.push_effect(effect))
 }
 
+@inline(never)
 priv fn Parser.parse_retry_effect_rest(
     mut p: Parser,
     base: Token,
@@ -2758,6 +2768,7 @@ priv fn Parser.parse_retry_effect_rest(
     ))
 }
 
+@inline(never)
 priv fn Parser.parse_concurrency_options(
     mut p: Parser,
 ) -> Result<(u32, bool, Span), Diagnostic> {
@@ -2883,6 +2894,7 @@ priv fn Parser.parse_args_list(mut p: Parser, callee: str) -> Result<(u32, u32, 
     .Ok((start, len, close))
 }
 
+@inline(never)
 priv fn Parser.parse_single_expr_call(
     mut p: Parser,
     what: str,
@@ -2927,6 +2939,7 @@ priv fn Parser.parse_single_expr_call(
     .Ok((value, close.span))
 }
 
+@inline(never)
 priv fn Parser.parse_single_effect_call(
     mut p: Parser,
     what: str,
@@ -3696,20 +3709,9 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             }
             p.advance()
             let effect = EffectExpr {
-                kind: EffectKind.Gen
-                span: base.span.merge(close.span)
-                expr: 0
-                start: block.start
-                len: block.len
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect: 0
-                second_kind: .None
-                second_idx: 0
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: 0
-                second_effect: 0
+                start: block.start,
+                len: block.len,
+                ..EffectExpr.blank(EffectKind.Gen, base.span.merge(close.span))
             }
             return .Ok(p.push_effect(effect))
         } else if member == "forkChild" {
@@ -3827,20 +3829,11 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             }
             let len = p.list_items.len().to_u32() - start
             let effect = EffectExpr {
-                kind: EffectKind.All
-                span: base.span.merge(close.span)
-                expr: 0
-                start
-                len
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect: 0
-                second_kind: .None
-                second_idx: 0
-                concurrency_expr: mut_concurrency_expr
-                has_concurrency: mut_has_concurrency
-                expr2: 0
-                second_effect: 0
+                start,
+                len,
+                concurrency_expr: mut_concurrency_expr,
+                has_concurrency: mut_has_concurrency,
+                ..EffectExpr.blank(EffectKind.All, base.span.merge(close.span))
             }
             return .Ok(p.push_effect(effect))
         } else if member == "forEach" {
@@ -3926,20 +3919,12 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             p.advance()
             let _ = mut_end_span
             let effect = EffectExpr {
-                kind: EffectKind.ForEach
-                span: base.span.merge(close.span)
-                expr: array_expr
-                start: 0
-                len: 0
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect: 0
-                second_kind: .Callback
-                second_idx: cb_idx
-                concurrency_expr: mut_concurrency_expr
-                has_concurrency: mut_has_concurrency
-                expr2: 0
-                second_effect: 0
+                expr: array_expr,
+                second_kind: .Callback,
+                second_idx: cb_idx,
+                concurrency_expr: mut_concurrency_expr,
+                has_concurrency: mut_has_concurrency,
+                ..EffectExpr.blank(EffectKind.ForEach, base.span.merge(close.span))
             }
             return .Ok(p.push_effect(effect))
         } else if member == "race" {
@@ -3984,20 +3969,9 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             }
             p.advance()
             let effect = EffectExpr {
-                kind: EffectKind.Race
-                span: base.span.merge(close.span)
-                expr: 0
-                start: 0
-                len: 0
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect
-                second_kind: .None
-                second_idx: 0
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: 0
-                second_effect
+                first_effect,
+                second_effect,
+                ..EffectExpr.blank(EffectKind.Race, base.span.merge(close.span))
             }
             return .Ok(p.push_effect(effect))
         } else if member == "timeout" {
@@ -4177,22 +4151,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
                 call.span,
             ))
         }
-        let effect = EffectExpr {
-            kind: EffectKind.ClockNow
-            span: api_span
-            expr: 0
-            start: 0
-            len: 0
-            name_idx: 0
-            tool_idx: std.u32.MAX
-            first_effect: 0
-            second_kind: .None
-            second_idx: 0
-            concurrency_expr: 0
-            has_concurrency: false
-            expr2: 0
-            second_effect: 0
-        }
+        let effect = EffectExpr.blank(EffectKind.ClockNow, api_span)
         return .Ok(p.push_effect(effect))
     } else if base_name == "Ref" {
         if !p.imported_ref {
@@ -4228,20 +4187,9 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
         if member == "set" {
             let parsed = p.parse_two_expr_call("Ref.set")?
             let effect = EffectExpr {
-                kind: EffectKind.RefSet
-                span: api_span.merge(parsed.2)
-                expr: parsed.0
-                start: 0
-                len: 0
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect: 0
-                second_kind: .None
-                second_idx: 0
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: parsed.1
-                second_effect: 0
+                expr: parsed.0,
+                expr2: parsed.1,
+                ..EffectExpr.blank(EffectKind.RefSet, api_span.merge(parsed.2))
             }
             return .Ok(p.push_effect(effect))
         }
@@ -4325,20 +4273,10 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             }
             p.advance()
             let effect = EffectExpr {
-                kind: EffectKind.RefUpdate
-                span: api_span.merge(close.span)
-                expr: ref_expr
-                start: 0
-                len: 0
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect: 0
-                second_kind: .Callback
-                second_idx: cb_idx
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: 0
-                second_effect: 0
+                expr: ref_expr,
+                second_kind: .Callback,
+                second_idx: cb_idx,
+                ..EffectExpr.blank(EffectKind.RefUpdate, api_span.merge(close.span))
             }
             return .Ok(p.push_effect(effect))
         }
@@ -4481,6 +4419,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
     ))
 }
 
+@inline(never)
 priv fn Parser.parse_yield_star_effect(mut p: Parser) -> Result<(u32, Span), Diagnostic> {
     let kw = p.at(0)
     if !p.in_gen {
@@ -4507,6 +4446,7 @@ priv fn Parser.parse_yield_star_effect(mut p: Parser) -> Result<(u32, Span), Dia
     .Ok((effect_idx, span))
 }
 
+@inline(never)
 priv fn Parser.parse_decl(mut p: Parser, mutable: bool) -> Result<Stmt, Diagnostic> {
     let kw = p.advance()
     let next = p.at(0)
@@ -4718,6 +4658,7 @@ priv fn Parser.parse_yield(mut p: Parser) -> Result<Stmt, Diagnostic> {
     .Ok(Stmt { kind: StmtKind.Yield { effect: effect_idx }, span })
 }
 
+@inline(never)
 priv fn Parser.parse_if_stmt(mut p: Parser) -> Result<Stmt, Diagnostic> {
     p.enter_nesting(p.at(0).span)?
     let result = parse_if_stmt_inner(mut p)
@@ -4926,6 +4867,7 @@ priv fn parse_for_stmt_inner(mut p: Parser) -> Result<Stmt, Diagnostic> {
     })
 }
 
+@inline(never)
 priv fn Parser.parse_loop_control(mut p: Parser, is_break: bool) -> Result<Stmt, Diagnostic> {
     let kw = p.advance()
     let word = if is_break { "break" } else { "continue" }
@@ -5042,6 +4984,7 @@ priv fn Parser.parse_statement(mut p: Parser) -> Result<Stmt, Diagnostic> {
     ))
 }
 
+@inline(never)
 priv fn parse_block(mut p: Parser) -> Result<StmtRange, Diagnostic> {
     p.enter_nesting(p.at(0).span)?
     let result = parse_block_inner(mut p)
@@ -5049,6 +4992,7 @@ priv fn parse_block(mut p: Parser) -> Result<StmtRange, Diagnostic> {
     result
 }
 
+@inline(never)
 priv fn parse_block_inner(mut p: Parser) -> Result<StmtRange, Diagnostic> {
     let open = p.at(0)
     if open.kind != TokenKind.LBrace {
