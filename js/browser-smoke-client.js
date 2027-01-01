@@ -151,6 +151,78 @@ async function run() {
     "run preserves logs across need_tools",
   );
 
+  chapter("handler signal forwarding, HTTP errors, and i64 bounds");
+  const forwardController = new AbortController();
+  let forwardedSignal;
+  const forwardRun = await client.run(mainSource, {
+    services: ["Console.log", "Clock.now"],
+    tools: ["search"],
+    handlers: {
+      search: (args, request) => {
+        forwardedSignal = request.signal;
+        return `ok-${args}`;
+      },
+    },
+    signal: forwardController.signal,
+  });
+  assertEqual(forwardRun.status, "done", "browser signal-forwarding run completes");
+  assertEqual(
+    forwardedSignal,
+    forwardController.signal,
+    "browser handler request.signal is the run signal",
+  );
+  let omittedSignal = "unset";
+  const omittedRun = await client.run(mainSource, {
+    services: ["Console.log", "Clock.now"],
+    tools: ["search"],
+    handlers: {
+      search: (args, request) => {
+        omittedSignal = request.signal;
+        return `ok-${args}`;
+      },
+    },
+  });
+  assertEqual(omittedRun.status, "done", "browser signal-omitted run completes");
+  assertEqual(omittedSignal, undefined, "browser handler request.signal undefined without signal");
+
+  let notFoundError;
+  try {
+    await compileBloodEffect(new Response("missing", { status: 404, statusText: "Not Found" }));
+  } catch (error) {
+    notFoundError = error;
+  }
+  assert(notFoundError instanceof Error, "browser non-OK Response rejects with Error");
+  assert(notFoundError.message.includes("404 Not Found"), "browser 404 error includes status");
+
+  const bigintSource = `import { Effect } from "effect"
+import { echo } from "tools"
+Effect.gen(function* () {
+    const r = yield* echo("v")
+    return r
+})`;
+  const runBigint = (value) =>
+    client.run(bigintSource, { tools: ["echo"], handlers: { echo: () => value } });
+  const i64Max = 2n ** 63n - 1n;
+  const i64Min = -(2n ** 63n);
+  const maxRun = await runBigint(i64Max);
+  assertEqual(maxRun.status, "done", "browser i64 max run completes");
+  assertEqual(maxRun.value, i64Max, "browser i64 max round-trips");
+  const minRun = await runBigint(i64Min);
+  assertEqual(minRun.status, "done", "browser i64 min run completes");
+  assertEqual(minRun.value, i64Min, "browser i64 min round-trips");
+  for (const [label, value] of [
+    ["i64 max + 1", 2n ** 63n],
+    ["i64 min - 1", -(2n ** 63n) - 1n],
+  ]) {
+    let rangeError;
+    try {
+      await runBigint(value);
+    } catch (error) {
+      rangeError = error;
+    }
+    assert(rangeError instanceof RangeError, `browser out-of-range bigint ${label} throws RangeError`);
+  }
+
   chapter("compileBloodEffect reuses one Module with isolated instances");
   const cached = await compileBloodEffect(wasmBytes);
   assert(
