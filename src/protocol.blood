@@ -226,6 +226,30 @@ priv fn u64_node(c: std.json.Cursor, what: str) -> Result<u64, Diagnostic> {
     }
 }
 
+priv fn wire_node(kind: WireKind, b: bool, i: i64, f: f64, move s: str) -> WireNode {
+    WireNode {
+        kind
+        b
+        i
+        f
+        s
+        start: 0
+        len: 0
+    }
+}
+
+priv fn wire_node_range(kind: WireKind, start: u32, len: u32) -> WireNode {
+    WireNode {
+        kind
+        b: false
+        i: 0
+        f: 0.0
+        s: ""
+        start
+        len
+    }
+}
+
 priv fn wire_push_node(mut tree: WireTree, node: WireNode, limit: u64) -> Result<u32, Diagnostic> {
     if tree.nodes.len() >= limit {
         return .Err(protocol_diagnostic("wire value exceeds node limit"))
@@ -264,38 +288,14 @@ priv fn decode_wire_number(c: std.json.Cursor, what: str) -> Result<WireNode, Di
     }
     if is_float {
         match try { c.as_f64()? } {
-            .Ok(f) => .Ok(WireNode {
-                kind: .Float
-                b: false
-                i: 0
-                f
-                s: ""
-                start: 0
-                len: 0
-            })
+            .Ok(f) => .Ok(wire_node(.Float, false, 0, f, ""))
             .Err(_) => .Err(protocol_diagnostic("invalid JSON number for ${what}"))
         }
     } else {
         match try { c.as_i64()? } {
-            .Ok(n) => .Ok(WireNode {
-                kind: .Int
-                b: false
-                i: n
-                f: 0.0
-                s: ""
-                start: 0
-                len: 0
-            })
+            .Ok(n) => .Ok(wire_node(.Int, false, n, 0.0, ""))
             .Err(_) => match try { c.as_f64()? } {
-                .Ok(f) => .Ok(WireNode {
-                    kind: .Float
-                    b: false
-                    i: 0
-                    f
-                    s: ""
-                    start: 0
-                    len: 0
-                })
+                .Ok(f) => .Ok(wire_node(.Float, false, 0, f, ""))
                 .Err(_) => .Err(protocol_diagnostic("JSON number out of range for ${what}"))
             }
         }
@@ -326,15 +326,7 @@ priv fn decode_object_from_cursor(
         tree.entries.push(entry.clone())
     }
     let len = tree.entries.len().to_u32() - start
-    wire_push_node(mut tree, WireNode {
-        kind: .Object
-        b: false
-        i: 0
-        f: 0.0
-        s: ""
-        start
-        len
-    }, limit)
+    wire_push_node(mut tree, wire_node_range(.Object, start, len), limit)
 }
 
 priv fn decode_wire_value_into(
@@ -356,39 +348,15 @@ priv fn decode_wire_value_into(
                 .Ok(_) => {}
                 .Err(_) => return .Err(protocol_diagnostic("invalid null for ${what}"))
             }
-            wire_push_node(mut tree, WireNode {
-                kind: .Null
-                b: false
-                i: 0
-                f: 0.0
-                s: ""
-                start: 0
-                len: 0
-            }, limit)
+            wire_push_node(mut tree, wire_node(.Null, false, 0, 0.0, ""), limit)
         }
         .Bool => {
             let value = bool_node(c, what)?
-            wire_push_node(mut tree, WireNode {
-                kind: .Bool
-                b: value
-                i: 0
-                f: 0.0
-                s: ""
-                start: 0
-                len: 0
-            }, limit)
+            wire_push_node(mut tree, wire_node(.Bool, value, 0, 0.0, ""), limit)
         }
         .Str => {
             let value = string_node(c, what)?
-            wire_push_node(mut tree, WireNode {
-                kind: .Str
-                b: false
-                i: 0
-                f: 0.0
-                s: value
-                start: 0
-                len: 0
-            }, limit)
+            wire_push_node(mut tree, wire_node(.Str, false, 0, 0.0, move value), limit)
         }
         .Number => {
             let node = decode_wire_number(c, what)?
@@ -411,15 +379,7 @@ priv fn decode_wire_value_into(
                 tree.item_refs.push(child)
             }
             let len = tree.item_refs.len().to_u32() - start
-            wire_push_node(mut tree, WireNode {
-                kind: .Array
-                b: false
-                i: 0
-                f: 0.0
-                s: ""
-                start
-                len
-            }, limit)
+            wire_push_node(mut tree, wire_node_range(.Array, start, len), limit)
         }
         .Object => {
             let probe = c
@@ -441,29 +401,21 @@ priv fn decode_wire_value_into(
                     if single && std.json.key_eq(field.key_raw, "$$int") {
                         let sv = string_node(field.value, what)?
                         match parse_i64_decimal(sv) {
-                            .Some(v) => wire_push_node(mut tree, WireNode {
-                                kind: .Int
-                                b: false
-                                i: v
-                                f: 0.0
-                                s: ""
-                                start: 0
-                                len: 0
-                            }, limit)
+                            .Some(v) => wire_push_node(
+                                mut tree,
+                                wire_node(.Int, false, v, 0.0, ""),
+                                limit,
+                            )
                             .None => .Err(protocol_diagnostic("invalid $$int decimal for ${what}"))
                         }
                     } else if single && std.json.key_eq(field.key_raw, "$$float") {
                         let sv = string_node(field.value, what)?
                         match float_from_tag(sv) {
-                            .Some(v) => wire_push_node(mut tree, WireNode {
-                                kind: .Float
-                                b: false
-                                i: 0
-                                f: v
-                                s: ""
-                                start: 0
-                                len: 0
-                            }, limit)
+                            .Some(v) => wire_push_node(
+                                mut tree,
+                                wire_node(.Float, false, 0, v, ""),
+                                limit,
+                            )
                             .None => .Err(protocol_diagnostic("invalid $$float tag for ${what}"))
                         }
                     } else if single && std.json.key_eq(field.key_raw, "$$obj") {
@@ -1510,16 +1462,10 @@ priv fn resume_with_results(mut vm: Vm, mut results: Vec<ResumeResult>) -> VmSta
             logs: Vec.new()
         }
     }
-    let matched: Vec<u8> = Vec.with_capacity(ids.len())
-    let mi: u64 = 0
-    while mi < ids.len() {
-        matched.push(0)
-        mi += 1
-    }
-    let valid = true
-    let ri: u64 = 0
-    while ri < results.len() && valid {
-        let r = match results.get_view(ri) {
+    let call_ids: Vec<u64> = Vec.with_capacity(results.len())
+    let ci: u64 = 0
+    while ci < results.len() {
+        let r = match results.get_view(ci) {
             .Some(r) => r
             .None => {
                 return VmStatus.Rejected {
@@ -1528,36 +1474,10 @@ priv fn resume_with_results(mut vm: Vm, mut results: Vec<ResumeResult>) -> VmSta
                 }
             }
         }
-        let found = false
-        let k: u64 = 0
-        while k < ids.len() {
-            let id = match ids.get_cloned(k) {
-                .Some(v) => v
-                .None => 0
-            }
-            if id == r.call_id {
-                let already = match matched.get_cloned(k) {
-                    .Some(v) => v
-                    .None => 0
-                }
-                if already != 0 {
-                    valid = false
-                } else {
-                    let mview = std.Vec.view_of_mut(mut matched)
-                    mview[k] = 1
-                    found = true
-                }
-                k = ids.len()
-            } else {
-                k += 1
-            }
-        }
-        if !found {
-            valid = false
-        }
-        ri += 1
+        call_ids.push(r.call_id)
+        ci += 1
     }
-    if !valid {
+    if !vm.pending_call_ids_match(ids.view_of(), call_ids.view_of()) {
         return VmStatus.Rejected {
             error: protocol_state_diagnostic("results must match every pending call_id exactly once")
             logs: Vec.new()
@@ -3045,6 +2965,82 @@ test "resume moves multi-fiber result payloads without double cloning" {
     drop_req.push_u64(handle)
     drop_req.push("}")
     assert std.text.from_utf8_lossy(dispatch_bytes(std.bytes.of_str(drop_req)).view_of()).contains("\"ok\":true")
+}
+
+test "resume rejects mismatched call ids before wire conversion mutates vm" {
+    let src = r#"import { Effect } from "effect"
+import { take } from "tools"
+Effect.all([take("a"), take("b")])"#
+    match compile_m1_source(src, [], ["take"]) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .NeedTools { batch, .. } => {
+                    assert batch.len() == 2
+                    let before = vm.memory_bytes
+                    vm.limits.max_memory_bytes = before
+                    let cursor = std.json.Cursor.new(std.bytes.of_str("[1,2,3,4]"))
+                    let payload = match decode_wire_payload(cursor, "value", max_wire_nodes()) {
+                        .Ok(v) => v
+                        .Err(_) => {
+                            assert false
+                            WireValue {
+                                tree: WireTree {
+                                    nodes: Vec.new()
+                                    item_refs: Vec.new()
+                                    entries: Vec.new()
+                                }
+                                root: 0
+                            }
+                        }
+                    }
+                    let cursor2 = std.json.Cursor.new(std.bytes.of_str("[1,2,3,4]"))
+                    let payload2 = match decode_wire_payload(cursor2, "value", max_wire_nodes()) {
+                        .Ok(v) => v
+                        .Err(_) => {
+                            assert false
+                            WireValue {
+                                tree: WireTree {
+                                    nodes: Vec.new()
+                                    item_refs: Vec.new()
+                                    entries: Vec.new()
+                                }
+                                root: 0
+                            }
+                        }
+                    }
+                    let wrong: Vec<ResumeResult> = Vec.new()
+                    wrong.push(ResumeResult { call_id: 99, ok: true, payload })
+                    wrong.push(ResumeResult { call_id: 2, ok: true, payload: payload2 })
+                    match resume_with_results(mut vm, mut wrong) {
+                        .Rejected { error, .. } => {
+                            assert error.code == DiagCode.Protocol
+                            assert error.message == "results must match every pending call_id exactly once"
+                        }
+                        _ => assert false
+                    }
+                    assert vm.memory_bytes == before
+                    assert vm.state == VmState.NeedTools
+                    {
+                        let wview = std.Vec.view_of_mut(mut wrong)
+                        wview[0].call_id = 1
+                        wview[1].call_id = 1
+                    }
+                    match resume_with_results(mut vm, mut wrong) {
+                        .Rejected { error, .. } => {
+                            assert error.code == DiagCode.Protocol
+                            assert error.message == "results must match every pending call_id exactly once"
+                        }
+                        _ => assert false
+                    }
+                    assert vm.memory_bytes == before
+                    assert vm.state == VmState.NeedTools
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
 }
 
 test "resume rejects cumulative wire node and result count ceilings" {
