@@ -573,6 +573,195 @@ test "fused superinstructions charge exact multi-op fuel" {
     }
 }
 
+priv fn fused_fuel_probe(op: Op) {
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: op, a: 0, b: 1, c: 2, imm: 3 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 4, param_count: 0, max_handler_depth: 0 })
+    let pool: Vec<Value> = Vec.new()
+    let i: u32 = 0
+    while i < 4 {
+        pool.push(Value.Int { value: 7 })
+        i += 1
+    }
+    let p = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code: code
+    }
+
+    let d3 = Limits.default_limits()
+    d3.fuel = 3
+    let vm3 = Vm.new(p)
+    match vm3.step(d3) {
+        .Done { .. } => {}
+        _ => assert false
+    }
+
+    let d2 = Limits.default_limits()
+    d2.fuel = 2
+    let vm2 = Vm.new(p)
+    match vm2.step(d2) {
+        .LimitExceeded { limit: .Fuel, .. } => assert vm2.pc == 1
+        _ => assert false
+    }
+
+    let d1 = Limits.default_limits()
+    d1.fuel = 1
+    let vm1 = Vm.new(p)
+    match vm1.step(d1) {
+        .LimitExceeded { limit: .Fuel, .. } => assert vm1.pc == 0
+        _ => assert false
+    }
+}
+
+test "hot slice fused superinstructions charge exact fuel for every shape" {
+    fused_fuel_probe(.MoveLdConst)
+    fused_fuel_probe(.LdConstMove)
+    fused_fuel_probe(.MoveMove)
+}
+
+test "hot slice arithmetic overflow and modulo boundaries fall back exactly" {
+    let limits = Limits.default_limits()
+    match run_m1_source(r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = 9223372036854775807
+    const b = 1
+    return a + b
+})"#, [], [], limits) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => {
+            assert x == -std.i64.to_f64(std.i64.MIN)
+        }
+        _ => assert false
+    }
+    match run_m1_source(r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = -9223372036854775807 - 1
+    const b = 1
+    return a - b
+})"#, [], [], limits) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => {
+            assert x < 0.0 && x == std.i64.to_f64(std.i64.MIN)
+        }
+        _ => assert false
+    }
+    match run_m1_source(r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = -2147483648
+    const b = -2147483648
+    return a * b
+})"#, [], [], limits) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => {
+            assert n == 4611686018427387904
+        }
+        _ => assert false
+    }
+    match run_m1_source(r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = 2147483648
+    const b = 2147483648
+    return a * b
+})"#, [], [], limits) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => {
+            assert n == 4611686018427387904
+        }
+        _ => assert false
+    }
+    match run_m1_source(r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = -9223372036854775807 - 1
+    return a * -1
+})"#, [], [], limits) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => {
+            assert x == -std.i64.to_f64(std.i64.MIN)
+        }
+        _ => assert false
+    }
+    match run_m1_source(r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = -9223372036854775807 - 1
+    return a % -1
+})"#, [], [], limits) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => {
+            assert std.f64.to_bits(x) == 9223372036854775808u64
+        }
+        _ => assert false
+    }
+    match run_m1_source("import { Effect } from \"effect\"\nEffect.succeed(5 % 0)", [], [], limits) {
+        M1Outcome { status: .Done { value: .Float { value: x }, .. }, .. } => {
+            assert std.f64.is_nan(x)
+        }
+        _ => assert false
+    }
+}
+
+test "hot slice ArrGet and string branch conditions fall back exactly" {
+    let oob = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const arr = [1, 2]
+    const obj = { a: 1 }
+    return [arr[9], arr[-1], arr["x"], obj.missing]
+})"#
+    match run_m1_source(oob, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            let i: u32 = 0
+            while i < 4 {
+                match vm.array_get(idx, i.to_u64()) {
+                    .Some(.Unit) => {}
+                    _ => assert false
+                }
+                i += 1
+            }
+        }
+        _ => assert false
+    }
+
+    let non_array = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const v = 1
+    return v[0]
+})"#
+    match run_m1_source(non_array, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(msg) => assert msg.contains("TypeError")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let str_branch = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    let out = 0
+    if ("") {
+        out = out + 1
+    }
+    if ("x") {
+        out = out + 2
+    }
+    if (true) {
+        out = out + 4
+    }
+    if (false) {
+        out = out + 8
+    }
+    return out
+})"#
+    match run_m1_source(str_branch, [], [], Limits.default_limits()) {
+        M1Outcome { status: .Done { value: .Int { value: n }, .. }, .. } => assert n == 6
+        _ => assert false
+    }
+}
+
 test "fuel and tool call limits terminate cleanly and persist across resume" {
     let ok = "import { Effect } from \"effect\"\nEffect.succeed(1)"
     let d = Limits.default_limits()
