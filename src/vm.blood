@@ -3355,64 +3355,111 @@ priv fn read_job_spec(vm: Vm, jobs_arr: u32, job_idx: u32) -> Result<JobSpec, Op
     .Ok(JobSpec { fn_id: fn_id.to_u32(), argc: argc.to_u16(), job_arr })
 }
 
-priv fn spawn_job(
+/// Charges and reserves register/frame capacity for a new call frame placed
+/// after the caller's registers, fills new register slots with `Unit`, and
+/// zeroes the callee's registers. Returns the new frame base.
+priv fn grow_call_frame(
+    mut vm: Vm,
+    caller_base: u32,
+    caller_reg_count: u16,
+    callee_reg_count: u16,
+    extra_cost: u64,
+) -> Result<u32, LimitKind> {
+    let new_base = match try {
+        std.u32.checked_add(caller_base, caller_reg_count.to_u32())?
+    } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    let need_end = match try {
+        new_base.to_u64().checked_add(callee_reg_count.to_u64())?
+    } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    let old_regs_len = vm.regs.len()
+    let old_frames_len = vm.frames.len()
+    let new_frames_len = match try { old_frames_len.checked_add(1u64)? } {
+        .Ok(v) => v
+        .Err(_) => return .Err(.Memory)
+    }
+    let regs_need = if need_end > old_regs_len {
+        need_end
+    } else {
+        old_regs_len
+    }
+    let regs_plan = vec_len_growth_plan(old_regs_len, regs_need, 0u64, mem_size_of_value())?
+    let frame_plan = vec_growth_plan(
+        vm.frames_cap.to_u64(),
+        new_frames_len,
+        mem_size_of_frame(),
+        1u64,
+    )?
+    if frame_plan.target > std.u32.MAX.to_u64() {
+        return .Err(.Memory)
+    }
+    let base_cost = memory_add_cost(regs_plan.cost, frame_plan.cost)?
+    let cost = memory_add_cost(base_cost, extra_cost)?
+    charge_memory(mut vm, cost)?
+    if regs_plan.target > old_regs_len {
+        std.Vec.reserve(mut vm.regs, regs_plan.target - old_regs_len)
+    }
+    if need_end > old_regs_len {
+        let spare = need_end - old_regs_len
+        let s: u64 = 0
+        while s < spare {
+            vm.regs.push(Value.Unit)
+            s += 1
+        }
+    }
+    zero_regs(mut vm, new_base, callee_reg_count)
+    if frame_plan.target > old_frames_len {
+        std.Vec.reserve(mut vm.frames, frame_plan.target - old_frames_len)
+    }
+    vm.frames_cap = frame_plan.target.to_u32()
+    .Ok(new_base)
+}
+
+priv fn prepare_spawn_fiber(
     mut vm: Vm,
     parent: u32,
-    group_id: u32,
-    spec: JobSpec,
-    job_index: u32,
-) -> Result<u32, OpFail> {
-    if vm.live_fibers >= vm.limits.max_fibers {
-        return .Err(OpFail.Limit { kind: .Fibers })
-    }
-    let callee = match vm.program.functions.get_cloned(spec.fn_id.to_u64()) {
-        .Some(f) => f
-        .None => return .Err(OpFail.Type { message: "TypeError: FORK_ALL fn_id out of bounds" })
-    }
+    reg_count: u64,
+) -> Result<Vec<Value>, LimitKind> {
     if vm.fibers.len() >= std.u32.MAX.to_u64() {
-        return .Err(OpFail.Limit { kind: .Memory })
+        return .Err(.Memory)
     }
-    let reg_count = callee.reg_count.to_u64()
-    let plan = match spawn_fiber_memory_cost(vm, reg_count, parent) {
-        .Ok(v) => v
-        .Err(kind) => return .Err(OpFail.Limit { kind })
-    }
-    match charge_memory(mut vm, plan.cost) {
-        .Ok(_) => {}
-        .Err(kind) => return .Err(OpFail.Limit { kind })
-    }
+    let plan = spawn_fiber_memory_cost(vm, reg_count, parent)?
+    charge_memory(mut vm, plan.cost)?
     reserve_fiber_store(mut vm, plan.fibers_target)
     reserve_fiber_children(mut vm, parent, plan.children_target)
-    let regs_cap = match vec_cap_grow(0u64, reg_count, 1u64) {
-        .Ok(v) => v
-        .Err(kind) => return .Err(OpFail.Limit { kind })
-    }
+    let regs_cap = vec_cap_grow(0u64, reg_count, 1u64)?
     let regs: Vec<Value> = Vec.with_capacity(regs_cap)
     let ri: u64 = 0
     while ri < reg_count {
         regs.push(Value.Unit)
         ri += 1
     }
-    let ai: u16 = 0
-    while ai < spec.argc {
-        let arg = match vm.array_get(spec.job_arr, 1u64 + ai.to_u64()) {
-            .Some(v) => v
-            .None => Value.Unit
-        }
-        let rview = std.Vec.view_of_mut(mut regs)
-        if ai.to_u64() < rview.len() {
-            rview[ai.to_u64()] = arg
-        }
-        ai += 1
-    }
+    .Ok(regs)
+}
+
+priv fn push_spawned_fiber(
+    mut vm: Vm,
+    parent: u32,
+    fn_id: u32,
+    entry_pc: u32,
+    reg_count: u16,
+    move regs: Vec<Value>,
+    owner_group: u32,
+    job_index: u32,
+) -> u32 {
     let handlers: Vec<HandlerEntry> = Vec.new()
     let frames: Vec<Frame> = Vec.with_capacity(1)
     frames.push(Frame {
-        fn_id: spec.fn_id
+        fn_id
         ret_pc: 0
         ret_dst: 0
         base: 0
-        reg_count: callee.reg_count
+        reg_count
         handler_base: 0
         sync_cb: false
         ref_update: false
@@ -3420,7 +3467,7 @@ priv fn spawn_job(
     let idx = vm.fibers.len().to_u32()
     vm.fibers.push(Fiber {
         state: .Runnable
-        fn_id: spec.fn_id
+        fn_id
         parent
         children: Vec.new()
         regs
@@ -3429,13 +3476,13 @@ priv fn spawn_job(
         array_ops: Vec.new()
         pending_error: .None
         frame_base: 0
-        pc: callee.entry_pc
+        pc: entry_pc
         pending_call_id: 0
         pending_dst: 0
         pending_tool_id: 0
         pending_args: Value.Unit
         await_group: std.u32.MAX
-        owner_group: group_id
+        owner_group
         job_index
         result: Value.Unit
         error_pending: false
@@ -3463,6 +3510,50 @@ priv fn spawn_job(
             fview[pi].children.push(idx)
         }
     }
+    idx
+}
+
+priv fn spawn_job(
+    mut vm: Vm,
+    parent: u32,
+    group_id: u32,
+    spec: JobSpec,
+    job_index: u32,
+) -> Result<u32, OpFail> {
+    if vm.live_fibers >= vm.limits.max_fibers {
+        return .Err(OpFail.Limit { kind: .Fibers })
+    }
+    let callee = match vm.program.functions.get_cloned(spec.fn_id.to_u64()) {
+        .Some(f) => f
+        .None => return .Err(OpFail.Type { message: "TypeError: FORK_ALL fn_id out of bounds" })
+    }
+    let reg_count = callee.reg_count.to_u64()
+    let regs = match prepare_spawn_fiber(mut vm, parent, reg_count) {
+        .Ok(v) => v
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    let ai: u16 = 0
+    while ai < spec.argc {
+        let arg = match vm.array_get(spec.job_arr, 1u64 + ai.to_u64()) {
+            .Some(v) => v
+            .None => Value.Unit
+        }
+        let rview = std.Vec.view_of_mut(mut regs)
+        if ai.to_u64() < rview.len() {
+            rview[ai.to_u64()] = arg
+        }
+        ai += 1
+    }
+    let idx = push_spawned_fiber(
+        mut vm,
+        parent,
+        spec.fn_id,
+        callee.entry_pc,
+        callee.reg_count,
+        move regs,
+        group_id,
+        job_index,
+    )
     let handles_arr = match get_group(vm, group_id) {
         .Some(g) => g.handles_arr
         .None => 0
@@ -4095,92 +4186,25 @@ priv fn spawn_fork(
     if callee.param_count != 1 {
         return .Err(OpFail.Type { message: "TypeError: fork target must take one parameter" })
     }
-    if vm.fibers.len() >= std.u32.MAX.to_u64() {
-        return .Err(OpFail.Limit { kind: .Memory })
-    }
     let reg_count = callee.reg_count.to_u64()
-    let plan = match spawn_fiber_memory_cost(vm, reg_count, parent) {
+    let regs = match prepare_spawn_fiber(mut vm, parent, reg_count) {
         .Ok(v) => v
         .Err(kind) => return .Err(OpFail.Limit { kind })
-    }
-    match charge_memory(mut vm, plan.cost) {
-        .Ok(_) => {}
-        .Err(kind) => return .Err(OpFail.Limit { kind })
-    }
-    reserve_fiber_store(mut vm, plan.fibers_target)
-    reserve_fiber_children(mut vm, parent, plan.children_target)
-    let regs_cap = match vec_cap_grow(0u64, reg_count, 1u64) {
-        .Ok(v) => v
-        .Err(kind) => return .Err(OpFail.Limit { kind })
-    }
-    let regs: Vec<Value> = Vec.with_capacity(regs_cap)
-    let ri: u64 = 0
-    while ri < reg_count {
-        regs.push(Value.Unit)
-        ri += 1
     }
     if reg_count > 0 {
         let rview = std.Vec.view_of_mut(mut regs)
         rview[0] = env
     }
-    let handlers: Vec<HandlerEntry> = Vec.new()
-    let frames: Vec<Frame> = Vec.with_capacity(1)
-    frames.push(Frame {
-        fn_id
-        ret_pc: 0
-        ret_dst: 0
-        base: 0
-        reg_count: callee.reg_count
-        handler_base: 0
-        sync_cb: false
-        ref_update: false
-    })
-    let idx = vm.fibers.len().to_u32()
-    vm.fibers.push(Fiber {
-        state: .Runnable
-        fn_id
-        parent
-        children: Vec.new()
-        regs
-        frames
-        handlers
-        array_ops: Vec.new()
-        pending_error: .None
-        frame_base: 0
-        pc: callee.entry_pc
-        pending_call_id: 0
-        pending_dst: 0
-        pending_tool_id: 0
-        pending_args: Value.Unit
-        await_group: std.u32.MAX
-        owner_group: std.u32.MAX
-        job_index: 0
-        result: Value.Unit
-        error_pending: false
-        interrupted: false
-        resume_failure: .None
-        wake_at: 0
-        wait_kind: .None
-        waiting_on: std.u32.MAX
-        waiting_dst: 0
-        race_gid: std.u32.MAX
-        timeout_deadline: 0
-        timeout_has_deadline: false
-        joiners: Vec.new()
-        ref_updates: Vec.new()
-        frames_cap: 1
-        handlers_cap: 0
-        array_ops_cap: 0
-        ref_updates_cap: 0
-    })
-    vm.live_fibers += 1
-    {
-        let fview = std.Vec.view_of_mut(mut vm.fibers)
-        let pi = parent.to_u64()
-        if pi < fview.len() {
-            fview[pi].children.push(idx)
-        }
-    }
+    let idx = push_spawned_fiber(
+        mut vm,
+        parent,
+        fn_id,
+        callee.entry_pc,
+        callee.reg_count,
+        move regs,
+        std.u32.MAX,
+        0u32,
+    )
     .Ok(idx)
 }
 
@@ -4400,6 +4424,49 @@ pub fn Vm.pending_call_ids(vm: Vm) -> Vec<u64> {
     ids
 }
 
+/// True when `call_ids` names every pending call id exactly once.
+pub fn Vm.pending_call_ids_match(vm: Vm, ids: [u64], call_ids: [u64]) -> bool {
+    let _ = vm
+    if call_ids.len() != ids.len() {
+        return false
+    }
+    let matched: Vec<u8> = Vec.with_capacity(ids.len())
+    let mi: u64 = 0
+    while mi < ids.len() {
+        matched.push(0)
+        mi += 1
+    }
+    let ri: u64 = 0
+    while ri < call_ids.len() {
+        let cid = call_ids[ri]
+        let found = false
+        let k: u64 = 0
+        while k < ids.len() {
+            let id = ids[k]
+            if id == cid {
+                let already = match matched.get_cloned(k) {
+                    .Some(v) => v
+                    .None => 0
+                }
+                if already != 0 {
+                    return false
+                }
+                let mview = std.Vec.view_of_mut(mut matched)
+                mview[k] = 1
+                found = true
+                k = ids.len()
+            } else {
+                k += 1
+            }
+        }
+        if !found {
+            return false
+        }
+        ri += 1
+    }
+    true
+}
+
 priv fn fiber_write_reg(mut vm: Vm, fiber_idx: u32, base: u32, idx: u16, value: Value) {
     let fi = fiber_idx.to_u64()
     let at = base.to_u64() + idx.to_u64()
@@ -4509,73 +4576,19 @@ priv fn push_sync_callback_frame(
         .Some(f) => f
         .None => return .Err(OpFail.Type { message: "TypeError: missing call frame" })
     }
-    let new_base = match try { std.u32.checked_add(cur.base, cur.reg_count.to_u32())? } {
-        .Ok(v) => v
-        .Err(_) => return .Err(OpFail.Limit { kind: .Memory })
-    }
-    let need_end = match memory_add_cost(new_base.to_u64(), callee.reg_count.to_u64()) {
-        .Ok(v) => v
-        .Err(kind) => return .Err(OpFail.Limit { kind })
-    }
-    let old_regs_len = vm.regs.len()
-    let old_frames_len = vm.frames.len()
-    let new_frames_len = match memory_add_cost(old_frames_len, 1u64) {
-        .Ok(v) => v
-        .Err(kind) => return .Err(OpFail.Limit { kind })
-    }
-    let regs_need = if need_end > old_regs_len {
-        need_end
-    } else {
-        old_regs_len
-    }
-    let regs_plan = match vec_len_growth_plan(
-        old_regs_len,
-        regs_need,
+    let new_base = match grow_call_frame(
+        mut vm,
+        cur.base,
+        cur.reg_count,
+        callee.reg_count,
         0u64,
-        mem_size_of_value(),
     ) {
         .Ok(v) => v
         .Err(kind) => return .Err(OpFail.Limit { kind })
     }
-    let frame_plan = match vec_growth_plan(
-        vm.frames_cap.to_u64(),
-        new_frames_len,
-        mem_size_of_frame(),
-        1u64,
-    ) {
-        .Ok(v) => v
-        .Err(kind) => return .Err(OpFail.Limit { kind })
-    }
-    if frame_plan.target > std.u32.MAX.to_u64() {
-        return .Err(OpFail.Limit { kind: .Memory })
-    }
-    let cost = match memory_add_cost(regs_plan.cost, frame_plan.cost) {
-        .Ok(v) => v
-        .Err(kind) => return .Err(OpFail.Limit { kind })
-    }
-    match charge_memory(mut vm, cost) {
-        .Ok(_) => {}
-        .Err(kind) => return .Err(OpFail.Limit { kind })
-    }
-    if regs_plan.target > old_regs_len {
-        std.Vec.reserve(mut vm.regs, regs_plan.target - old_regs_len)
-    }
-    if need_end > old_regs_len {
-        let spare = need_end - old_regs_len
-        let s: u64 = 0
-        while s < spare {
-            vm.regs.push(Value.Unit)
-            s += 1
-        }
-    }
-    zero_regs(mut vm, new_base, callee.reg_count)
     write_reg(mut vm, new_base, 0, item)
     write_reg(mut vm, new_base, 1, Value.Int { value: index.to_i64() })
     write_reg(mut vm, new_base, 2, env)
-    if frame_plan.target > old_frames_len {
-        std.Vec.reserve(mut vm.frames, frame_plan.target - old_frames_len)
-    }
-    vm.frames_cap = frame_plan.target.to_u32()
     vm.frames.push(Frame {
         fn_id
         ret_pc
@@ -5070,11 +5083,611 @@ priv fn route_message_outcome(mut vm: Vm, message: str, pc: u32) -> RouteOutcome
     }
 }
 
+priv fn stop_limit(mut vm: Vm, kind: LimitKind, pc: u32) -> RouteOutcome {
+    vm.pc = pc
+    .Stop { status: limit_status(mut vm, kind) }
+}
+
+priv fn limit_status_at(mut vm: Vm, kind: LimitKind, pc: u32) -> VmStatus {
+    vm.pc = pc
+    limit_status(mut vm, kind)
+}
+
+priv fn stop_failed(mut vm: Vm, error: Value, pc: u32) -> RouteOutcome {
+    vm.pc = pc
+    .Stop { status: slice_failed(error) }
+}
+
+priv fn stop_need_tools(mut vm: Vm, pc: u32) -> RouteOutcome {
+    vm.pc = pc + 1
+    .Stop { status: VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() } }
+}
+
+priv fn exec_call_svc(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    let kind = match vm.service_kinds.get_cloned(inst.imm.to_u64()) {
+        .Some(k) => k
+        .None => 0
+    }
+    if kind == 1 {
+        let old_logs_len = vm.logs.len()
+        let new_logs_len = match try { old_logs_len.checked_add(1u64)? } {
+            .Ok(v) => v
+            .Err(_) => return stop_limit(mut vm, .Memory, pc)
+        }
+        let slot_plan = match vec_len_growth_plan(
+            old_logs_len,
+            new_logs_len,
+            0u64,
+            mem_size_of_str_slot(),
+        ) {
+            .Ok(v) => v
+            .Err(kind) => return stop_limit(mut vm, kind, pc)
+        }
+        let out = std.text.with_capacity(32)
+        let argc = inst.c.to_u64()
+        let i: u64 = 0
+        // Output budget keeps the 16-byte per-entry framing so
+        // empty logs cannot bypass output limits. Memory charges
+        // the logs vector capacity growth plus UTF-8 payload.
+        let out_framing: u64 = 16
+        let pending_payload: u64 = 0
+        while i < argc {
+            let arg = read_reg(vm, base, (inst.b.to_u64() + i).to_u16())
+            let sep: u64 = if i > 0 { 1 } else { 0 }
+            let base_payload = match try { pending_payload.checked_add(sep)? } {
+                .Ok(v) => v
+                .Err(_) => return stop_limit(mut vm, .Memory, pc)
+            }
+            let mem_base_extra = match memory_add_cost(slot_plan.cost, base_payload) {
+                .Ok(v) => v
+                .Err(kind) => return stop_limit(mut vm, kind, pc)
+            }
+            let out_base_extra = match memory_add_cost(out_framing, base_payload) {
+                .Ok(v) => v
+                .Err(kind) => return stop_limit(mut vm, kind, pc)
+            }
+            match check_log_budget(vm, mem_base_extra, out_base_extra) {
+                .Ok(_) => {}
+                .Err(kind) => return stop_limit(mut vm, kind, pc)
+            }
+            let rem_mem = budget_headroom(
+                vm.limits.max_memory_bytes,
+                vm.memory_bytes,
+                mem_base_extra,
+            )
+            let rem_out = budget_headroom(
+                vm.limits.max_output_bytes,
+                vm.output_bytes,
+                out_base_extra,
+            )
+            let cap = if rem_mem < rem_out { rem_mem } else { rem_out }
+            let cap_kind = if rem_mem <= rem_out {
+                LimitKind.Memory
+            } else {
+                LimitKind.OutputBytes
+            }
+            let text = match value_to_string_capped(vm, arg, cap, cap_kind) {
+                .Ok(t) => t
+                .Err(kind) => return stop_limit(mut vm, kind, pc)
+            }
+            let add = match try { sep.checked_add(text.len())? } {
+                .Ok(v) => v
+                .Err(_) => return stop_limit(mut vm, .Memory, pc)
+            }
+            let next_payload = match try { pending_payload.checked_add(add)? } {
+                .Ok(v) => v
+                .Err(_) => return stop_limit(mut vm, .Memory, pc)
+            }
+            let mem_extra = match memory_add_cost(slot_plan.cost, next_payload) {
+                .Ok(v) => v
+                .Err(kind) => return stop_limit(mut vm, kind, pc)
+            }
+            let out_extra = match memory_add_cost(out_framing, next_payload) {
+                .Ok(v) => v
+                .Err(kind) => return stop_limit(mut vm, kind, pc)
+            }
+            match check_log_budget(vm, mem_extra, out_extra) {
+                .Ok(_) => {}
+                .Err(kind) => return stop_limit(mut vm, kind, pc)
+            }
+            if i > 0 {
+                out.push(" ")
+            }
+            out.push(text)
+            pending_payload = next_payload
+            i += 1
+        }
+        let payload = pending_payload
+        let mem_extra = match memory_add_cost(slot_plan.cost, payload) {
+            .Ok(v) => v
+            .Err(kind) => return stop_limit(mut vm, kind, pc)
+        }
+        let out_extra = match memory_add_cost(out_framing, payload) {
+            .Ok(v) => v
+            .Err(kind) => return stop_limit(mut vm, kind, pc)
+        }
+        match check_log_budget(vm, mem_extra, out_extra) {
+            .Ok(_) => {}
+            .Err(kind) => return stop_limit(mut vm, kind, pc)
+        }
+        match charge_memory(mut vm, mem_extra) {
+            .Ok(_) => {}
+            .Err(kind) => return stop_limit(mut vm, kind, pc)
+        }
+        if slot_plan.target > old_logs_len {
+            std.Vec.reserve(mut vm.logs, slot_plan.target - old_logs_len)
+        }
+        vm.output_bytes = match try { vm.output_bytes.checked_add(out_extra)? } {
+            .Ok(v) => v
+            .Err(_) => return stop_limit(mut vm, .OutputBytes, pc)
+        }
+        vm.logs.push(out)
+        write_reg(mut vm, base, inst.a, Value.Unit)
+        return .Continue { target: pc + 1 }
+    }
+    if kind == 2 {
+        let now = vm.virtual_time_ms.to_i64()
+        write_reg(mut vm, base, inst.a, Value.Int { value: now })
+        return .Continue { target: pc + 1 }
+    }
+    match route_runtime_message(mut vm, "TypeError: unknown service") {
+        .Handler { target } => .Continue { target }
+        .Failed { error } => stop_failed(mut vm, error, pc)
+        .Limit { kind } => stop_limit(mut vm, kind, pc)
+    }
+}
+
+priv fn exec_fork_all(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    let af_current = vm.active_fiber.to_u64()
+    let already_awaiting = {
+        let fview = std.Vec.view_of(vm.fibers)
+        if af_current < fview.len() {
+            fview[af_current].await_group != std.u32.MAX
+        } else {
+            false
+        }
+    }
+    if already_awaiting {
+        match route_message_outcome(mut vm, "TypeError: FORK_ALL while already awaiting a group", pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    if in_sync_callback(vm) {
+        match route_message_outcome(mut vm, "TypeError: fork is not allowed in synchronous callbacks", pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    let jobs_v = read_reg(vm, base, inst.b)
+    let conc_v = read_reg(vm, base, inst.c)
+    let concurrency = match parse_concurrency(conc_v) {
+        .Ok(c) => c
+        .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    let jobs_arr = match jobs_v {
+        .Array { idx } => idx
+        _ => match route_message_outcome(mut vm, "TypeError: FORK_ALL requires a jobs array", pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    let job_count = match vm.array_len(jobs_arr) {
+        .Some(len) => len
+        .None => match route_message_outcome(mut vm, "TypeError: invalid jobs array handle", pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    match validate_jobs(vm, jobs_arr, job_count) {
+        .Ok(_) => {}
+        .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    let results_arr = match vm.array_alloc(job_count) {
+        .Ok(idx) => idx
+        .Err(kind) => return stop_limit(mut vm, kind, pc)
+    }
+    let handles_arr = match vm.array_alloc(job_count) {
+        .Ok(idx) => idx
+        .Err(kind) => return stop_limit(mut vm, kind, pc)
+    }
+    let group_id = match alloc_group(mut vm, AwaitGroup {
+        active: true
+        parent: vm.active_fiber
+        jobs_arr
+        job_count
+        next_job: 0
+        concurrency
+        results_arr
+        handles_arr
+        completed: 0
+        active_children: 0
+        waiting: false
+        await_dst: 0
+        failed: false
+        failure_payload: Value.Unit
+    }) {
+        .Ok(id) => id
+        .Err(kind) => return stop_limit(mut vm, kind, pc)
+    }
+    let parent_idx = vm.active_fiber
+    let af = parent_idx.to_u64()
+    {
+        let fview = std.Vec.view_of_mut(mut vm.fibers)
+        if af < fview.len() {
+            fview[af].await_group = group_id
+        }
+    }
+    write_reg(mut vm, base, inst.a, Value.Array { idx: handles_arr })
+    let initial_count: u32 = if concurrency == 0 {
+        job_count
+    } else {
+        std.num.min(concurrency, job_count)
+    }
+    match spawn_initial_jobs(
+        mut vm,
+        parent_idx,
+        group_id,
+        jobs_arr,
+        initial_count,
+    ) {
+        .Ok(_) => {}
+        .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    .Continue { target: pc + 1 }
+}
+
+priv fn exec_race(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    if in_sync_callback(vm) {
+        match route_message_outcome(mut vm, "TypeError: race is not allowed in synchronous callbacks", pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    let fibers_v = read_reg(vm, base, inst.b)
+    let count = match validate_race_array(vm, fibers_v, vm.active_fiber) {
+        .Ok(c) => c
+        .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    let arr_idx = match fibers_v {
+        .Array { idx } => idx
+        _ => 0
+    }
+    let handles_cap = match vec_cap_grow(0u64, count.to_u64(), 1u64) {
+        .Ok(v) => v
+        .Err(kind) => return stop_limit(mut vm, kind, pc)
+    }
+    let handles_cost = match memory_mul_cost(handles_cap, std.mem.size_of<u32>()) {
+        .Ok(v) => v
+        .Err(kind) => return stop_limit(mut vm, kind, pc)
+    }
+    match charge_memory(mut vm, handles_cost) {
+        .Ok(_) => {}
+        .Err(kind) => return stop_limit(mut vm, kind, pc)
+    }
+    let handles: Vec<u32> = Vec.with_capacity(handles_cap)
+    let hi: u32 = 0
+    while hi < count {
+        match vm.array_get(arr_idx, hi.to_u64()) {
+            .Some(.Fiber { idx }) => handles.push(idx)
+            .Some(_) => handles.push(std.u32.MAX)
+            .None => handles.push(std.u32.MAX)
+        }
+        hi += 1
+    }
+    let winner_pos: Option<u32> = .None
+    let terminal_count: u32 = 0
+    let has_fail = false
+    let fail_pos: u32 = 0
+    let fail_payload: Value = Value.Unit
+    let i: u32 = 0
+    while i < count {
+        let fidx = match handles.get_cloned(i.to_u64()) {
+            .Some(v) => v
+            .None => std.u32.MAX
+        }
+        let state = match vm.fibers.get_view(fidx.to_u64()) {
+            .Some(f) => f.state
+            .None => FiberState.Runnable
+        }
+        if state == FiberState.Done {
+            match winner_pos {
+                .None => winner_pos = .Some(i)
+                _ => {}
+            }
+        } else if state == FiberState.Failed {
+            terminal_count += 1
+            let payload = match vm.fibers.get_view(fidx.to_u64()) {
+                .Some(f) => f.result
+                .None => Value.Unit
+            }
+            if !has_fail || i < fail_pos {
+                has_fail = true
+                fail_pos = i
+                fail_payload = payload
+            }
+        } else if state == FiberState.Interrupted {
+            terminal_count += 1
+            if !has_fail || i < fail_pos {
+                let payload = match interrupt_payload(mut vm) {
+                    .Ok(v) => v
+                    .Err(kind) => return stop_limit(mut vm, kind, pc)
+                }
+                has_fail = true
+                fail_pos = i
+                fail_payload = payload
+            }
+        }
+        i += 1
+    }
+    match winner_pos {
+        .Some(wpos) => {
+            let lp = count
+            while lp > 0 {
+                lp -= 1
+                if lp != wpos {
+                    match handles.get_cloned(lp.to_u64()) {
+                        .Some(idx) => match interrupt_fiber(mut vm, idx) {
+                            .Ok(_) => {}
+                            .Err(kind) => return stop_limit(mut vm, kind, pc)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            let wf = match handles.get_cloned(wpos.to_u64()) {
+                .Some(idx) => idx
+                .None => 0
+            }
+            let wval = match vm.fibers.get_view(wf.to_u64()) {
+                .Some(f) => f.result
+                .None => Value.Unit
+            }
+            write_reg(mut vm, base, inst.a, wval)
+            .Continue { target: pc + 1 }
+        }
+        .None => {
+            if terminal_count >= count {
+                match dispatch_failure(mut vm, fail_payload) {
+                    .Some(target) => return .Continue { target }
+                    .None => return stop_failed(mut vm, fail_payload, pc)
+                }
+            }
+            let gid = match alloc_race_group(mut vm, RaceGroup {
+                active: true
+                parent: vm.active_fiber
+                handles
+                count
+                dst: inst.a
+                terminal_count
+                has_fail
+                fail_pos
+                fail_payload
+            }) {
+                .Ok(g) => g
+                .Err(kind) => return stop_limit(mut vm, kind, pc)
+            }
+            let af = vm.active_fiber.to_u64()
+            if af < vm.fibers.len() {
+                let fview = std.Vec.view_of_mut(mut vm.fibers)
+                fview[af].state = FiberState.WaitingFiber
+                fview[af].wait_kind = WaitKind.Race
+                fview[af].race_gid = gid
+                fview[af].waiting_on = std.u32.MAX
+                fview[af].waiting_dst = inst.a
+                fview[af].timeout_has_deadline = false
+            }
+            stop_need_tools(mut vm, pc)
+        }
+    }
+}
+
+priv fn exec_timeout(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    if in_sync_callback(vm) {
+        match route_message_outcome(mut vm, "TypeError: timeout is not allowed in synchronous callbacks", pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    let fv = read_reg(vm, base, inst.b)
+    let tidx = match fiber_handle_idx(fv, "TypeError: Effect.timeout expects a Fiber") {
+        .Ok(idx) => idx
+        .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    if tidx.to_u64() >= vm.fibers.len() {
+        match route_message_outcome(mut vm, "TypeError: invalid fiber handle", pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    if tidx == vm.active_fiber {
+        match route_message_outcome(mut vm, "TypeError: cannot timeout the current fiber", pc) {
+            .Continue { target } => return .Continue { target }
+            .Stop { status } => return .Stop { status }
+        }
+    }
+    let dur_v = read_reg(vm, base, inst.c)
+    let ms = match duration_ms(dur_v) {
+        .Ok(m) => m
+        .Err(failure) => {
+            match interrupt_fiber(mut vm, tidx) {
+                .Ok(_) => {}
+                .Err(kind) => return stop_limit(mut vm, kind, pc)
+            }
+            match route_failure_outcome(mut vm, failure, pc) {
+                .Continue { target } => return .Continue { target }
+                .Stop { status } => return .Stop { status }
+            }
+        }
+    }
+    let tstate = match vm.fibers.get_view(tidx.to_u64()) {
+        .Some(f) => f.state
+        .None => FiberState.Interrupted
+    }
+    if tstate == FiberState.Done {
+        let val = match vm.fibers.get_view(tidx.to_u64()) {
+            .Some(f) => f.result
+            .None => Value.Unit
+        }
+        write_reg(mut vm, base, inst.a, val)
+        return .Continue { target: pc + 1 }
+    }
+    if tstate == FiberState.Failed {
+        let payload = match vm.fibers.get_view(tidx.to_u64()) {
+            .Some(f) => f.result
+            .None => Value.Unit
+        }
+        match dispatch_failure(mut vm, payload) {
+            .Some(target) => return .Continue { target }
+            .None => return stop_failed(mut vm, payload, pc)
+        }
+    }
+    if tstate == FiberState.Interrupted {
+        let payload = match interrupt_payload(mut vm) {
+            .Ok(v) => v
+            .Err(kind) => return stop_limit(mut vm, kind, pc)
+        }
+        match dispatch_failure(mut vm, payload) {
+            .Some(target) => return .Continue { target }
+            .None => return stop_failed(mut vm, payload, pc)
+        }
+    }
+    if ms == 0 {
+        match interrupt_fiber(mut vm, tidx) {
+            .Ok(_) => {}
+            .Err(kind) => return stop_limit(mut vm, kind, pc)
+        }
+        let payload = match timeout_payload(mut vm) {
+            .Ok(v) => v
+            .Err(kind) => return stop_limit(mut vm, kind, pc)
+        }
+        match dispatch_failure(mut vm, payload) {
+            .Some(target) => return .Continue { target }
+            .None => return stop_failed(mut vm, payload, pc)
+        }
+    }
+    let af = vm.active_fiber.to_u64()
+    match add_joiner(mut vm, tidx, vm.active_fiber) {
+        .Ok(_) => {}
+        .Err(kind) => return stop_limit(mut vm, kind, pc)
+    }
+    let deadline = time_add_saturating(vm.virtual_time_ms, ms)
+    if af < vm.fibers.len() {
+        let fview = std.Vec.view_of_mut(mut vm.fibers)
+        fview[af].state = FiberState.WaitingFiber
+        fview[af].wait_kind = WaitKind.Timeout
+        fview[af].waiting_on = tidx
+        fview[af].waiting_dst = inst.a
+        fview[af].timeout_deadline = deadline
+        fview[af].timeout_has_deadline = true
+        fview[af].race_gid = std.u32.MAX
+    }
+    stop_need_tools(mut vm, pc)
+}
+
+priv fn exec_schedule(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
+    match inst.op {
+        .ScheduleRecurs => {
+            let tv = read_reg(vm, base, inst.b)
+            let times = match schedule_times(tv) {
+                .Ok(n) => n
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            let obj_idx = match build_schedule(mut vm, "recurs", times, Value.Unit) {
+                .Ok(idx) => idx
+                .Err(kind) => return stop_limit(mut vm, kind, pc)
+            }
+            write_reg(mut vm, base, inst.a, Value.Object { idx: obj_idx })
+            .Continue { target: pc + 1 }
+        }
+        .ScheduleSpaced => {
+            let ms_v = read_reg(vm, base, inst.b)
+            let ms = match duration_ms(ms_v) {
+                .Ok(m) => m
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            let obj_idx = match build_schedule(mut vm, "spaced", ms.to_i64(), Value.Unit) {
+                .Ok(idx) => idx
+                .Err(kind) => return stop_limit(mut vm, kind, pc)
+            }
+            write_reg(mut vm, base, inst.a, Value.Object { idx: obj_idx })
+            .Continue { target: pc + 1 }
+        }
+        .ScheduleExponential => {
+            let base_v = read_reg(vm, base, inst.b)
+            let base_ms = match duration_ms(base_v) {
+                .Ok(m) => m
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => return .Continue { target }
+                    .Stop { status } => return .Stop { status }
+                }
+            }
+            let cap_v = read_reg(vm, base, inst.c)
+            let cap_store = match cap_v {
+                .Unit => Value.Unit
+                other => match duration_ms(other) {
+                    .Ok(c) => Value.Int { value: c.to_i64() }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => return .Continue { target }
+                        .Stop { status } => return .Stop { status }
+                    }
+                }
+            }
+            let obj_idx = match build_schedule(
+                mut vm,
+                "exponential",
+                base_ms.to_i64(),
+                cap_store,
+            ) {
+                .Ok(idx) => idx
+                .Err(kind) => return stop_limit(mut vm, kind, pc)
+            }
+            write_reg(mut vm, base, inst.a, Value.Object { idx: obj_idx })
+            .Continue { target: pc + 1 }
+        }
+        .ScheduleNext => {
+            let sched_v = read_reg(vm, base, inst.b)
+            let attempt_v = read_reg(vm, base, inst.c)
+            match schedule_next_value(vm, sched_v, attempt_v) {
+                .Ok(result) => {
+                    write_reg(mut vm, base, inst.a, result)
+                    .Continue { target: pc + 1 }
+                }
+                .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                    .Continue { target } => .Continue { target }
+                    .Stop { status } => .Stop { status }
+                }
+            }
+        }
+        _ => .Continue { target: pc + 1 }
+    }
+}
+
 priv fn run(mut vm: Vm) -> VmStatus {
     loop (pc: u32 = vm.pc) {
         if vm.fuel_remaining == 0 {
-            vm.pc = pc
-            return limit_status(mut vm, .Fuel)
+            return limit_status_at(mut vm, .Fuel, pc)
         }
         vm.fuel_remaining -= 1
         let inst = match vm.program.code.get_cloned(pc.to_u64()) {
@@ -5107,8 +5720,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 let v = read_reg(vm, base, inst.b)
                 write_reg(mut vm, base, inst.a, v)
                 if vm.fuel_remaining == 0 {
-                    vm.pc = pc
-                    return limit_status(mut vm, .Fuel)
+                    return limit_status_at(mut vm, .Fuel, pc)
                 }
                 vm.fuel_remaining -= 1
                 let v2 = match vm.program.const_pool.get_cloned(inst.imm.to_u64()) {
@@ -5125,8 +5737,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 }
                 write_reg(mut vm, base, inst.a, v)
                 if vm.fuel_remaining == 0 {
-                    vm.pc = pc
-                    return limit_status(mut vm, .Fuel)
+                    return limit_status_at(mut vm, .Fuel, pc)
                 }
                 vm.fuel_remaining -= 1
                 let v2 = read_reg(vm, base, inst.c)
@@ -5137,8 +5748,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 let v = read_reg(vm, base, inst.b)
                 write_reg(mut vm, base, inst.a, v)
                 if vm.fuel_remaining == 0 {
-                    vm.pc = pc
-                    return limit_status(mut vm, .Fuel)
+                    return limit_status_at(mut vm, .Fuel, pc)
                 }
                 vm.fuel_remaining -= 1
                 let v2 = read_reg(vm, base, inst.imm.to_u16())
@@ -5161,8 +5771,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                                 return slice_failed(error)
                             }
                             .Limit { kind } => {
-                                vm.pc = pc
-                                return limit_status(mut vm, kind)
+                                return limit_status_at(mut vm, kind, pc)
                             }
                         }
                     }
@@ -5183,8 +5792,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                                 return slice_failed(error)
                             }
                             .Limit { kind } => {
-                                vm.pc = pc
-                                return limit_status(mut vm, kind)
+                                return limit_status_at(mut vm, kind, pc)
                             }
                         }
                     }
@@ -5215,8 +5823,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             return slice_failed(error)
                         }
                         .Limit { kind } => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
+                            return limit_status_at(mut vm, kind, pc)
                         }
                     }
                 }
@@ -5229,8 +5836,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             return slice_failed(error)
                         }
                         .Limit { kind } => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
+                            return limit_status_at(mut vm, kind, pc)
                         }
                     }
                 }
@@ -5242,105 +5848,25 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             return slice_failed(error)
                         }
                         .Limit { kind } => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
+                            return limit_status_at(mut vm, kind, pc)
                         }
                     }
                 }
                 if vm.frames.len() >= vm.limits.max_call_depth.to_u64() {
-                    vm.pc = pc
-                    return limit_status(mut vm, .CallDepth)
+                    return limit_status_at(mut vm, .CallDepth, pc)
                 }
                 let caller_base = cur.base
-                let new_base = match try {
-                    std.u32.checked_add(caller_base, cur.reg_count.to_u32())?
-                } {
-                    .Ok(v) => v
-                    .Err(_) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, .Memory)
-                    }
-                }
-                let need_end = match try { new_base.to_u64().checked_add(callee.reg_count.to_u64())? } {
-                    .Ok(v) => v
-                    .Err(_) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, .Memory)
-                    }
-                }
-                let old_regs_len = vm.regs.len()
-                let old_frames_len = vm.frames.len()
-                let new_frames_len = match try { old_frames_len.checked_add(1u64)? } {
-                    .Ok(v) => v
-                    .Err(_) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, .Memory)
-                    }
-                }
-                let regs_need = if need_end > old_regs_len {
-                    need_end
-                } else {
-                    old_regs_len
-                }
-                let regs_plan = match vec_len_growth_plan(
-                    old_regs_len,
-                    regs_need,
+                let new_base = match grow_call_frame(
+                    mut vm,
+                    caller_base,
+                    cur.reg_count,
+                    callee.reg_count,
                     0u64,
-                    mem_size_of_value(),
                 ) {
                     .Ok(v) => v
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
-                }
-                let frame_plan = match vec_growth_plan(
-                    vm.frames_cap.to_u64(),
-                    new_frames_len,
-                    mem_size_of_frame(),
-                    1u64,
-                ) {
-                    .Ok(v) => v
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                if frame_plan.target > std.u32.MAX.to_u64() {
-                    vm.pc = pc
-                    return limit_status(mut vm, .Memory)
-                }
-                let cost = match memory_add_cost(regs_plan.cost, frame_plan.cost) {
-                    .Ok(v) => v
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                match charge_memory(mut vm, cost) {
-                    .Ok(_) => {}
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                if regs_plan.target > old_regs_len {
-                    std.Vec.reserve(mut vm.regs, regs_plan.target - old_regs_len)
-                }
-                let spare = if need_end > old_regs_len {
-                    need_end - old_regs_len
-                } else {
-                    0
-                }
-                let sp: u64 = 0
-                while sp < spare {
-                    vm.regs.push(Value.Unit)
-                    sp += 1
-                }
-                let zero_i: u16 = 0
-                while zero_i < callee.reg_count {
-                    write_reg(mut vm, new_base, zero_i, Value.Unit)
-                    zero_i += 1
                 }
                 let i: u16 = 0
                 while i < inst.c {
@@ -5348,10 +5874,6 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     write_reg(mut vm, new_base, i, arg)
                     i += 1
                 }
-                if frame_plan.target > old_frames_len {
-                    std.Vec.reserve(mut vm.frames, frame_plan.target - old_frames_len)
-                }
-                vm.frames_cap = frame_plan.target.to_u32()
                 vm.frames.push(Frame {
                     fn_id: inst.imm
                     ret_pc: pc + 1
@@ -5382,8 +5904,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             return slice_failed(error)
                         }
                         .Limit { kind } => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
+                            return limit_status_at(mut vm, kind, pc)
                         }
                     }
                 }
@@ -5431,8 +5952,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                                 return slice_failed(error)
                             }
                             .Limit { kind } => {
-                                vm.pc = pc
-                                return limit_status(mut vm, kind)
+                                return limit_status_at(mut vm, kind, pc)
                             }
                         }
                     }
@@ -5461,8 +5981,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             match vm.array_set_checked(state.result_idx, cur_index.to_u64(), value) {
                                 .Ok(_) => {}
                                 .Err(kind) => {
-                                    vm.pc = pc
-                                    return limit_status(mut vm, kind)
+                                    return limit_status_at(mut vm, kind, pc)
                                 }
                             }
                             if next_index >= state.arr_len {
@@ -5479,8 +5998,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                                 match vm.array_append_checked(state.result_idx, item) {
                                     .Ok(_) => {}
                                     .Err(kind) => {
-                                        vm.pc = pc
-                                        return limit_status(mut vm, kind)
+                                        return limit_status_at(mut vm, kind, pc)
                                     }
                                 }
                             }
@@ -5561,8 +6079,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                                     return slice_failed(error)
                                 }
                                 .Limit { kind } => {
-                                    vm.pc = pc
-                                    return limit_status(mut vm, kind)
+                                    return limit_status_at(mut vm, kind, pc)
                                 }
                             }
                         }
@@ -5587,195 +6104,9 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                 }
             }
-            .CallSvc => {
-                let kind = match vm.service_kinds.get_cloned(inst.imm.to_u64()) {
-                    .Some(k) => k
-                    .None => 0
-                }
-                if kind == 1 {
-                    let old_logs_len = vm.logs.len()
-                    let new_logs_len = match try { old_logs_len.checked_add(1u64)? } {
-                        .Ok(v) => v
-                        .Err(_) => {
-                            vm.pc = pc
-                            return limit_status(mut vm, .Memory)
-                        }
-                    }
-                    let slot_plan = match vec_len_growth_plan(
-                        old_logs_len,
-                        new_logs_len,
-                        0u64,
-                        mem_size_of_str_slot(),
-                    ) {
-                        .Ok(v) => v
-                        .Err(kind) => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
-                        }
-                    }
-                    let out = std.text.with_capacity(32)
-                    let argc = inst.c.to_u64()
-                    let i: u64 = 0
-                    // Output budget keeps the 16-byte per-entry framing so
-                    // empty logs cannot bypass output limits. Memory charges
-                    // the logs vector capacity growth plus UTF-8 payload.
-                    let out_framing: u64 = 16
-                    let pending_payload: u64 = 0
-                    while i < argc {
-                        let arg = read_reg(vm, base, (inst.b.to_u64() + i).to_u16())
-                        let sep: u64 = if i > 0 { 1 } else { 0 }
-                        let base_payload = match try { pending_payload.checked_add(sep)? } {
-                            .Ok(v) => v
-                            .Err(_) => {
-                                vm.pc = pc
-                                return limit_status(mut vm, .Memory)
-                            }
-                        }
-                        let mem_base_extra = match memory_add_cost(slot_plan.cost, base_payload) {
-                            .Ok(v) => v
-                            .Err(kind) => {
-                                vm.pc = pc
-                                return limit_status(mut vm, kind)
-                            }
-                        }
-                        let out_base_extra = match memory_add_cost(out_framing, base_payload) {
-                            .Ok(v) => v
-                            .Err(kind) => {
-                                vm.pc = pc
-                                return limit_status(mut vm, kind)
-                            }
-                        }
-                        match check_log_budget(vm, mem_base_extra, out_base_extra) {
-                            .Ok(_) => {}
-                            .Err(kind) => {
-                                vm.pc = pc
-                                return limit_status(mut vm, kind)
-                            }
-                        }
-                        let rem_mem = budget_headroom(
-                            vm.limits.max_memory_bytes,
-                            vm.memory_bytes,
-                            mem_base_extra,
-                        )
-                        let rem_out = budget_headroom(
-                            vm.limits.max_output_bytes,
-                            vm.output_bytes,
-                            out_base_extra,
-                        )
-                        let cap = if rem_mem < rem_out { rem_mem } else { rem_out }
-                        let cap_kind = if rem_mem <= rem_out {
-                            LimitKind.Memory
-                        } else {
-                            LimitKind.OutputBytes
-                        }
-                        let text = match value_to_string_capped(vm, arg, cap, cap_kind) {
-                            .Ok(t) => t
-                            .Err(kind) => {
-                                vm.pc = pc
-                                return limit_status(mut vm, kind)
-                            }
-                        }
-                        let add = match try { sep.checked_add(text.len())? } {
-                            .Ok(v) => v
-                            .Err(_) => {
-                                vm.pc = pc
-                                return limit_status(mut vm, .Memory)
-                            }
-                        }
-                        let next_payload = match try { pending_payload.checked_add(add)? } {
-                            .Ok(v) => v
-                            .Err(_) => {
-                                vm.pc = pc
-                                return limit_status(mut vm, .Memory)
-                            }
-                        }
-                        let mem_extra = match memory_add_cost(slot_plan.cost, next_payload) {
-                            .Ok(v) => v
-                            .Err(kind) => {
-                                vm.pc = pc
-                                return limit_status(mut vm, kind)
-                            }
-                        }
-                        let out_extra = match memory_add_cost(out_framing, next_payload) {
-                            .Ok(v) => v
-                            .Err(kind) => {
-                                vm.pc = pc
-                                return limit_status(mut vm, kind)
-                            }
-                        }
-                        match check_log_budget(vm, mem_extra, out_extra) {
-                            .Ok(_) => {}
-                            .Err(kind) => {
-                                vm.pc = pc
-                                return limit_status(mut vm, kind)
-                            }
-                        }
-                        if i > 0 {
-                            out.push(" ")
-                        }
-                        out.push(text)
-                        pending_payload = next_payload
-                        i += 1
-                    }
-                    let payload = pending_payload
-                    let mem_extra = match memory_add_cost(slot_plan.cost, payload) {
-                        .Ok(v) => v
-                        .Err(kind) => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
-                        }
-                    }
-                    let out_extra = match memory_add_cost(out_framing, payload) {
-                        .Ok(v) => v
-                        .Err(kind) => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
-                        }
-                    }
-                    match check_log_budget(vm, mem_extra, out_extra) {
-                        .Ok(_) => {}
-                        .Err(kind) => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
-                        }
-                    }
-                    match charge_memory(mut vm, mem_extra) {
-                        .Ok(_) => {}
-                        .Err(kind) => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
-                        }
-                    }
-                    if slot_plan.target > old_logs_len {
-                        std.Vec.reserve(mut vm.logs, slot_plan.target - old_logs_len)
-                    }
-                    vm.output_bytes = match try { vm.output_bytes.checked_add(out_extra)? } {
-                        .Ok(v) => v
-                        .Err(_) => {
-                            vm.pc = pc
-                            return limit_status(mut vm, .OutputBytes)
-                        }
-                    }
-                    vm.logs.push(out)
-                    write_reg(mut vm, base, inst.a, Value.Unit)
-                    continue(pc + 1)
-                }
-                if kind == 2 {
-                    let now = vm.virtual_time_ms.to_i64()
-                    write_reg(mut vm, base, inst.a, Value.Int { value: now })
-                    continue(pc + 1)
-                }
-                match route_runtime_message(mut vm, "TypeError: unknown service") {
-                    .Handler { target } => continue(target),
-                    .Failed { error } => {
-                        vm.pc = pc
-                        return slice_failed(error)
-                    }
-                    .Limit { kind } => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
+            .CallSvc => match exec_call_svc(mut vm, inst, base, pc) {
+                .Continue { target } => continue(target)
+                .Stop { status } => return status
             }
             .CallTool => {
                 if in_sync_callback(vm) {
@@ -5796,14 +6127,12 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                 }
                 if vm.tool_calls_used >= vm.limits.max_tool_calls {
-                    vm.pc = pc
-                    return limit_status(mut vm, .ToolCalls)
+                    return limit_status_at(mut vm, .ToolCalls, pc)
                 }
                 match charge_memory(mut vm, 32u64) {
                     .Ok(_) => {}
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
                 vm.tool_calls_used += 1
@@ -5824,122 +6153,9 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 vm.pc = pc
                 return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
             }
-            .ForkAll => {
-                let af_current = vm.active_fiber.to_u64()
-                let already_awaiting = {
-                    let fview = std.Vec.view_of(vm.fibers)
-                    if af_current < fview.len() {
-                        fview[af_current].await_group != std.u32.MAX
-                    } else {
-                        false
-                    }
-                }
-                if already_awaiting {
-                    match route_message_outcome(mut vm, "TypeError: FORK_ALL while already awaiting a group", pc) {
-                        .Continue { target } => continue(target),
-                        .Stop { status } => return status,
-                    }
-                }
-                if in_sync_callback(vm) {
-                    match route_message_outcome(mut vm, "TypeError: fork is not allowed in synchronous callbacks", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let jobs_v = read_reg(vm, base, inst.b)
-                let conc_v = read_reg(vm, base, inst.c)
-                let concurrency = match parse_concurrency(conc_v) {
-                    .Ok(c) => c
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let jobs_arr = match jobs_v {
-                    .Array { idx } => idx
-                    _ => match route_message_outcome(mut vm, "TypeError: FORK_ALL requires a jobs array", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let job_count = match vm.array_len(jobs_arr) {
-                    .Some(len) => len
-                    .None => match route_message_outcome(mut vm, "TypeError: invalid jobs array handle", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                match validate_jobs(vm, jobs_arr, job_count) {
-                    .Ok(_) => {}
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let results_arr = match vm.array_alloc(job_count) {
-                    .Ok(idx) => idx
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                let handles_arr = match vm.array_alloc(job_count) {
-                    .Ok(idx) => idx
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                let group_id = match alloc_group(mut vm, AwaitGroup {
-                    active: true
-                    parent: vm.active_fiber
-                    jobs_arr
-                    job_count
-                    next_job: 0
-                    concurrency
-                    results_arr
-                    handles_arr
-                    completed: 0
-                    active_children: 0
-                    waiting: false
-                    await_dst: 0
-                    failed: false
-                    failure_payload: Value.Unit
-                }) {
-                    .Ok(id) => id
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                let parent_idx = vm.active_fiber
-                let af = parent_idx.to_u64()
-                {
-                    let fview = std.Vec.view_of_mut(mut vm.fibers)
-                    if af < fview.len() {
-                        fview[af].await_group = group_id
-                    }
-                }
-                write_reg(mut vm, base, inst.a, Value.Array { idx: handles_arr })
-                let initial_count: u32 = if concurrency == 0 {
-                    job_count
-                } else {
-                    std.num.min(concurrency, job_count)
-                }
-                match spawn_initial_jobs(
-                    mut vm,
-                    parent_idx,
-                    group_id,
-                    jobs_arr,
-                    initial_count,
-                ) {
-                    .Ok(_) => {}
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                continue(pc + 1)
+            .ForkAll => match exec_fork_all(mut vm, inst, base, pc) {
+                .Continue { target } => continue(target)
+                .Stop { status } => return status
             }
             .AwaitAll => {
                 if in_sync_callback(vm) {
@@ -5965,8 +6181,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             return slice_failed(error)
                         }
                         .Limit { kind } => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
+                            return limit_status_at(mut vm, kind, pc)
                         }
                     }
                 }
@@ -5979,8 +6194,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             return slice_failed(error)
                         }
                         .Limit { kind } => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
+                            return limit_status_at(mut vm, kind, pc)
                         }
                     }
                 }
@@ -5992,8 +6206,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             return slice_failed(error)
                         }
                         .Limit { kind } => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
+                            return limit_status_at(mut vm, kind, pc)
                         }
                     }
                 }
@@ -6010,8 +6223,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                             return slice_failed(error)
                         }
                         .Limit { kind } => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
+                            return limit_status_at(mut vm, kind, pc)
                         }
                     }
                 }
@@ -6047,8 +6259,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 let new_len = match try { len.checked_add(1u64)? } {
                     .Ok(v) => v
                     .Err(_) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, .Memory)
+                        return limit_status_at(mut vm, .Memory, pc)
                     }
                 }
                 let plan = match vec_growth_plan(
@@ -6059,19 +6270,16 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 ) {
                     .Ok(v) => v
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
                 if plan.target > std.u32.MAX.to_u64() {
-                    vm.pc = pc
-                    return limit_status(mut vm, .Memory)
+                    return limit_status_at(mut vm, .Memory, pc)
                 }
                 match charge_memory(mut vm, plan.cost) {
                     .Ok(_) => {}
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
                 if plan.target > len {
@@ -6110,8 +6318,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         continue(pc + 1)
                     }
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
             }
@@ -6139,8 +6346,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         continue(pc + 1)
                     }
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
             }
@@ -6151,8 +6357,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                         continue(pc + 1)
                     }
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
             }
@@ -6230,8 +6435,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 match vm.array_set_checked(idx, pos, value) {
                     .Ok(_) => continue(pc + 1)
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
             }
@@ -6250,8 +6454,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 match vm.array_append_checked(idx, value) {
                     .Ok(_) => continue(pc + 1)
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
             }
@@ -6270,21 +6473,18 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 match vm.array_append_checked(idx, value1) {
                     .Ok(_) => {}
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
                 if vm.fuel_remaining == 0 {
-                    vm.pc = pc
-                    return limit_status(mut vm, .Fuel)
+                    return limit_status_at(mut vm, .Fuel, pc)
                 }
                 vm.fuel_remaining -= 1
                 let value2 = read_reg(vm, base, inst.c)
                 match vm.array_append_checked(idx, value2) {
                     .Ok(_) => continue(pc + 1)
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
             }
@@ -6330,8 +6530,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 let result_idx = match vm.array_alloc(arr_len) {
                     .Ok(i) => i
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
                 if arr_len == 0 {
@@ -6354,8 +6553,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 match push_array_op_charged(mut vm, state) {
                     .Ok(_) => {}
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
                 let first_item = match vm.array_get(arr_idx, 0) {
@@ -6429,16 +6627,14 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     match vm.array_alloc(arr_len) {
                         .Ok(i) => i
                         .Err(kind) => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
+                            return limit_status_at(mut vm, kind, pc)
                         }
                     }
                 } else {
                     match vm.array_new() {
                         .Ok(i) => i
                         .Err(kind) => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
+                            return limit_status_at(mut vm, kind, pc)
                         }
                     }
                 }
@@ -6468,8 +6664,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 match push_array_op_charged(mut vm, state) {
                     .Ok(_) => {}
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
                 let first_item = match vm.array_get(arr_idx, 0) {
@@ -6537,8 +6732,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 match vm.object_set_checked(obj_idx, key_idx, value) {
                     .Ok(_) => continue(pc + 1)
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
             }
@@ -6601,28 +6795,24 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 let initial = read_reg(vm, base, inst.b)
                 let old_len = vm.refs.cells.len()
                 if old_len >= std.u32.MAX.to_u64() {
-                    vm.pc = pc
-                    return limit_status(mut vm, .Memory)
+                    return limit_status_at(mut vm, .Memory, pc)
                 }
                 let new_len = match try { old_len.checked_add(1u64)? } {
                     .Ok(v) => v
                     .Err(_) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, .Memory)
+                        return limit_status_at(mut vm, .Memory, pc)
                     }
                 }
                 let plan = match vec_len_growth_plan(old_len, new_len, 0u64, mem_size_of_value()) {
                     .Ok(v) => v
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
                 match charge_memory(mut vm, plan.cost) {
                     .Ok(_) => {}
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
                 if plan.target > old_len {
@@ -6724,70 +6914,13 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     }
                 }
                 if vm.frames.len() >= vm.limits.max_call_depth.to_u64() {
-                    vm.pc = pc
-                    return limit_status(mut vm, .CallDepth)
-                }
-                let caller_base = cur.base
-                let new_base = match try {
-                    std.u32.checked_add(caller_base, cur.reg_count.to_u32())?
-                } {
-                    .Ok(v) => v
-                    .Err(_) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, .Memory)
-                    }
-                }
-                let need_end = match try { new_base.to_u64().checked_add(callee.reg_count.to_u64())? } {
-                    .Ok(v) => v
-                    .Err(_) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, .Memory)
-                    }
-                }
-                let old_regs_len = vm.regs.len()
-                let old_frames_len = vm.frames.len()
-                let new_frames_len = match try { old_frames_len.checked_add(1u64)? } {
-                    .Ok(v) => v
-                    .Err(_) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, .Memory)
-                    }
+                    return limit_status_at(mut vm, .CallDepth, pc)
                 }
                 let old_ref_updates_len = vm.ref_updates.len()
                 let new_ref_updates_len = match try { old_ref_updates_len.checked_add(1u64)? } {
                     .Ok(v) => v
                     .Err(_) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, .Memory)
-                    }
-                }
-                let regs_need = if need_end > old_regs_len {
-                    need_end
-                } else {
-                    old_regs_len
-                }
-                let regs_plan = match vec_len_growth_plan(
-                    old_regs_len,
-                    regs_need,
-                    0u64,
-                    mem_size_of_value(),
-                ) {
-                    .Ok(v) => v
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                let frame_plan = match vec_growth_plan(
-                    vm.frames_cap.to_u64(),
-                    new_frames_len,
-                    mem_size_of_frame(),
-                    1u64,
-                ) {
-                    .Ok(v) => v
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, .Memory, pc)
                     }
                 }
                 let update_plan = match vec_growth_plan(
@@ -6798,61 +6931,27 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 ) {
                     .Ok(v) => v
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
-                if frame_plan.target > std.u32.MAX.to_u64()
-                    || update_plan.target > std.u32.MAX.to_u64()
-                {
-                    vm.pc = pc
-                    return limit_status(mut vm, .Memory)
+                if update_plan.target > std.u32.MAX.to_u64() {
+                    return limit_status_at(mut vm, .Memory, pc)
                 }
-                let a = match memory_add_cost(regs_plan.cost, frame_plan.cost) {
+                let caller_base = cur.base
+                let new_base = match grow_call_frame(
+                    mut vm,
+                    caller_base,
+                    cur.reg_count,
+                    callee.reg_count,
+                    update_plan.cost,
+                ) {
                     .Ok(v) => v
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
-                }
-                let cost = match memory_add_cost(a, update_plan.cost) {
-                    .Ok(v) => v
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                match charge_memory(mut vm, cost) {
-                    .Ok(_) => {}
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                if regs_plan.target > old_regs_len {
-                    std.Vec.reserve(mut vm.regs, regs_plan.target - old_regs_len)
-                }
-                let spare = if need_end > old_regs_len {
-                    need_end - old_regs_len
-                } else {
-                    0
-                }
-                let sp: u64 = 0
-                while sp < spare {
-                    vm.regs.push(Value.Unit)
-                    sp += 1
-                }
-                let zero_i: u16 = 0
-                while zero_i < callee.reg_count {
-                    write_reg(mut vm, new_base, zero_i, Value.Unit)
-                    zero_i += 1
                 }
                 write_reg(mut vm, new_base, 0, old)
                 write_reg(mut vm, new_base, 1, env_v)
-                if frame_plan.target > old_frames_len {
-                    std.Vec.reserve(mut vm.frames, frame_plan.target - old_frames_len)
-                }
-                vm.frames_cap = frame_plan.target.to_u32()
                 vm.frames.push(Frame {
                     fn_id: inst.imm
                     ret_pc: pc + 1
@@ -6964,8 +7063,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     let payload = match interrupt_payload(mut vm) {
                         .Ok(v) => v
                         .Err(kind) => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
+                            return limit_status_at(mut vm, kind, pc)
                         }
                     }
                     match dispatch_failure(mut vm, payload) {
@@ -6980,8 +7078,7 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 match add_joiner(mut vm, tidx, af) {
                     .Ok(_) => {}
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
                 let ai = af.to_u64()
@@ -7027,310 +7124,18 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 match interrupt_fiber(mut vm, tidx) {
                     .Ok(_) => {}
                     .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
+                        return limit_status_at(mut vm, kind, pc)
                     }
                 }
                 continue(pc + 1)
             }
-            .Race => {
-                if in_sync_callback(vm) {
-                    match route_message_outcome(mut vm, "TypeError: race is not allowed in synchronous callbacks", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let fibers_v = read_reg(vm, base, inst.b)
-                let count = match validate_race_array(vm, fibers_v, vm.active_fiber) {
-                    .Ok(c) => c
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let arr_idx = match fibers_v {
-                    .Array { idx } => idx
-                    _ => 0
-                }
-                let handles_cap = match vec_cap_grow(0u64, count.to_u64(), 1u64) {
-                    .Ok(v) => v
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                let handles_cost = match memory_mul_cost(handles_cap, std.mem.size_of<u32>()) {
-                    .Ok(v) => v
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                match charge_memory(mut vm, handles_cost) {
-                    .Ok(_) => {}
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                let handles: Vec<u32> = Vec.with_capacity(handles_cap)
-                let hi: u32 = 0
-                while hi < count {
-                    match vm.array_get(arr_idx, hi.to_u64()) {
-                        .Some(.Fiber { idx }) => handles.push(idx)
-                        .Some(_) => handles.push(std.u32.MAX)
-                        .None => handles.push(std.u32.MAX)
-                    }
-                    hi += 1
-                }
-                let winner_pos: Option<u32> = .None
-                let terminal_count: u32 = 0
-                let has_fail = false
-                let fail_pos: u32 = 0
-                let fail_payload: Value = Value.Unit
-                let i: u32 = 0
-                while i < count {
-                    let fidx = match handles.get_cloned(i.to_u64()) {
-                        .Some(v) => v
-                        .None => std.u32.MAX
-                    }
-                    let state = match vm.fibers.get_cloned(fidx.to_u64()) {
-                        .Some(f) => f.state
-                        .None => FiberState.Runnable
-                    }
-                    if state == FiberState.Done {
-                        match winner_pos {
-                            .None => winner_pos = .Some(i)
-                            _ => {}
-                        }
-                    } else if state == FiberState.Failed {
-                        terminal_count += 1
-                        let payload = match vm.fibers.get_cloned(fidx.to_u64()) {
-                            .Some(f) => f.result
-                            .None => Value.Unit
-                        }
-                        if !has_fail || i < fail_pos {
-                            has_fail = true
-                            fail_pos = i
-                            fail_payload = payload
-                        }
-                    } else if state == FiberState.Interrupted {
-                        terminal_count += 1
-                        if !has_fail || i < fail_pos {
-                            let payload = match interrupt_payload(mut vm) {
-                                .Ok(v) => v
-                                .Err(kind) => {
-                                    vm.pc = pc
-                                    return limit_status(mut vm, kind)
-                                }
-                            }
-                            has_fail = true
-                            fail_pos = i
-                            fail_payload = payload
-                        }
-                    }
-                    i += 1
-                }
-                match winner_pos {
-                    .Some(wpos) => {
-                        let lp = count
-                        while lp > 0 {
-                            lp -= 1
-                            if lp != wpos {
-                                match handles.get_cloned(lp.to_u64()) {
-                                    .Some(idx) => match interrupt_fiber(mut vm, idx) {
-                                        .Ok(_) => {}
-                                        .Err(kind) => {
-                                            vm.pc = pc
-                                            return limit_status(mut vm, kind)
-                                        }
-                                    }
-                                    .None => {}
-                                }
-                            }
-                        }
-                        let wf = match handles.get_cloned(wpos.to_u64()) {
-                            .Some(idx) => idx
-                            .None => 0
-                        }
-                        let wval = match vm.fibers.get_cloned(wf.to_u64()) {
-                            .Some(f) => f.result
-                            .None => Value.Unit
-                        }
-                        write_reg(mut vm, base, inst.a, wval)
-                        continue(pc + 1)
-                    }
-                    .None => {
-                        if terminal_count >= count {
-                            match dispatch_failure(mut vm, fail_payload) {
-                                .Some(target) => continue(target)
-                                .None => {
-                                    vm.pc = pc
-                                    return slice_failed(fail_payload)
-                                }
-                            }
-                        }
-                        let gid = match alloc_race_group(mut vm, RaceGroup {
-                            active: true
-                            parent: vm.active_fiber
-                            handles
-                            count
-                            dst: inst.a
-                            terminal_count
-                            has_fail
-                            fail_pos
-                            fail_payload
-                        }) {
-                            .Ok(g) => g
-                            .Err(kind) => {
-                                vm.pc = pc
-                                return limit_status(mut vm, kind)
-                            }
-                        }
-                        let af = vm.active_fiber.to_u64()
-                        if af < vm.fibers.len() {
-                            let fview = std.Vec.view_of_mut(mut vm.fibers)
-                            fview[af].state = FiberState.WaitingFiber
-                            fview[af].wait_kind = WaitKind.Race
-                            fview[af].race_gid = gid
-                            fview[af].waiting_on = std.u32.MAX
-                            fview[af].waiting_dst = inst.a
-                            fview[af].timeout_has_deadline = false
-                        }
-                        vm.pc = pc + 1
-                        return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
-                    }
-                }
+            .Race => match exec_race(mut vm, inst, base, pc) {
+                .Continue { target } => continue(target)
+                .Stop { status } => return status
             }
-            .Timeout => {
-                if in_sync_callback(vm) {
-                    match route_message_outcome(mut vm, "TypeError: timeout is not allowed in synchronous callbacks", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let fv = read_reg(vm, base, inst.b)
-                let tidx = match fiber_handle_idx(fv, "TypeError: Effect.timeout expects a Fiber") {
-                    .Ok(idx) => idx
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                if tidx.to_u64() >= vm.fibers.len() {
-                    match route_message_outcome(mut vm, "TypeError: invalid fiber handle", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                if tidx == vm.active_fiber {
-                    match route_message_outcome(mut vm, "TypeError: cannot timeout the current fiber", pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    }
-                }
-                let dur_v = read_reg(vm, base, inst.c)
-                let ms = match duration_ms(dur_v) {
-                    .Ok(m) => m
-                    .Err(failure) => {
-                        match interrupt_fiber(mut vm, tidx) {
-                            .Ok(_) => {}
-                            .Err(kind) => {
-                                vm.pc = pc
-                                return limit_status(mut vm, kind)
-                            }
-                        }
-                        match route_failure_outcome(mut vm, failure, pc) {
-                            .Continue { target } => continue(target)
-                            .Stop { status } => return status
-                        }
-                    }
-                }
-                let tstate = match vm.fibers.get_cloned(tidx.to_u64()) {
-                    .Some(f) => f.state
-                    .None => FiberState.Interrupted
-                }
-                if tstate == FiberState.Done {
-                    let val = match vm.fibers.get_cloned(tidx.to_u64()) {
-                        .Some(f) => f.result
-                        .None => Value.Unit
-                    }
-                    write_reg(mut vm, base, inst.a, val)
-                    continue(pc + 1)
-                }
-                if tstate == FiberState.Failed {
-                    let payload = match vm.fibers.get_cloned(tidx.to_u64()) {
-                        .Some(f) => f.result
-                        .None => Value.Unit
-                    }
-                    match dispatch_failure(mut vm, payload) {
-                        .Some(target) => continue(target)
-                        .None => {
-                            vm.pc = pc
-                            return slice_failed(payload)
-                        }
-                    }
-                }
-                if tstate == FiberState.Interrupted {
-                    let payload = match interrupt_payload(mut vm) {
-                        .Ok(v) => v
-                        .Err(kind) => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
-                        }
-                    }
-                    match dispatch_failure(mut vm, payload) {
-                        .Some(target) => continue(target)
-                        .None => {
-                            vm.pc = pc
-                            return slice_failed(payload)
-                        }
-                    }
-                }
-                if ms == 0 {
-                    match interrupt_fiber(mut vm, tidx) {
-                        .Ok(_) => {}
-                        .Err(kind) => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
-                        }
-                    }
-                    let payload = match timeout_payload(mut vm) {
-                        .Ok(v) => v
-                        .Err(kind) => {
-                            vm.pc = pc
-                            return limit_status(mut vm, kind)
-                        }
-                    }
-                    match dispatch_failure(mut vm, payload) {
-                        .Some(target) => continue(target)
-                        .None => {
-                            vm.pc = pc
-                            return slice_failed(payload)
-                        }
-                    }
-                }
-                let af = vm.active_fiber.to_u64()
-                match add_joiner(mut vm, tidx, vm.active_fiber) {
-                    .Ok(_) => {}
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                let deadline = time_add_saturating(vm.virtual_time_ms, ms)
-                if af < vm.fibers.len() {
-                    let fview = std.Vec.view_of_mut(mut vm.fibers)
-                    fview[af].state = FiberState.WaitingFiber
-                    fview[af].wait_kind = WaitKind.Timeout
-                    fview[af].waiting_on = tidx
-                    fview[af].waiting_dst = inst.a
-                    fview[af].timeout_deadline = deadline
-                    fview[af].timeout_has_deadline = true
-                    fview[af].race_gid = std.u32.MAX
-                }
-                vm.pc = pc + 1
-                return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
+            .Timeout => match exec_timeout(mut vm, inst, base, pc) {
+                .Continue { target } => continue(target)
+                .Stop { status } => return status
             }
             .Sleep => {
                 if in_sync_callback(vm) {
@@ -7363,91 +7168,10 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 vm.pc = pc + 1
                 return VmStatus.NeedTools { batch: Vec.new(), logs: Vec.new() }
             }
-            .ScheduleRecurs => {
-                let tv = read_reg(vm, base, inst.b)
-                let times = match schedule_times(tv) {
-                    .Ok(n) => n
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    },
-                }
-                let obj_idx = match build_schedule(mut vm, "recurs", times, Value.Unit) {
-                    .Ok(idx) => idx
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                write_reg(mut vm, base, inst.a, Value.Object { idx: obj_idx })
-                continue(pc + 1)
-            }
-            .ScheduleSpaced => {
-                let ms_v = read_reg(vm, base, inst.b)
-                let ms = match duration_ms(ms_v) {
-                    .Ok(m) => m
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    },
-                }
-                let obj_idx = match build_schedule(mut vm, "spaced", ms.to_i64(), Value.Unit) {
-                    .Ok(idx) => idx
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                write_reg(mut vm, base, inst.a, Value.Object { idx: obj_idx })
-                continue(pc + 1)
-            }
-            .ScheduleExponential => {
-                let base_v = read_reg(vm, base, inst.b)
-                let base_ms = match duration_ms(base_v) {
-                    .Ok(m) => m
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    },
-                }
-                let cap_v = read_reg(vm, base, inst.c)
-                let cap_store = match cap_v {
-                    .Unit => Value.Unit,
-                    other => match duration_ms(other) {
-                        .Ok(c) => Value.Int { value: c.to_i64() }
-                        .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                            .Continue { target } => continue(target)
-                            .Stop { status } => return status
-                        },
-                    },
-                }
-                let obj_idx = match build_schedule(
-                    mut vm,
-                    "exponential",
-                    base_ms.to_i64(),
-                    cap_store,
-                ) {
-                    .Ok(idx) => idx
-                    .Err(kind) => {
-                        vm.pc = pc
-                        return limit_status(mut vm, kind)
-                    }
-                }
-                write_reg(mut vm, base, inst.a, Value.Object { idx: obj_idx })
-                continue(pc + 1)
-            }
-            .ScheduleNext => {
-                let sched_v = read_reg(vm, base, inst.b)
-                let attempt_v = read_reg(vm, base, inst.c)
-                match schedule_next_value(vm, sched_v, attempt_v) {
-                    .Ok(result) => {
-                        write_reg(mut vm, base, inst.a, result)
-                        continue(pc + 1)
-                    }
-                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
-                        .Continue { target } => continue(target)
-                        .Stop { status } => return status
-                    },
+            .ScheduleRecurs | .ScheduleSpaced | .ScheduleExponential | .ScheduleNext => {
+                match exec_schedule(mut vm, inst, base, pc) {
+                    .Continue { target } => continue(target)
+                    .Stop { status } => return status
                 }
             }
             .SchemaDecode => {
@@ -8299,46 +8023,13 @@ pub fn Vm.resume_tools(mut vm: Vm, results: [ToolResult]) -> VmStatus {
             logs: take_logs(mut vm)
         }
     }
-    let matched: Vec<u8> = Vec.with_capacity(ids.len())
-    let mi: u64 = 0
-    while mi < ids.len() {
-        matched.push(0)
-        mi += 1
+    let call_ids: Vec<u64> = Vec.with_capacity(results.len())
+    let ci: u64 = 0
+    while ci < results.len() {
+        call_ids.push(results[ci].call_id)
+        ci += 1
     }
-    let ri: u64 = 0
-    let valid = true
-    while ri < results.len() && valid {
-        let cid = results[ri].call_id
-        let found = false
-        let k: u64 = 0
-        while k < ids.len() {
-            let id = match ids.get_cloned(k) {
-                .Some(v) => v
-                .None => 0
-            }
-            if id == cid {
-                let already = match matched.get_cloned(k) {
-                    .Some(v) => v
-                    .None => 0
-                }
-                if already != 0 {
-                    valid = false
-                } else {
-                    let mview = std.Vec.view_of_mut(mut matched)
-                    mview[k] = 1
-                    found = true
-                }
-                k = ids.len()
-            } else {
-                k += 1
-            }
-        }
-        if !found {
-            valid = false
-        }
-        ri += 1
-    }
-    if !valid {
+    if !vm.pending_call_ids_match(ids.view_of(), call_ids.view_of()) {
         return VmStatus.Rejected {
             error: protocol_diag("results must match every pending call_id exactly once")
             logs: take_logs(mut vm)

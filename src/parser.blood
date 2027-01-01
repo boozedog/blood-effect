@@ -551,6 +551,111 @@ priv fn Parser.push_effect(mut p: Parser, move effect: EffectExpr) -> u32 {
     idx
 }
 
+priv fn Parser.push_expr_effect(
+    mut p: Parser,
+    kind: EffectKind,
+    span: Span,
+    expr: u32,
+) -> u32 {
+    let effect = EffectExpr {
+        kind
+        span
+        expr
+        start: 0
+        len: 0
+        name_idx: 0
+        tool_idx: std.u32.MAX
+        first_effect: 0
+        second_kind: .None
+        second_idx: 0
+        concurrency_expr: 0
+        has_concurrency: false
+        expr2: 0
+        second_effect: 0
+    }
+    p.push_effect(effect)
+}
+
+priv fn Parser.push_first_effect(
+    mut p: Parser,
+    kind: EffectKind,
+    span: Span,
+    first_effect: u32,
+) -> u32 {
+    let effect = EffectExpr {
+        kind
+        span
+        expr: 0
+        start: 0
+        len: 0
+        name_idx: 0
+        tool_idx: std.u32.MAX
+        first_effect
+        second_kind: .None
+        second_idx: 0
+        concurrency_expr: 0
+        has_concurrency: false
+        expr2: 0
+        second_effect: 0
+    }
+    p.push_effect(effect)
+}
+
+priv fn Parser.push_binary_effect(
+    mut p: Parser,
+    kind: EffectKind,
+    span: Span,
+    first_effect: u32,
+    second_kind: SecondKind,
+    second_idx: u32,
+) -> u32 {
+    let effect = EffectExpr {
+        kind
+        span
+        expr: 0
+        start: 0
+        len: 0
+        name_idx: 0
+        tool_idx: std.u32.MAX
+        first_effect
+        second_kind
+        second_idx
+        concurrency_expr: 0
+        has_concurrency: false
+        expr2: 0
+        second_effect: 0
+    }
+    p.push_effect(effect)
+}
+
+priv fn Parser.push_call_effect(
+    mut p: Parser,
+    kind: EffectKind,
+    span: Span,
+    start: u32,
+    len: u32,
+    name_idx: u32,
+    tool_idx: u32,
+) -> u32 {
+    let effect = EffectExpr {
+        kind
+        span
+        expr: 0
+        start
+        len
+        name_idx
+        tool_idx
+        first_effect: 0
+        second_kind: .None
+        second_idx: 0
+        concurrency_expr: 0
+        has_concurrency: false
+        expr2: 0
+        second_effect: 0
+    }
+    p.push_effect(effect)
+}
+
 priv fn Parser.effect_span(p: Parser, idx: u32) -> Span {
     match p.effects.get_view(idx.to_u64()) {
         .Some(e) => e.span
@@ -2382,6 +2487,25 @@ priv fn Parser.validate_callback_arity(
     }
 }
 
+priv fn is_effect_combinator(member: str) -> bool {
+    member == "map" || member == "flatMap" || member == "andThen"
+        || member == "catchAll" || member == "catch" || member == "orElse"
+}
+
+priv fn effect_combinator_kind(member: str) -> EffectKind {
+    if member == "map" {
+        EffectKind.Map
+    } else if member == "flatMap" {
+        EffectKind.FlatMap
+    } else if member == "andThen" {
+        EffectKind.AndThen
+    } else if member == "orElse" {
+        EffectKind.OrElse
+    } else {
+        EffectKind.CatchAll
+    }
+}
+
 priv fn Parser.parse_combinator_effect(
     mut p: Parser,
     base: Token,
@@ -2465,23 +2589,13 @@ priv fn Parser.parse_combinator_effect_rest(
         ))
     }
     p.advance()
-    let effect = EffectExpr {
-        kind
-        span: base.span.merge(close.span)
-        expr: 0
-        start: 0
-        len: 0
-        name_idx: 0
-        tool_idx: std.u32.MAX
-        first_effect
-        second_kind
-        second_idx
-        concurrency_expr: 0
-        has_concurrency: false
-        expr2: 0
-        second_effect: 0
-    }
-    .Ok(p.push_effect(effect))
+    .Ok(p.push_binary_effect(
+        kind,
+        base.span.merge(close.span),
+        first_effect,
+        second_kind,
+        second_idx,
+    ))
 }
 
 priv fn Parser.parse_timeout_effect_rest(
@@ -2573,23 +2687,13 @@ priv fn Parser.parse_retry_effect_rest(
     } else {
         EffectKind.Repeat
     }
-    let effect = EffectExpr {
-        kind
-        span: base.span.merge(close.span)
-        expr: 0
-        start: 0
-        len: 0
-        name_idx: 0
-        tool_idx: std.u32.MAX
-        first_effect
-        second_kind: .Value
-        second_idx: schedule_expr
-        concurrency_expr: 0
-        has_concurrency: false
-        expr2: 0
-        second_effect: 0
-    }
-    .Ok(p.push_effect(effect))
+    .Ok(p.push_binary_effect(
+        kind,
+        base.span.merge(close.span),
+        first_effect,
+        .Value,
+        schedule_expr,
+    ))
 }
 
 priv fn Parser.parse_concurrency_options(
@@ -2912,9 +3016,7 @@ priv fn Parser.parse_pipe_effect_stage(
                 stage.span,
             ))
         }
-        if member == "map" || member == "flatMap" || member == "andThen"
-            || member == "catchAll" || member == "catch" || member == "orElse"
-        {
+        if is_effect_combinator(member) {
             let lp = p.at(0)
             if lp.kind != TokenKind.LParen {
                 return .Err(diag(
@@ -2925,18 +3027,8 @@ priv fn Parser.parse_pipe_effect_stage(
                 ))
             }
             p.advance()
-            let kind: EffectKind = if member == "map" {
-                EffectKind.Map
-            } else if member == "flatMap" {
-                EffectKind.FlatMap
-            } else if member == "andThen" {
-                EffectKind.AndThen
-            } else if member == "orElse" {
-                EffectKind.OrElse
-            } else {
-                EffectKind.CatchAll
-            }
-            let effect_body = member != "map"
+            let kind = effect_combinator_kind(member)
+            let effect_body = kind != EffectKind.Map
             let idx = p.parse_combinator_effect_rest(stage, member, kind, effect_body, prev)?
             return .Ok((idx, true))
         }
@@ -2982,23 +3074,10 @@ priv fn Parser.parse_pipe_effect_stage(
                 }
                 end_span = p.advance().span
             }
-            let effect = EffectExpr {
-                kind: EffectKind.FiberFork
-                span: stage_span.merge(end_span)
-                expr: 0
-                start: 0
-                len: 0
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect: prev
-                second_kind: .None
-                second_idx: 0
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: 0
-                second_effect: 0
-            }
-            return .Ok((p.push_effect(effect), true))
+            return .Ok((
+                p.push_first_effect(EffectKind.FiberFork, stage_span.merge(end_span), prev),
+                true,
+            ))
         }
         return .Err(diag(
             .UnsupportedApi,
@@ -3037,23 +3116,17 @@ priv fn Parser.parse_pipe_effect_stage(
             p.advance()
             let start = p.list_items.len().to_u32()
             p.list_items.push(prev)
-            let effect = EffectExpr {
-                kind: EffectKind.ToolCall
-                span: stage.span
-                expr: 0
-                start
-                len: 1
-                name_idx: stage.text
-                tool_idx: tool_id
-                first_effect: 0
-                second_kind: .None
-                second_idx: 0
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: 0
-                second_effect: 0
-            }
-            .Ok((p.push_effect(effect), true))
+            .Ok((
+                p.push_call_effect(
+                    EffectKind.ToolCall,
+                    stage.span,
+                    start,
+                    1,
+                    stage.text,
+                    tool_id,
+                ),
+                true,
+            ))
         }
         .None => {
             match p.find_tool(name) {
@@ -3579,23 +3652,11 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             return .Ok(p.push_effect(effect))
         } else if member == "forkChild" {
             let parsed = p.parse_single_effect_call("Effect.forkChild")?
-            let effect = EffectExpr {
-                kind: EffectKind.FiberFork
-                span: api_span.merge(parsed.1)
-                expr: 0
-                start: 0
-                len: 0
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect: parsed.0
-                second_kind: .None
-                second_idx: 0
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: 0
-                second_effect: 0
-            }
-            return .Ok(p.push_effect(effect))
+            return .Ok(p.push_first_effect(
+                EffectKind.FiberFork,
+                api_span.merge(parsed.1),
+                parsed.0,
+            ))
         } else if member == "succeed" || member == "fail" {
             let lp_tok = p.at(0)
             if lp_tok.kind != TokenKind.LParen {
@@ -3635,33 +3696,10 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             }
             p.advance()
             let kind: EffectKind = if member == "succeed" { EffectKind.Succeed } else { EffectKind.Fail }
-            let effect = EffectExpr {
-                kind
-                span: base.span.merge(close.span)
-                expr: value
-                start: 0
-                len: 0
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect: 0
-                second_kind: .None
-                second_idx: 0
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: 0
-                second_effect: 0
-            }
-            return .Ok(p.push_effect(effect))
-        } else if member == "map" {
-            return p.parse_combinator_effect(base, member, .Map, false)
-        } else if member == "flatMap" {
-            return p.parse_combinator_effect(base, member, .FlatMap, true)
-        } else if member == "andThen" {
-            return p.parse_combinator_effect(base, member, .AndThen, true)
-        } else if member == "catchAll" || member == "catch" {
-            return p.parse_combinator_effect(base, member, .CatchAll, true)
-        } else if member == "orElse" {
-            return p.parse_combinator_effect(base, member, .OrElse, true)
+            return .Ok(p.push_expr_effect(kind, base.span.merge(close.span), value))
+        } else if is_effect_combinator(member) {
+            let ck = effect_combinator_kind(member)
+            return p.parse_combinator_effect(base, member, ck, ck != EffectKind.Map)
         } else if member == "all" {
             let lp = p.at(0)
             if lp.kind != TokenKind.LParen {
@@ -3925,23 +3963,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             return p.parse_timeout_effect_rest(base, first_effect)
         } else if member == "sleep" {
             let parsed = p.parse_single_expr_call("Effect.sleep")?
-            let effect = EffectExpr {
-                kind: EffectKind.Sleep
-                span: base.span.merge(parsed.1)
-                expr: parsed.0
-                start: 0
-                len: 0
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect: 0
-                second_kind: .None
-                second_idx: 0
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: 0
-                second_effect: 0
-            }
-            return .Ok(p.push_effect(effect))
+            return .Ok(p.push_expr_effect(EffectKind.Sleep, base.span.merge(parsed.1), parsed.0))
         } else if member == "retry" || member == "repeat" {
             let lp = p.at(0)
             if lp.kind != TokenKind.LParen {
@@ -4029,23 +4051,14 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             ))
         }
         let parsed = p.parse_args_list("Console.log")?
-        let effect = EffectExpr {
-            kind: EffectKind.ConsoleLog
-            span: base.span.merge(parsed.2.span)
-            expr: 0
-            start: parsed.0
-            len: parsed.1
-            name_idx: 0
-            tool_idx: std.u32.MAX
-            first_effect: 0
-            second_kind: .None
-            second_idx: 0
-            concurrency_expr: 0
-            has_concurrency: false
-            expr2: 0
-            second_effect: 0
-        }
-        return .Ok(p.push_effect(effect))
+        return .Ok(p.push_call_effect(
+            EffectKind.ConsoleLog,
+            base.span.merge(parsed.2.span),
+            parsed.0,
+            parsed.1,
+            0,
+            std.u32.MAX,
+        ))
     } else if base_name == "Clock" {
         if !p.imported_clock {
             return .Err(diag(
@@ -4144,43 +4157,11 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
         let api_span = base.span.merge(mtok.span)
         if member == "make" {
             let parsed = p.parse_single_expr_call("Ref.make")?
-            let effect = EffectExpr {
-                kind: EffectKind.RefMake
-                span: api_span.merge(parsed.1)
-                expr: parsed.0
-                start: 0
-                len: 0
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect: 0
-                second_kind: .None
-                second_idx: 0
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: 0
-                second_effect: 0
-            }
-            return .Ok(p.push_effect(effect))
+            return .Ok(p.push_expr_effect(EffectKind.RefMake, api_span.merge(parsed.1), parsed.0))
         }
         if member == "get" {
             let parsed = p.parse_single_expr_call("Ref.get")?
-            let effect = EffectExpr {
-                kind: EffectKind.RefGet
-                span: api_span.merge(parsed.1)
-                expr: parsed.0
-                start: 0
-                len: 0
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect: 0
-                second_kind: .None
-                second_idx: 0
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: 0
-                second_effect: 0
-            }
-            return .Ok(p.push_effect(effect))
+            return .Ok(p.push_expr_effect(EffectKind.RefGet, api_span.merge(parsed.1), parsed.0))
         }
         if member == "set" {
             let parsed = p.parse_two_expr_call("Ref.set")?
@@ -4330,23 +4311,11 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
         let api_span = base.span.merge(mtok.span)
         if member == "fork" {
             let parsed = p.parse_single_effect_call("Fiber.fork")?
-            let effect = EffectExpr {
-                kind: EffectKind.FiberFork
-                span: api_span.merge(parsed.1)
-                expr: 0
-                start: 0
-                len: 0
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect: parsed.0
-                second_kind: .None
-                second_idx: 0
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: 0
-                second_effect: 0
-            }
-            return .Ok(p.push_effect(effect))
+            return .Ok(p.push_first_effect(
+                EffectKind.FiberFork,
+                api_span.merge(parsed.1),
+                parsed.0,
+            ))
         }
         if member == "join" || member == "interrupt" {
             let parsed = p.parse_single_expr_call("Fiber.${member}")?
@@ -4355,23 +4324,7 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
             } else {
                 EffectKind.FiberInterrupt
             }
-            let effect = EffectExpr {
-                kind
-                span: api_span.merge(parsed.1)
-                expr: parsed.0
-                start: 0
-                len: 0
-                name_idx: 0
-                tool_idx: std.u32.MAX
-                first_effect: 0
-                second_kind: .None
-                second_idx: 0
-                concurrency_expr: 0
-                has_concurrency: false
-                expr2: 0
-                second_effect: 0
-            }
-            return .Ok(p.push_effect(effect))
+            return .Ok(p.push_expr_effect(kind, api_span.merge(parsed.1), parsed.0))
         }
         return .Err(diag(
             .UnsupportedApi,
@@ -4456,23 +4409,14 @@ priv fn parse_effect_inner(mut p: Parser, allow_tools: bool) -> Result<u32, Diag
     }
     p.advance()
     let args_len = p.list_items.len().to_u32() - args_start
-    let effect = EffectExpr {
-        kind: EffectKind.ToolCall
-        span: base.span.merge(close.span)
-        expr: 0
-        start: args_start
-        len: args_len
-        name_idx: base.text
-        tool_idx: tool_id
-        first_effect: 0
-        second_kind: .None
-        second_idx: 0
-        concurrency_expr: 0
-        has_concurrency: false
-        expr2: 0
-        second_effect: 0
-    }
-    .Ok(p.push_effect(effect))
+    .Ok(p.push_call_effect(
+        EffectKind.ToolCall,
+        base.span.merge(close.span),
+        args_start,
+        args_len,
+        base.text,
+        tool_id,
+    ))
 }
 
 priv fn Parser.parse_yield_star_effect(mut p: Parser) -> Result<(u32, Span), Diagnostic> {
