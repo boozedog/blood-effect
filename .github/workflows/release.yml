@@ -107,6 +107,9 @@ jobs:
       - name: Run differential fixture suite
         run: node js/diff-effect4.mjs --blood-only
 
+      - name: Run codemode eval suite
+        run: node js/eval-codemode.mjs --offline
+
       - name: Install pinned upstream Effect 4.2.2
         run: |
           mkdir -p "$RUNNER_TEMP/effect4-diff"
@@ -121,6 +124,9 @@ jobs:
 
       - name: Run differential fixture suite against opt 3 artifact
         run: BLOOD_EFFECT_WASM=target/blood_effect_opt3.wasm node js/diff-effect4.mjs --blood-only
+
+      - name: Run Wasm smoke test against opt 3 artifact
+        run: BLOOD_EFFECT_WASM=target/blood_effect_opt3.wasm node js/smoke.mjs
 
       - name: Stage release artifacts
         run: |

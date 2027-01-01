@@ -133,11 +133,32 @@ jobs:
           WANT_3: ${{ steps.inputs.outputs.want_3 }}
         run: |
           set -euo pipefail
+          trap 'rm -f target/blood_effect.wasm.tmp target/blood_effect_opt3.wasm.tmp' EXIT
           if [ "$WANT_Z" = "1" ]; then
             nix develop --command blood build --release --opt z --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect.wasm
+            nix develop --command wasm-opt \
+              --mvp-features \
+              --enable-simd \
+              --enable-bulk-memory \
+              --enable-sign-ext \
+              --enable-nontrapping-float-to-int \
+              --enable-mutable-globals \
+              -Oz target/blood_effect.wasm \
+              -o target/blood_effect.wasm.tmp
+            mv target/blood_effect.wasm.tmp target/blood_effect.wasm
           fi
           if [ "$WANT_3" = "1" ]; then
             nix develop --command blood build --release --opt 3 --target wasm32-unknown-unknown --emit cdylib -o target/blood_effect_opt3.wasm
+            nix develop --command wasm-opt \
+              --mvp-features \
+              --enable-simd \
+              --enable-bulk-memory \
+              --enable-sign-ext \
+              --enable-nontrapping-float-to-int \
+              --enable-mutable-globals \
+              -O3 target/blood_effect_opt3.wasm \
+              -o target/blood_effect_opt3.wasm.tmp
+            mv target/blood_effect_opt3.wasm.tmp target/blood_effect_opt3.wasm
           fi
       - name: Run long-run fuzz suite
         env:

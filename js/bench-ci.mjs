@@ -304,7 +304,7 @@ function loadBaseline() {
   }
 }
 
-function timingResult(key, label, measured, baselineMetrics) {
+function timingResult(key, label, measured, baselineMetrics, timingComparable) {
   const base = baselineMetrics?.[key];
   const hasBase =
     base !== null && typeof base === "object" &&
@@ -313,7 +313,7 @@ function timingResult(key, label, measured, baselineMetrics) {
   const baselineP95 =
     hasBase && typeof base.p95 === "number" && Number.isFinite(base.p95) ? base.p95 : null;
   const deltaPct =
-    hasBase && baselineMedian > 0
+    timingComparable && hasBase && baselineMedian > 0
       ? ((measured.median - baselineMedian) / baselineMedian) * 100
       : null;
   return { kind: "timing", key, label, ...measured, baselineMedian, baselineP95, deltaPct };
@@ -343,8 +343,9 @@ function buildMarkdown(context) {
     results,
     memoryResults,
     baselineDoc,
+    referencePlatform,
+    timingComparable,
   } = context;
-  const referencePlatform = baselineDoc?.benchmarks?.reference_platform ?? null;
   const lines = [];
   lines.push(`### Blood-only Wasm benchmarks (\`${platformKey}\`${quick ? ", quick" : ""})`);
   lines.push("");
@@ -358,7 +359,11 @@ function buildMarkdown(context) {
   lines.push("|---|---:|---:|---:|---:|");
   for (const result of results) {
     const baseCell = result.baselineMedian === null ? "—" : formatMs(result.baselineMedian);
-    const deltaCell = result.deltaPct === null ? "—" : formatPct(result.deltaPct);
+    const deltaCell = !timingComparable
+      ? "n/a"
+      : result.deltaPct === null
+        ? "—"
+        : formatPct(result.deltaPct);
     lines.push(
       `| ${result.label} | ${formatMs(result.median)} | ${formatMs(result.p95)} | ${baseCell} | ${deltaCell} |`,
     );
@@ -376,6 +381,10 @@ function buildMarkdown(context) {
   lines.push("");
   if (baselineDoc === null) {
     lines.push("Baseline metrics unavailable (docs/bench-baseline.json missing or unreadable); measurements shown only.");
+  } else if (referencePlatform && !timingComparable) {
+    lines.push(
+      `Timing deltas are omitted (n/a): this platform (${platformKey}) differs from the baseline reference platform (${referencePlatform}); cross-platform timing comparisons are misleading. Memory-growth deltas remain platform-independent.`,
+    );
   } else if (referencePlatform) {
     const build = baselineDoc.benchmarks?.reference_build ?? "reference build";
     lines.push(
@@ -396,7 +405,8 @@ function buildJsonReport(context) {
     plan,
     results,
     memoryResults,
-    baselineDoc,
+    referencePlatform,
+    timingComparable,
   } = context;
   return {
     platform: platformKey,
@@ -405,7 +415,11 @@ function buildJsonReport(context) {
     wasm_bytes: wasmBytes,
     quick,
     plan,
-    baseline_reference_platform: baselineDoc?.benchmarks?.reference_platform ?? null,
+    baseline_reference_platform: referencePlatform,
+    timing_deltas_comparable: timingComparable,
+    timing_note: timingComparable
+      ? null
+      : `timing deltas omitted: platform ${platformKey} differs from baseline reference platform ${referencePlatform ?? "unknown"}`,
     results: results.map((result) => ({
       key: result.key,
       label: result.label,
@@ -450,6 +464,8 @@ async function main() {
   }
 
   const platformKey = `${os.platform()}-${os.arch()}`;
+  const referencePlatform = baselineDoc?.benchmarks?.reference_platform ?? null;
+  const timingComparable = referencePlatform !== null && platformKey === referencePlatform;
   const wasmLabel = displayPath(wasmPath);
   const compiledEffect = await compileBloodEffect(bloodBytes);
   const warm = await compiledEffect.instantiate();
@@ -462,7 +478,7 @@ async function main() {
     () => bloodColdRun(bloodBytes, succeed42Source),
     42,
   );
-  results.push(timingResult("cold_start_ms", coldLabel, cold, baselineMetrics));
+  results.push(timingResult("cold_start_ms", coldLabel, cold, baselineMetrics, timingComparable));
 
   const coldInstanceLabel = "Cold-instance startup + compile + run Effect.succeed(42) (cached Module)";
   const coldInstance = await measureTiming(
@@ -471,7 +487,7 @@ async function main() {
     () => bloodColdInstanceRun(compiledEffect, succeed42Source),
     42,
   );
-  results.push(timingResult("cold_instance_ms", coldInstanceLabel, coldInstance, baselineMetrics));
+  results.push(timingResult("cold_instance_ms", coldInstanceLabel, coldInstance, baselineMetrics, timingComparable));
 
   const codemodeLabel = "Pure codemode snippet (200 items, filter/map/slice)";
   const codemode = await measureTiming(
@@ -480,7 +496,7 @@ async function main() {
     () => bloodWarmRun(warm, snippetBloodSource),
     snippetExpect,
   );
-  results.push(timingResult("codemode_snippet_ms", codemodeLabel, codemode, baselineMetrics));
+  results.push(timingResult("codemode_snippet_ms", codemodeLabel, codemode, baselineMetrics, timingComparable));
 
   const fanoutLabel = "Concurrent host tool fanout (16 items, concurrency 4, 1ms async mock)";
   const fanout = await measureTiming(
@@ -489,7 +505,7 @@ async function main() {
     () => bloodWarmRun(warm, fanoutBloodSource, fanoutHandlerOptions),
     136,
   );
-  results.push(timingResult("host_tool_fanout_ms", fanoutLabel, fanout, baselineMetrics));
+  results.push(timingResult("host_tool_fanout_ms", fanoutLabel, fanout, baselineMetrics, timingComparable));
 
   for (const n of [20, 50]) {
     const label = `Fiber spawn/join + Ref.update (${n} fibers)`;
@@ -500,7 +516,7 @@ async function main() {
       () => bloodWarmRun(warm, fibersBloodSource(n)),
       n,
     );
-    results.push(timingResult(`fibers_${n}_ms`, label, measured, baselineMetrics));
+    results.push(timingResult(`fibers_${n}_ms`, label, measured, baselineMetrics, timingComparable));
   }
 
   const retryLabel = "Schedule.recurs(3) + Effect.retry";
@@ -510,7 +526,7 @@ async function main() {
     () => bloodWarmRun(warm, retryBloodSource),
     [4, 4],
   );
-  results.push(timingResult("schedule_retry_ms", retryLabel, retry, baselineMetrics));
+  results.push(timingResult("schedule_retry_ms", retryLabel, retry, baselineMetrics, timingComparable));
 
   const schemaLabel = "Schema.Struct JSON decode";
   const schema = await measureTiming(
@@ -519,7 +535,7 @@ async function main() {
     () => bloodWarmRun(warm, schemaBloodSource),
     schemaExpect,
   );
-  results.push(timingResult("schema_decode_ms", schemaLabel, schema, baselineMetrics));
+  results.push(timingResult("schema_decode_ms", schemaLabel, schema, baselineMetrics, timingComparable));
 
   const memoryResults = [];
   for (const n of [20, 50]) {
@@ -536,6 +552,8 @@ async function main() {
     results,
     memoryResults,
     baselineDoc,
+    referencePlatform,
+    timingComparable,
   };
   if (options.json) {
     console.log(JSON.stringify(buildJsonReport(context), null, 2));
