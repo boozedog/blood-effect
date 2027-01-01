@@ -1575,11 +1575,10 @@ export default Effect.gen(function* () {
                 }
                 _ => assert false
             }
-            // Caller builds env before ArrMap, then ArrMap allocates its result
-            // array after it: env is never top-of-arena, so both allocations
-            // grow linearly (1 env span/2 elems + 1 result span/3 elems).
-            assert vm.arrays.spans.len() - small_spans == 2u64 * repeat_iter_delta()
-            assert vm.arrays.elems.len() - small_elems == 5u64 * repeat_iter_delta()
+            // The dead capture env (2 elems) is compacted away; only the
+            // returned result array remains per iteration (1 span / 3 elems).
+            assert vm.arrays.spans.len() - small_spans == repeat_iter_delta()
+            assert vm.arrays.elems.len() - small_elems == 3u64 * repeat_iter_delta()
             assert vm.memory_bytes > small_mem
         }
         .Err(_) => assert false
@@ -1638,14 +1637,319 @@ export default Effect.gen(function* () {
                 }
                 _ => assert false
             }
-            // Filter allocates its result array via array_new after the env, so
-            // the env is never top-of-arena either; each iteration retains one
-            // env span/2 elems plus one result span/3 appended elems.
-            assert vm.arrays.spans.len() - small_spans == 2u64 * repeat_iter_delta()
-            assert vm.arrays.elems.len() - small_elems == 5u64 * repeat_iter_delta()
+            // The dead capture env (2 elems) is compacted away; only the
+            // returned result array remains per iteration (1 span / 3 elems).
+            assert vm.arrays.spans.len() - small_spans == repeat_iter_delta()
+            assert vm.arrays.elems.len() - small_elems == 3u64 * repeat_iter_delta()
             assert vm.memory_bytes > small_mem
         }
         .Err(_) => assert false
+    }
+}
+
+test "capturing Array.map empty input repeat reclaims env without elems growth" {
+    let small_src = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const arr = []
+    const a = 1
+    const b = 2
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return arr.map((x) => x + a + b)
+    }), Schedule.recurs(5))
+    return last.length
+})"#
+    let large_src = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const arr = []
+    const a = 1
+    const b = 2
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return arr.map((x) => x + a + b)
+    }), Schedule.recurs(2000))
+    return last.length
+})"#
+    let small_spans: u64 = 0
+    let small_elems: u64 = 0
+    match compile_m1_source(small_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value: n }, .. } => assert n == 0
+                _ => assert false
+            }
+            small_spans = vm.arrays.spans.len()
+            small_elems = vm.arrays.elems.len()
+        }
+        .Err(_) => assert false
+    }
+    match compile_m1_source(large_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value: n }, .. } => assert n == 0
+                _ => assert false
+            }
+            // Empty results add no elements at all; the 2-element env is
+            // compacted away, leaving only one zero-length result span per
+            // iteration.
+            assert vm.arrays.elems.len() == small_elems
+            assert vm.arrays.elems.len() == 0
+            assert vm.arrays.spans.len() - small_spans == repeat_iter_delta()
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "capturing Array.filter repeat reclaims env for none some and empty results" {
+    let none_small = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    const a = 1
+    const b = 2
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return arr.filter((x) => x > a + b)
+    }), Schedule.recurs(5))
+    return last.length
+})"#
+    let none_large = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    const a = 1
+    const b = 2
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        return arr.filter((x) => x > a + b)
+    }), Schedule.recurs(2000))
+    return last.length
+})"#
+    let small_spans: u64 = 0
+    let small_elems: u64 = 0
+    match compile_m1_source(none_small, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value: n }, .. } => assert n == 0
+                _ => assert false
+            }
+            small_spans = vm.arrays.spans.len()
+            small_elems = vm.arrays.elems.len()
+            assert small_elems == 3
+        }
+        .Err(_) => assert false
+    }
+    match compile_m1_source(none_large, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value: n }, .. } => assert n == 0
+                _ => assert false
+            }
+            // Keeping zero elements leaves only the source array's 3 elems;
+            // each iteration adds just its zero-length result span.
+            assert vm.arrays.elems.len() == small_elems
+            assert vm.arrays.spans.len() - small_spans == repeat_iter_delta()
+        }
+        .Err(_) => assert false
+    }
+    let some_src = r#"import { Effect } from "effect"
+export default Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    const a = 1
+    return arr.filter((x) => x > a)
+})"#
+    match compile_m1_source(some_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    assert idx == 1
+                    assert arr_int(vm, idx, 0) == .Some(2)
+                    assert arr_int(vm, idx, 1) == .Some(3)
+                }
+                _ => assert false
+            }
+            assert vm.arrays.spans.len() == 2
+            assert vm.arrays.elems.len() == 5
+        }
+        .Err(_) => assert false
+    }
+    let empty_src = r#"import { Effect } from "effect"
+export default Effect.gen(function* () {
+    const arr = []
+    const a = 1
+    return arr.filter((x) => x > a)
+})"#
+    match compile_m1_source(empty_src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    assert idx == 1
+                    assert vm.array_len(idx) == .Some(0)
+                }
+                _ => assert false
+            }
+            assert vm.arrays.spans.len() == 2
+            assert vm.arrays.elems.len() == 0
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "capturing Array.map overlapping compaction preserves all elements" {
+    let src = r#"import { Effect } from "effect"
+export default Effect.gen(function* () {
+    const arr = "#
+    src.push(int_list_literal(20))
+    src.push(r#"
+    const a = 1
+    return arr.map((x) => x + a)
+})"#)
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Array { idx }, .. } => {
+                    assert idx == 1
+                    let i: u64 = 0
+                    while i < 20u64 {
+                        assert arr_int(vm, idx, i) == .Some((i + 2u64).to_i64())
+                        i += 1
+                    }
+                }
+                _ => assert false
+            }
+            // Source array (20 elems) plus the compacted 20-elem result that
+            // replaced the 1-elem env span.
+            assert vm.arrays.spans.len() == 2
+            assert vm.arrays.elems.len() == 40
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "capturing Array.map in a for-of loop reclaims env each iteration" {
+    let src = r#"import { Effect } from "effect"
+export default Effect.gen(function* () {
+    const arr = [1, 2, 3]
+    const a = 1
+    let sum = 0
+    for (const x of "#
+    src.push(int_list_literal(4))
+    src.push(r#") {
+        const mapped = arr.map((y) => y + a + x)
+        sum = sum + mapped[0] + mapped[2]
+    }
+    return sum
+})"#)
+    match compile_m1_source(src, [], []) {
+        .Ok(p) => {
+            let vm = Vm.new(p)
+            match vm.step(Limits.default_limits()) {
+                .Done { value: .Int { value: n }, .. } => assert n == 44
+                _ => assert false
+            }
+            // Iterable array + source array + one result array per loop
+            // iteration (4); the capture env is compacted away each time.
+            assert vm.arrays.spans.len() == 6
+            assert vm.arrays.elems.len() == 4u64 + 3u64 + 4u64 * 3u64
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "nested capturing map filter find and Ref.update stay sound" {
+    let src = r#"import { Effect, Ref, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const r = yield* Ref.make(0)
+    const a = 1
+    const b = 2
+    const arr = [1, 2, 3]
+    const last = yield* Effect.repeat(Effect.gen(function* () {
+        const prev = yield* Ref.update(r, (v) => v + a + b)
+        return arr.map((x) => {
+            const filtered = arr.filter((y) => y <= x + a)
+            const inner = filtered.map((y) => y + x + b)
+            const found = inner.find((z) => z > x + b)
+            return inner.length + found + prev
+        })
+    }), Schedule.recurs(20))
+    const total = yield* Ref.get(r)
+    return [last[0], last[1], last[2], total]
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(69)
+            assert arr_int(vm, idx, 1) == .Some(71)
+            assert arr_int(vm, idx, 2) == .Some(72)
+            assert arr_int(vm, idx, 3) == .Some(63)
+            assert vm.frames.len() == 1
+            assert vm.handlers.is_empty()
+            assert vm.array_ops.is_empty()
+        }
+        _ => assert false
+    }
+}
+
+test "capturing map and filter callback failure unwinds and reclaims env and result" {
+    let map_src = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const a = 1
+    const arr = [1, 2, 3]
+    const out = yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Effect.catchAll(Effect.gen(function* () {
+            return arr.map((x) => {
+                if (x === 2) {
+                    return x.foo
+                }
+                return x + a
+            })
+        }), (e) => Effect.succeed(-1))
+    }), Schedule.recurs(50))
+    return [out, arr[0], arr[2], arr.length]
+})"#
+    match run_m1_source(map_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(-1)
+            assert arr_int(vm, idx, 1) == .Some(1)
+            assert arr_int(vm, idx, 2) == .Some(3)
+            assert arr_int(vm, idx, 3) == .Some(3)
+            assert vm.frames.len() == 1
+            assert vm.handlers.is_empty()
+            assert vm.array_ops.is_empty()
+            assert vm.arrays.spans.len() == 2
+            assert vm.arrays.elems.len() == 7
+        }
+        _ => assert false
+    }
+    let filter_src = r#"import { Effect, Schedule } from "effect"
+export default Effect.gen(function* () {
+    const a = 1
+    const arr = [1, 2, 3]
+    const out = yield* Effect.repeat(Effect.gen(function* () {
+        return yield* Effect.catchAll(Effect.gen(function* () {
+            return arr.filter((x) => {
+                if (x === 2) {
+                    return x.foo
+                }
+                return x > a
+            })
+        }), (e) => Effect.succeed(-1))
+    }), Schedule.recurs(50))
+    return [out, arr[0], arr[2], arr.length]
+})"#
+    match run_m1_source(filter_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(-1)
+            assert arr_int(vm, idx, 1) == .Some(1)
+            assert arr_int(vm, idx, 2) == .Some(3)
+            assert arr_int(vm, idx, 3) == .Some(3)
+            assert vm.frames.len() == 1
+            assert vm.handlers.is_empty()
+            assert vm.array_ops.is_empty()
+            assert vm.arrays.spans.len() == 2
+            assert vm.arrays.elems.len() == 7
+        }
+        _ => assert false
     }
 }
 
@@ -1975,6 +2279,159 @@ test "crafted nested Array.find sharing one env does not reclaim reused user arr
     assert vm.arrays.spans.len() == 2
     assert vm.arrays.elems.len() == 2
     assert arr_int(vm, 1, 0) == .Some(10)
+}
+
+test "crafted Array.map aliased caller env does not compact or dangle" {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 10 })
+    pool.push(Value.Int { value: 20 })
+    pool.push(Value.Int { value: 1 })
+    pool.push(Value.Int { value: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .ArrNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrMap, a: 4, b: 3, c: 1, imm: 1 })
+    code.push(Inst { op: .LdConst, a: 6, b: 0, c: 0, imm: 3 })
+    code.push(Inst { op: .ArrGet, a: 5, b: 1, c: 6, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .Add, a: 4, b: 0, c: 3, imm: 0 })
+    code.push(Inst { op: .Ret, a: 4, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 7, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 13, reg_count: 5, param_count: 3, max_handler_depth: 0 })
+    let prog = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(prog)
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Array { idx }, .. } => {
+            assert idx == 2
+            assert arr_int(vm, idx, 0) == .Some(11)
+            assert arr_int(vm, idx, 1) == .Some(21)
+        }
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 3
+    assert vm.arrays.elems.len() == 5
+    assert arr_int(vm, 1, 0) == .Some(1)
+}
+
+test "crafted Array.map non-adjacent result skips compaction" {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 10 })
+    pool.push(Value.Int { value: 20 })
+    pool.push(Value.Int { value: 1 })
+    pool.push(Value.Int { value: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .ArrNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 2, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 2, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrMap, a: 4, b: 3, c: 1, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .Add, a: 4, b: 0, c: 3, imm: 0 })
+    code.push(Inst { op: .Ret, a: 4, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 5, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 13, reg_count: 5, param_count: 3, max_handler_depth: 0 })
+    let prog = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(prog)
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Array { idx }, .. } => {
+            // Result span is not env_idx + 1 because of the intervening extra
+            // array; compaction is skipped and the original handle is valid.
+            assert idx == 3
+            assert arr_int(vm, idx, 0) == .Some(11)
+            assert arr_int(vm, idx, 1) == .Some(21)
+        }
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 4
+    assert vm.arrays.elems.len() == 6
+    assert arr_int(vm, 1, 0) == .Some(1)
+    assert arr_int(vm, 2, 0) == .Some(1)
+}
+
+test "crafted Array.map callback allocation above result skips compaction" {
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 10 })
+    pool.push(Value.Int { value: 20 })
+    pool.push(Value.Int { value: 1 })
+    pool.push(Value.Int { value: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrNew, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 1 })
+    code.push(Inst { op: .ArrPush, a: 3, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .ArrNew, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrMap, a: 4, b: 3, c: 1, imm: 1 })
+    code.push(Inst { op: .Succeed, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 3 })
+    code.push(Inst { op: .ArrNew, a: 4, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .ArrPush, a: 4, b: 3, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 3, b: 0, c: 0, imm: 2 })
+    code.push(Inst { op: .Add, a: 5, b: 0, c: 3, imm: 0 })
+    code.push(Inst { op: .Ret, a: 5, b: 0, c: 0, imm: 0 })
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 5, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 11, reg_count: 6, param_count: 3, max_handler_depth: 0 })
+    let prog = Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code
+    }
+    let vm = Vm.new(prog)
+    match vm.step(Limits.default_limits()) {
+        .Done { value: .Array { idx }, .. } => {
+            assert idx == 2
+            assert arr_int(vm, idx, 0) == .Some(11)
+            assert arr_int(vm, idx, 1) == .Some(21)
+        }
+        _ => assert false
+    }
+    assert vm.arrays.spans.len() == 5
+    assert vm.arrays.elems.len() == 7
+    assert arr_int(vm, 1, 0) == .Some(1)
+    assert arr_int(vm, 2, 0) == .Some(11)
+    assert arr_int(vm, 2, 1) == .Some(21)
 }
 
 priv fn env_reuse_flag_probe(site_op: Op, cb_escapes: bool) -> u8 {
@@ -8786,7 +9243,10 @@ export default Effect.gen(function* () {
             assert tight_vm.frames.len() == 1
             assert tight_vm.handlers.is_empty()
             assert tight_vm.array_ops.is_empty()
-            assert tight_vm.arrays.spans.len() == 3
+            // The abandoned filter result and its capture env are reclaimed;
+            // only the source array literal remains.
+            assert tight_vm.arrays.spans.len() == 1
+            assert tight_vm.arrays.elems.len() == 4
         }
         .Err(_) => assert false
     }
