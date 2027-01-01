@@ -640,3 +640,129 @@ test "verify_program fuzz tolerates combined random mutations without trapping" 
         i += 1
     }
 }
+
+test "verify_program verifies many functions and rejects bad entry PCs" {
+    // 2,000 functions x 8 instructions = 16,000 instructions. The verifier's
+    // function-boundary and duplicate-entry work must scale with code and
+    // function count rather than function count squared.
+    let fn_count: u64 = 2000
+    let funcs: Vec<FuncMeta> = Vec.with_capacity(fn_count)
+    let code: Vec<Inst> = Vec.with_capacity(fn_count * 8u64)
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 7 })
+    let i: u64 = 0
+    while i < fn_count {
+        funcs.push(FuncMeta {
+            entry_pc: (i * 8u64).to_u32()
+            reg_count: 4
+            param_count: 0
+            max_handler_depth: 0
+        })
+        code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+        code.push(Inst { op: .Move, a: 1, b: 0, c: 0, imm: 0 })
+        code.push(Inst { op: .Add, a: 2, b: 0, c: 1, imm: 0 })
+        code.push(Inst { op: .Neg, a: 2, b: 2, c: 0, imm: 0 })
+        code.push(Inst { op: .Move, a: 3, b: 2, c: 0, imm: 0 })
+        code.push(Inst { op: .Not, a: 3, b: 3, c: 0, imm: 0 })
+        code.push(Inst { op: .Move, a: 1, b: 3, c: 0, imm: 0 })
+        code.push(Inst { op: .Succeed, a: 1, b: 0, c: 0, imm: 0 })
+        i += 1
+    }
+    let p_many = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: code.clone()
+    }
+    match verify_program(p_many) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let dup_funcs = funcs.clone()
+    let dup_view = std.Vec.view_of_mut(mut dup_funcs)
+    dup_view[fn_count - 1].entry_pc = 0u32
+    assert_invalid_program(Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: dup_funcs
+        code: code.clone()
+    })
+
+    let oob_funcs = funcs
+    let oob_view = std.Vec.view_of_mut(mut oob_funcs)
+    oob_view[fn_count - 1].entry_pc = (fn_count * 8u64).to_u32()
+    assert_invalid_program(Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: oob_funcs
+        code: code
+    })
+}
+
+test "verify_program finds true next entry for unsorted functions" {
+    // Unsorted entries [4, 0, 2]; each body must end at the true next entry
+    // PC greater than its start, independent of metadata order.
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 4, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    funcs.push(FuncMeta { entry_pc: 2, reg_count: 1, param_count: 0, max_handler_depth: 0 })
+    let pool: Vec<Value> = Vec.new()
+    pool.push(Value.Int { value: 7 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .Move, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Move, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .LdConst, a: 0, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Move, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Ret, a: 1, b: 0, c: 0, imm: 0 })
+    let p_ok = Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: code.clone()
+    }
+    match verify_program(p_ok) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let dup_funcs = funcs.clone()
+    let dup_view = std.Vec.view_of_mut(mut dup_funcs)
+    dup_view[2].entry_pc = 4u32
+    assert_invalid_program(Program {
+        const_pool: pool.clone()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: dup_funcs
+        code: code.clone()
+    })
+
+    let oob_funcs = funcs
+    let oob_view = std.Vec.view_of_mut(mut oob_funcs)
+    oob_view[0].entry_pc = 7u32
+    assert_invalid_program(Program {
+        const_pool: pool
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: oob_funcs
+        code: code
+    })
+}

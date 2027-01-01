@@ -159,25 +159,45 @@ priv fn target_in_function(target: u32, start: u64, end: u64) -> bool {
 
 priv fn set_handler_depth(
     mut depths: Vec<i32>,
+    start: u64,
     pc: u64,
     depth: i32,
 ) -> Result<bool, Diagnostic> {
-    if pc >= depths.len() {
+    if pc < start {
         return .Err(invalid_program("handler depth target out of bounds"))
     }
-    let current = match depths.get_cloned(pc) {
+    let idx = pc - start
+    if idx >= depths.len() {
+        return .Err(invalid_program("handler depth target out of bounds"))
+    }
+    let current = match depths.get_cloned(idx) {
         .Some(v) => v
         .None => -1
     }
     if current == -1 {
         let view = std.Vec.view_of_mut(mut depths)
-        view[pc] = depth
+        view[idx] = depth
         .Ok(true)
     } else if current == depth {
         .Ok(false)
     } else {
         .Err(invalid_program("inconsistent handler depth at control-flow join"))
     }
+}
+
+/// Returns the smallest function entry PC strictly greater than `start`, or
+/// `code_len` when none exists. `entry_state` marks entry PCs with `1u8`;
+/// unsorted `functions` metadata is handled because the scan ignores order.
+priv fn next_entry_pc(entry_state: Vec<u8>, start: u64, code_len: u64) -> u64 {
+    let q = start + 1u64
+    let view = std.Vec.view_of(entry_state)
+    while q < code_len {
+        if view[q] != 0u8 {
+            return q
+        }
+        q += 1u64
+    }
+    code_len
 }
 
 /// Verifies structure, table indices, register indices, and jump targets for
@@ -190,6 +210,13 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
         return .Err(invalid_program("program has no instructions"))
     }
     let code_len = p.code.len()
+    let entry_state: Vec<u8> = Vec.with_capacity(code_len)
+    let zi: u64 = 0
+    while zi < code_len {
+        entry_state.push(0u8)
+        zi += 1
+    }
+    let min_entry = code_len
     let fi: u64 = 0
     while fi < p.functions.len() {
         let f = match p.functions.get_cloned(fi) {
@@ -202,26 +229,20 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
         if f.param_count > f.reg_count {
             return .Err(invalid_program("function parameters exceed register count"))
         }
-        let prev: u64 = 0
-        while prev < fi {
-            match p.functions.get_cloned(prev) {
-                .Some(other) => {
-                    if other.entry_pc == f.entry_pc {
-                        return .Err(invalid_program("duplicate function entry PC"))
-                    }
-                }
-                .None => {}
-            }
-            prev += 1
-        }
-        fi += 1
-    }
-    let min_entry = code_len
-    for f in p.functions {
         let ep = f.entry_pc.to_u64()
+        let seen = match entry_state.get_cloned(ep) {
+            .Some(v) => v
+            .None => 0u8
+        }
+        if seen != 0u8 {
+            return .Err(invalid_program("duplicate function entry PC"))
+        }
+        let view = std.Vec.view_of_mut(mut entry_state)
+        view[ep] = 1u8
         if ep < min_entry {
             min_entry = ep
         }
+        fi += 1
     }
     if min_entry != 0 {
         return .Err(invalid_program("code before first function entry PC"))
@@ -263,20 +284,7 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
             .None => return .Err(invalid_program("function metadata is out of bounds"))
         }
         let start = f.entry_pc.to_u64()
-        let mut_end = code_len
-        let qu: u64 = 0
-        while qu < p.functions.len() {
-            match p.functions.get_cloned(qu) {
-                .Some(other) => {
-                    let ep = other.entry_pc.to_u64()
-                    if ep > start && ep < mut_end {
-                        mut_end = ep
-                    }
-                }
-                .None => {}
-            }
-            qu += 1
-        }
+        let mut_end = next_entry_pc(entry_state, start, code_len)
         if mut_end <= start {
             return .Err(invalid_program("function body is empty"))
         }
@@ -556,20 +564,21 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
             .Jmp | .Ret | .Succeed | .Fail | .Halt => {}
             _ => return .Err(invalid_program("function body can fall off its end"))
         }
-        let depths: Vec<i32> = Vec.with_capacity(code_len)
+        let depth_count = mut_end - start
+        let depths: Vec<i32> = Vec.with_capacity(depth_count)
         let di: u64 = 0
-        while di < code_len {
+        while di < depth_count {
             depths.push(-1)
             di += 1
         }
-        let start_set = set_handler_depth(mut depths, start, 0)?
+        let start_set = set_handler_depth(mut depths, start, start, 0)?
         let _ = start_set
         let changed = true
         while changed {
             changed = false
             let hpc = start
             while hpc < mut_end {
-                let depth = match depths.get_cloned(hpc) {
+                let depth = match depths.get_cloned(hpc - start) {
                     .Some(v) => v
                     .None => -1
                 }
@@ -590,13 +599,13 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                             }
                             let target = inst.imm.to_u64()
                             if target < mut_end && target >= start {
-                                match set_handler_depth(mut depths, target, depth) {
+                                match set_handler_depth(mut depths, start, target, depth) {
                                     .Ok(c) => if c { changed = true }
                                     .Err(d) => return .Err(d)
                                 }
                             }
                             if hpc + 1 < mut_end {
-                                match set_handler_depth(mut depths, hpc + 1, next_depth) {
+                                match set_handler_depth(mut depths, start, hpc + 1, next_depth) {
                                     .Ok(c) => if c { changed = true }
                                     .Err(d) => return .Err(d)
                                 }
@@ -608,7 +617,7 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                                 return .Err(invalid_program("POP_HANDLER underflows handler stack"))
                             }
                             if hpc + 1 < mut_end {
-                                match set_handler_depth(mut depths, hpc + 1, depth - 1) {
+                                match set_handler_depth(mut depths, start, hpc + 1, depth - 1) {
                                     .Ok(c) => if c { changed = true }
                                     .Err(d) => return .Err(d)
                                 }
@@ -617,7 +626,7 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                         }
                         .Jmp => {
                             let target = inst.imm.to_u64()
-                            match set_handler_depth(mut depths, target, depth) {
+                            match set_handler_depth(mut depths, start, target, depth) {
                                 .Ok(c) => if c { changed = true }
                                 .Err(d) => return .Err(d)
                             }
@@ -625,12 +634,12 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                         }
                         .JmpIfFalse | .JmpIfTrue => {
                             let target = inst.imm.to_u64()
-                            match set_handler_depth(mut depths, target, depth) {
+                            match set_handler_depth(mut depths, start, target, depth) {
                                 .Ok(c) => if c { changed = true }
                                 .Err(d) => return .Err(d)
                             }
                             if hpc + 1 < mut_end {
-                                match set_handler_depth(mut depths, hpc + 1, depth) {
+                                match set_handler_depth(mut depths, start, hpc + 1, depth) {
                                     .Ok(c) => if c { changed = true }
                                     .Err(d) => return .Err(d)
                                 }
@@ -647,7 +656,7 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                     }
                     let _ = mut_done
                     if !mut_done && hpc + 1 < mut_end {
-                        match set_handler_depth(mut depths, hpc + 1, depth) {
+                        match set_handler_depth(mut depths, start, hpc + 1, depth) {
                             .Ok(c) => if c { changed = true }
                             .Err(d) => return .Err(d)
                         }
