@@ -66,6 +66,8 @@ pub enum Op {
     ObjGet
     ObjSet
     ObjHas
+    ObjKeys
+    ObjEntries
     StrLen
     StrIncludes
     StrTrim
@@ -387,6 +389,11 @@ pub fn verify_program(p: Program) -> Result<(), Diagnostic> {
                 .StrLen | .StrTrim => {
                     if !a_ok || !b_ok {
                         return .Err(invalid_program("length/trim instruction operand out of bounds"))
+                    }
+                }
+                .ObjKeys | .ObjEntries => {
+                    if !a_ok || !b_ok {
+                        return .Err(invalid_program("object enumeration instruction operand out of bounds"))
                     }
                 }
                 .ArrGet | .ObjGet | .ObjHas | .StrIncludes | .StrSplit => {
@@ -1140,6 +1147,60 @@ test "verify_program rejects SchemaDecode with non-string descriptor constant" {
         code: bad_regs
     }
     match verify_program(p2) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+}
+
+test "verify_program validates object enumeration operand bounds" {
+    let funcs: Vec<FuncMeta> = Vec.new()
+    funcs.push(FuncMeta { entry_pc: 0, reg_count: 2, param_count: 0, max_handler_depth: 0 })
+    let code: Vec<Inst> = Vec.new()
+    code.push(Inst { op: .ObjKeys, a: 0, b: 1, c: 0, imm: 0 })
+    code.push(Inst { op: .ObjEntries, a: 1, b: 0, c: 0, imm: 0 })
+    code.push(Inst { op: .Succeed, a: 1, b: 0, c: 0, imm: 0 })
+    let p = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code
+    }
+    match verify_program(p) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let bad_keys: Vec<Inst> = Vec.new()
+    bad_keys.push(Inst { op: .ObjKeys, a: 0, b: 2, c: 0, imm: 0 })
+    bad_keys.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let p2 = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs.clone()
+        code: bad_keys
+    }
+    match verify_program(p2) {
+        .Err(d) => assert d.code == DiagCode.InvalidProgram
+        .Ok(_) => assert false
+    }
+    let bad_entries: Vec<Inst> = Vec.new()
+    bad_entries.push(Inst { op: .ObjEntries, a: 2, b: 0, c: 0, imm: 0 })
+    bad_entries.push(Inst { op: .Succeed, a: 0, b: 0, c: 0, imm: 0 })
+    let p3 = Program {
+        const_pool: Vec.new()
+        strings: Vec.new()
+        string_spans: Vec.new()
+        services: Vec.new()
+        tools: Vec.new()
+        functions: funcs
+        code: bad_entries
+    }
+    match verify_program(p3) {
         .Err(d) => assert d.code == DiagCode.InvalidProgram
         .Ok(_) => assert false
     }

@@ -3119,6 +3119,55 @@ Effect.gen(function* () {
         .Some(d) => assert d.message == "unsupported method: push"
         .None => assert false
     }
+    let reduce_err = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const a = [1, 2]
+    return a.reduce((x, y) => x + y, 0)
+})"#
+    match compile_error(reduce_err) {
+        .Some(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported method: reduce"
+            assert d.hint.contains("for..of")
+        }
+        .None => assert false
+    }
+    let starts_with_err = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const s = "abc"
+    return s.startsWith("a")
+})"#
+    match compile_error(starts_with_err) {
+        .Some(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported method: startsWith"
+            assert d.hint.contains("includes")
+            assert d.hint.contains("split")
+        }
+        .None => assert false
+    }
+    let object_values_err = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { a: 1 }
+    return Object.values(o)
+})"#
+    match compile_error(object_values_err) {
+        .Some(d) => {
+            assert d.code == DiagCode.UnsupportedApi
+            assert d.message == "unsupported: Object"
+            assert d.hint.contains("object literals")
+        }
+        .None => assert false
+    }
+    let object_assign_err = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { a: 1 }
+    return Object.assign(o, { b: 2 })
+})"#
+    match compile_error(object_assign_err) {
+        .Some(d) => assert d.message == "unsupported: Object"
+        .None => assert false
+    }
     let proto_key = r#"import { Effect } from "effect"
 Effect.gen(function* () {
     return { __proto__: 1 }
@@ -3870,6 +3919,346 @@ Effect.gen(function* () {
         }
         _ => assert false
     }
+
+    let dynamic = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { alpha: 1, beta: 2 }
+    const k = "alpha"
+    const missing = "nope"
+    return [o[k], o[missing] === undefined, o[missing] === null, o["beta"]]
+})"#
+    match run_m1_source(dynamic, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Array { idx }, .. } } => {
+            assert arr_int(vm, idx, 0) == .Some(1)
+            match vm.array_get(idx, 1) {
+                .Some(.Bool { value }) => assert value
+                _ => assert false
+            }
+            match vm.array_get(idx, 2) {
+                .Some(.Bool { value }) => assert !value
+                _ => assert false
+            }
+            assert arr_int(vm, idx, 3) == .Some(2)
+        }
+        _ => assert false
+    }
+}
+
+test "M2 Object.keys and Object.entries preserve insertion order" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { beta: 2, alpha: 1, beta: 3 }
+    const keys = Object.keys(o)
+    const entries = Object.entries(o)
+    let total = 0
+    for (const entry of entries) {
+        total = total + entry[1]
+    }
+    return { keys, entries, len: keys.length, total }
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Object { idx }, .. } } => {
+            match obj_field(vm, idx, "len") {
+                .Some(.Int { value }) => assert value == 2
+                _ => assert false
+            }
+            match obj_field(vm, idx, "total") {
+                .Some(.Int { value }) => assert value == 4
+                _ => assert false
+            }
+            let keys_idx = match obj_field(vm, idx, "keys") {
+                .Some(.Array { idx: kidx }) => kidx
+                _ => std.u32.MAX
+            }
+            assert keys_idx != std.u32.MAX
+            match vm.array_get(keys_idx, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("beta")
+                _ => assert false
+            }
+            match vm.array_get(keys_idx, 1) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("alpha")
+                _ => assert false
+            }
+            let entries_idx = match obj_field(vm, idx, "entries") {
+                .Some(.Array { idx: eidx }) => eidx
+                _ => std.u32.MAX
+            }
+            let first = match arr_child_array(vm, entries_idx, 0) {
+                .Some(pidx) => pidx
+                _ => std.u32.MAX
+            }
+            match vm.array_get(first, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("beta")
+                _ => assert false
+            }
+            assert arr_int(vm, first, 1) == .Some(3)
+            let second = match arr_child_array(vm, entries_idx, 1) {
+                .Some(pidx) => pidx
+                _ => std.u32.MAX
+            }
+            match vm.array_get(second, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("alpha")
+                _ => assert false
+            }
+            assert arr_int(vm, second, 1) == .Some(1)
+        }
+        _ => assert false
+    }
+}
+
+test "M2 Object.keys and Object.entries handle primitives arrays strings and null errors" {
+    let src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const arr = [7, 8]
+    const s = "ab"
+    const uni = "é🚀"
+    return {
+        numKeys: Object.keys(42),
+        boolKeys: Object.keys(true),
+        strKeys: Object.keys(s),
+        strEntries: Object.entries(s),
+        arrKeys: Object.keys(arr),
+        arrEntries: Object.entries(arr),
+        uniKeys: Object.keys(uni),
+        uniEntries: Object.entries(uni),
+    }
+})"#
+    match run_m1_source(src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Done { value: .Object { idx }, .. } } => {
+            let num_keys = match obj_field(vm, idx, "numKeys") {
+                .Some(.Array { idx: aidx }) => aidx
+                _ => std.u32.MAX
+            }
+            match vm.array_len(num_keys) {
+                .Some(len) => assert len == 0
+                .None => assert false
+            }
+            let bool_keys = match obj_field(vm, idx, "boolKeys") {
+                .Some(.Array { idx: aidx }) => aidx
+                _ => std.u32.MAX
+            }
+            match vm.array_len(bool_keys) {
+                .Some(len) => assert len == 0
+                .None => assert false
+            }
+            let str_keys = match obj_field(vm, idx, "strKeys") {
+                .Some(.Array { idx: aidx }) => aidx
+                _ => std.u32.MAX
+            }
+            match vm.array_len(str_keys) {
+                .Some(len) => assert len == 2
+                .None => assert false
+            }
+            match vm.array_get(str_keys, 1) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("1")
+                _ => assert false
+            }
+            let str_entries = match obj_field(vm, idx, "strEntries") {
+                .Some(.Array { idx: aidx }) => aidx
+                _ => std.u32.MAX
+            }
+            let second_pair = match arr_child_array(vm, str_entries, 1) {
+                .Some(pidx) => pidx
+                _ => std.u32.MAX
+            }
+            match vm.array_get(second_pair, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("1")
+                _ => assert false
+            }
+            match vm.array_get(second_pair, 1) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("b")
+                _ => assert false
+            }
+            let arr_entries = match obj_field(vm, idx, "arrEntries") {
+                .Some(.Array { idx: aidx }) => aidx
+                _ => std.u32.MAX
+            }
+            let arr_pair = match arr_child_array(vm, arr_entries, 1) {
+                .Some(pidx) => pidx
+                _ => std.u32.MAX
+            }
+            match vm.array_get(arr_pair, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("1")
+                _ => assert false
+            }
+            assert arr_int(vm, arr_pair, 1) == .Some(8)
+            let uni_keys = match obj_field(vm, idx, "uniKeys") {
+                .Some(.Array { idx: aidx }) => aidx
+                _ => std.u32.MAX
+            }
+            match vm.array_len(uni_keys) {
+                .Some(len) => assert len == 2
+                .None => assert false
+            }
+            match vm.array_get(uni_keys, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("0")
+                _ => assert false
+            }
+            match vm.array_get(uni_keys, 1) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("1")
+                _ => assert false
+            }
+            let uni_entries = match obj_field(vm, idx, "uniEntries") {
+                .Some(.Array { idx: aidx }) => aidx
+                _ => std.u32.MAX
+            }
+            let first_char = match arr_child_array(vm, uni_entries, 0) {
+                .Some(pidx) => pidx
+                _ => std.u32.MAX
+            }
+            match vm.array_get(first_char, 1) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("é")
+                _ => assert false
+            }
+            let second_char = match arr_child_array(vm, uni_entries, 1) {
+                .Some(pidx) => pidx
+                _ => std.u32.MAX
+            }
+            match vm.array_get(second_char, 0) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("1")
+                _ => assert false
+            }
+            match vm.array_get(second_char, 1) {
+                .Some(.Str { idx: sidx }) => assert vm.get_str(sidx) == .Some("🚀")
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let null_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const x = null
+    return Object.keys(x)
+})"#
+    match run_m1_source(null_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(msg) => assert msg.contains("TypeError")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let undef_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const x = undefined
+    return Object.entries(x)
+})"#
+    match run_m1_source(undef_src, [], [], Limits.default_limits()) {
+        M1Outcome { vm: .Some(vm), status: .Failed { error: .Error { idx }, .. } } => {
+            match vm.get_error(idx) {
+                .Some(.Str { idx: sidx }) => match vm.get_str(sidx) {
+                    .Some(msg) => assert msg.contains("TypeError")
+                    .None => assert false
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "M2 Object.entries memory failure rolls back partial arrays" {
+    let p = match compile_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1)", [], []) {
+        .Ok(p) => p
+        .Err(_) => Program {
+            const_pool: Vec.new()
+            strings: Vec.new()
+            string_spans: Vec.new()
+            services: Vec.new()
+            tools: Vec.new()
+            functions: Vec.new()
+            code: Vec.new()
+        }
+    }
+    let vm = Vm.new(p)
+    let obj_idx = match vm.object_new() {
+        .Ok(i) => i
+        .Err(_) => std.u32.MAX
+    }
+    let k1 = match vm.intern_str("a") {
+        .Ok(i) => i
+        .Err(_) => std.u32.MAX
+    }
+    let k2 = match vm.intern_str("b") {
+        .Ok(i) => i
+        .Err(_) => std.u32.MAX
+    }
+    match vm.object_set_checked(obj_idx, k1, Value.Int { value: 1 }) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    match vm.object_set_checked(obj_idx, k2, Value.Int { value: 2 }) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let before_mem = vm.memory_bytes
+    let before_ae = vm.arrays.elems.len()
+    let before_as = vm.arrays.spans.len()
+    let before_sb = vm.strings.bytes.len()
+    let before_ss = vm.strings.spans.len()
+    vm.limits.max_memory_bytes = before_mem + 159u64
+    match eval_object_entries(mut vm, Value.Object { idx: obj_idx }) {
+        .Err(.Limit { kind: .Memory }) => {}
+        _ => assert false
+    }
+    assert vm.memory_bytes == before_mem + 80u64
+    assert vm.arrays.elems.len() == before_ae
+    assert vm.arrays.spans.len() == before_as
+    assert vm.strings.bytes.len() == before_sb
+    assert vm.strings.spans.len() == before_ss
+    assert vm.arrays_elems_cap > 0u32
+    assert vm.arrays_spans_cap > 0u32
+    vm.limits.max_memory_bytes = 16_777_216u64
+    match eval_object_entries(mut vm, Value.Object { idx: obj_idx }) {
+        .Ok(.Array { idx }) => {
+            match vm.array_len(idx) {
+                .Some(len) => assert len == 2
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // String source partial OOM: result array, key string, and character
+    // string are interned/allocated before the second pair allocation fails;
+    // rollback restores arena lengths while charged string caps remain grown.
+    let vm2 = Vm.new(match compile_m1_source("import { Effect } from \"effect\"\nEffect.succeed(1)", [], []) {
+        .Ok(p) => p
+        .Err(_) => Program {
+            const_pool: Vec.new()
+            strings: Vec.new()
+            string_spans: Vec.new()
+            services: Vec.new()
+            tools: Vec.new()
+            functions: Vec.new()
+            code: Vec.new()
+        }
+    })
+    let uni_idx = match vm2.intern_str("é🚀") {
+        .Ok(i) => i
+        .Err(_) => std.u32.MAX
+    }
+    let before_mem2 = vm2.memory_bytes
+    let before_sb2 = vm2.strings.bytes.len()
+    let before_ss2 = vm2.strings.spans.len()
+    vm2.limits.max_memory_bytes = before_mem2 + 223u64
+    match eval_object_entries(mut vm2, Value.Str { idx: uni_idx }) {
+        .Err(.Limit { kind: .Memory }) => {}
+        _ => assert false
+    }
+    assert vm2.memory_bytes == before_mem2 + 144u64
+    assert vm2.arrays.elems.len() == 0u64
+    assert vm2.arrays.spans.len() == 0u64
+    assert vm2.strings.bytes.len() == before_sb2
+    assert vm2.strings.spans.len() == before_ss2
+    assert vm2.strings_bytes_cap.to_u64() > vm2.strings.bytes.len()
+    assert vm2.strings_spans_cap.to_u64() > vm2.strings.spans.len()
 }
 
 test "M2 Effect.all batches tool calls concurrently and preserves input order" {

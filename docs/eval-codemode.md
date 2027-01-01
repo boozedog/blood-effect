@@ -24,7 +24,7 @@ The corpus contains 25 tasks across six categories:
 | `retry` | 3 | `Schedule.recurs` polling plus `Schedule.spaced`, capped `Schedule.exponential`, virtual `Clock.now` elapsed time, `Effect.timeout` recovery |
 | `schema` | 2 | `Schema.Struct` decoding of JSON tool responses, optional fields, invalid-payload recovery, filtering/formatting |
 | `fibers` | 3 | `Ref.update` accumulation under concurrency, `Fiber.fork`/`join` workers, `Fiber.interrupt` of an abandoned pending tool call |
-| `near-miss` | 11 | 5 upstream Effect 4 alias spellings (`Effect.catch`, `Effect.forkChild`, `Clock.currentTimeMillis`, `pipe`, `Schema.decodeUnknownSync`) now accepted natively, plus 6 patterns that still hit the allow-list gate and pair with minimal reference repairs |
+| `near-miss` | 11 | 5 upstream Effect 4 alias spellings (`Effect.catch`, `Effect.forkChild`, `Clock.currentTimeMillis`, `pipe`, `Schema.decodeUnknownSync`) plus `Object.entries` accepted natively, and 5 patterns that still hit the allow-list gate and pair with minimal reference repairs |
 
 All accepted tasks use the supported Effect 4 subset and deterministic mock tool
 handlers; no network, clock, or ambient host state is used. The remaining
@@ -98,12 +98,12 @@ Baseline from `node js/eval-codemode.mjs --offline` against the current
 | Metric | Result |
 |---|---:|
 | Tasks | 25 |
-| First-shot compile acceptance, overall | 19/25 (76.0%) |
-| First-shot compile acceptance, expected in-subset tasks | 19/19 (100.0%) |
+| First-shot compile acceptance, overall | 20/25 (80.0%) |
+| First-shot compile acceptance, expected in-subset tasks | 20/20 (100.0%) |
 | Expected compile outcomes matched | 25/25 (100.0%) |
-| Execution correctness (accepted tasks) | 19/19 (100.0%) |
-| Diagnostic quality (rejected scripts) | 6/6 (100.0%) |
-| Reference repairs (paired offline scripts) | 6/6 (100.0%) |
+| Execution correctness (accepted tasks) | 20/20 (100.0%) |
+| Diagnostic quality (rejected scripts) | 5/5 (100.0%) |
+| Reference repairs (paired offline scripts) | 5/5 (100.0%) |
 | LLM repair | skipped (offline default) |
 
 Per-category first-shot compile acceptance:
@@ -115,12 +115,13 @@ Per-category first-shot compile acceptance:
 | `retry` | 3/3 (100.0%) | 3/3 (100.0%) | n/a |
 | `schema` | 2/2 (100.0%) | 2/2 (100.0%) | n/a |
 | `fibers` | 3/3 (100.0%) | 3/3 (100.0%) | n/a |
-| `near-miss` | 5/11 (45.5%) | 5/5 (100.0%) | 6/6 (100.0%) |
+| `near-miss` | 6/11 (54.5%) | 6/6 (100.0%) | 5/5 (100.0%) |
 
 The overall compile acceptance rate includes the intentionally rejected
 near-miss tasks; the in-subset acceptance rate is the first-shot success rate
 for tasks expected to compile. In the `near-miss` category, 5 upstream alias
-tasks are expected to compile and the remaining 6 are expected to reject.
+tasks plus `near_miss_object_entries` are expected to compile and the remaining
+5 are expected to reject.
 
 ## Ranked allow-list/API friction points
 
@@ -131,13 +132,11 @@ prefix:
    (`near_miss_array_push`)
 2. `E_UNSUPPORTED_API: unsupported method: reduce` — 1 task
    (`near_miss_array_reduce`)
-3. `E_UNSUPPORTED_API: unsupported: Object` — 1 task
-   (`near_miss_object_entries`)
-4. `E_UNSUPPORTED_SYNTAX: unsupported: async/await` — 1 task
+3. `E_UNSUPPORTED_SYNTAX: unsupported: async/await` — 1 task
    (`near_miss_async_await`)
-5. `E_UNSUPPORTED_SYNTAX: unsupported: try/catch` — 1 task
+4. `E_UNSUPPORTED_SYNTAX: unsupported: try/catch` — 1 task
    (`near_miss_try_catch`)
-6. `E_UNSUPPORTED_SYNTAX: unsupported: while` — 1 task
+5. `E_UNSUPPORTED_SYNTAX: unsupported: while` — 1 task
    (`near_miss_while_loop`)
 
 Notes for future subset and diagnostic work:
@@ -151,10 +150,13 @@ Notes for future subset and diagnostic work:
   `Schema.decodeUnknownSync(schema)(JSON.parse(raw))` maps to the same decode
   path as `Schema.decode(schema, raw)`. Standalone JavaScript `try`/`catch`
   remains rejected as `unsupported: try/catch`.
-- `Object.entries(...)` reports `unsupported: Object` with the hint
-  `"Object.* helpers are not supported; use object literals"` (the stale
-  "object literals are available in M2" wording was removed).
-- JavaScript data/control patterns (`reduce`, `push`, `Object.entries`,
-  `while`, `try/catch`, `async/await`) remain intentionally rejected for
-  sandbox simplicity; the paired reference repairs show the supported
-  `for..of`, array-method, `Effect.catchAll`, and `yield*` replacements.
+- `Object.keys(...)` and `Object.entries(...)` are accepted natively with
+  deterministic insertion order; other `Object.*` helpers (for example
+  `Object.assign`, `Object.values`) still report `unsupported: Object` with
+  the hint `"only Object.keys and Object.entries are supported; use object
+  literals"`.
+- JavaScript data/control patterns (`reduce`, `push`, `while`, `try/catch`,
+  `async/await`) remain intentionally rejected for sandbox simplicity; the
+  paired reference repairs show the supported `for..of`, array-method,
+  `Effect.catchAll`, and `yield*` replacements. Unknown-method hints now
+  suggest `for..of` for `reduce` and `includes`/`split` for `startsWith`.

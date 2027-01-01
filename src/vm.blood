@@ -635,7 +635,7 @@ priv fn inst_reg_mask(op: Op) -> u8 {
         .CallFn | .CallSvc => 17u8
         .CallTool => 3u8
         .ForkAll | .ForEach | .ArrMap | .ArrFilter | .ArrFind | .ArrGet | .ArrSet | .ObjGet | .ObjSet | .ObjHas | .StrIncludes | .StrSplit | .RefUpdate | .Race | .Timeout | .ScheduleExponential | .ScheduleNext => 7u8
-        .AwaitAll | .ArrAlloc | .ArrLen | .StrLen | .StrTrim | .RefNew | .RefGet | .RefSet | .FiberFork | .FiberJoin | .ScheduleRecurs | .ScheduleSpaced | .SchemaDecode => 3u8
+        .AwaitAll | .ArrAlloc | .ArrLen | .StrLen | .StrTrim | .ObjKeys | .ObjEntries | .RefNew | .RefGet | .RefSet | .FiberFork | .FiberJoin | .ScheduleRecurs | .ScheduleSpaced | .SchemaDecode => 3u8
         .ArrPush => 3u8
         .ArrSlice => 17u8
         .MoveLdConst | .LdConstMove | .ArrPush2 => 7u8
@@ -4830,6 +4830,189 @@ priv fn eval_obj_has(vm: Vm, obj_v: Value, key_v: Value) -> Result<Value, OpFail
     .Ok(Value.Bool { value: vm.object_has_key(obj_idx, key_idx) })
 }
 
+priv fn rollback_object_enum(
+    mut vm: Vm,
+    arrays_elems: u64,
+    arrays_spans: u64,
+    strings_bytes: u64,
+    strings_spans: u64,
+) {
+    vm.arrays.elems.truncate(arrays_elems)
+    vm.arrays.spans.truncate(arrays_spans)
+    vm.strings.bytes.truncate(strings_bytes)
+    vm.strings.spans.truncate(strings_spans)
+}
+
+priv fn object_enum_len(vm: Vm, v: Value, op: str) -> Result<u32, OpFail> {
+    match v {
+        .Object { idx } => match vm.object_len(idx) {
+            .Some(len) => .Ok(len)
+            .None => .Err(OpFail.Type { message: "TypeError: invalid object handle" })
+        }
+        .Array { idx } => match vm.array_len(idx) {
+            .Some(len) => .Ok(len)
+            .None => .Err(OpFail.Type { message: "TypeError: invalid array handle" })
+        }
+        .Str { idx } => match vm.get_str(idx) {
+            .Some(s) => .Ok(std.text.char_count(s).to_u32())
+            .None => .Ok(0u32)
+        }
+        .Bool { .. } | .Int { .. } | .Float { .. } => .Ok(0u32)
+        _ => .Err(OpFail.Type { message: "TypeError: ${op} requires an object" })
+    }
+}
+
+priv fn object_index_key(i: u64) -> str {
+    let out = std.text.with_capacity(24)
+    out.push_i64(i.to_i64())
+    out
+}
+
+priv fn eval_object_keys(mut vm: Vm, v: Value) -> Result<Value, OpFail> {
+    let len = object_enum_len(vm, v, "Object.keys")?
+    let old_ae = vm.arrays.elems.len()
+    let old_as = vm.arrays.spans.len()
+    let old_sb = vm.strings.bytes.len()
+    let old_ss = vm.strings.spans.len()
+    let dst = match vm.array_alloc(len) {
+        .Ok(idx) => idx
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    match v {
+        .Object { idx } => {
+            let i: u64 = 0
+            while i < len.to_u64() {
+                let key_idx = match vm.object_entry(idx, i.to_u32()) {
+                    .Some(e) => e.key
+                    .None => 0u32
+                }
+                vm.array_set_inbounds(dst, i.to_u32(), Value.Str { idx: key_idx })
+                i += 1
+            }
+        }
+        .Array { .. } | .Str { .. } => {
+            let i: u64 = 0
+            while i < len.to_u64() {
+                let key = object_index_key(i)
+                let key_idx = match vm.intern_str(key) {
+                    .Ok(k) => k
+                    .Err(kind) => {
+                        rollback_object_enum(mut vm, old_ae, old_as, old_sb, old_ss)
+                        return .Err(OpFail.Limit { kind })
+                    }
+                }
+                vm.array_set_inbounds(dst, i.to_u32(), Value.Str { idx: key_idx })
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    .Ok(Value.Array { idx: dst })
+}
+
+priv fn eval_object_entries(mut vm: Vm, v: Value) -> Result<Value, OpFail> {
+    let len = object_enum_len(vm, v, "Object.entries")?
+    let old_ae = vm.arrays.elems.len()
+    let old_as = vm.arrays.spans.len()
+    let old_sb = vm.strings.bytes.len()
+    let old_ss = vm.strings.spans.len()
+    let dst = match vm.array_alloc(len) {
+        .Ok(idx) => idx
+        .Err(kind) => return .Err(OpFail.Limit { kind })
+    }
+    match v {
+        .Object { idx } => {
+            let i: u64 = 0
+            while i < len.to_u64() {
+                let entry = match vm.object_entry(idx, i.to_u32()) {
+                    .Some(e) => e
+                    .None => ObjEntry { key: 0u32, value: Value.Unit }
+                }
+                let pair = match vm.array_alloc(2u32) {
+                    .Ok(p) => p
+                    .Err(kind) => {
+                        rollback_object_enum(mut vm, old_ae, old_as, old_sb, old_ss)
+                        return .Err(OpFail.Limit { kind })
+                    }
+                }
+                vm.array_set_inbounds(pair, 0u32, Value.Str { idx: entry.key })
+                vm.array_set_inbounds(pair, 1u32, entry.value)
+                vm.array_set_inbounds(dst, i.to_u32(), Value.Array { idx: pair })
+                i += 1
+            }
+        }
+        .Array { idx } => {
+            let i: u64 = 0
+            while i < len.to_u64() {
+                let key = object_index_key(i)
+                let key_idx = match vm.intern_str(key) {
+                    .Ok(k) => k
+                    .Err(kind) => {
+                        rollback_object_enum(mut vm, old_ae, old_as, old_sb, old_ss)
+                        return .Err(OpFail.Limit { kind })
+                    }
+                }
+                let val = match vm.array_get(idx, i) {
+                    .Some(item) => item
+                    .None => Value.Unit
+                }
+                let pair = match vm.array_alloc(2u32) {
+                    .Ok(p) => p
+                    .Err(kind) => {
+                        rollback_object_enum(mut vm, old_ae, old_as, old_sb, old_ss)
+                        return .Err(OpFail.Limit { kind })
+                    }
+                }
+                vm.array_set_inbounds(pair, 0u32, Value.Str { idx: key_idx })
+                vm.array_set_inbounds(pair, 1u32, val)
+                vm.array_set_inbounds(dst, i.to_u32(), Value.Array { idx: pair })
+                i += 1
+            }
+        }
+        .Str { idx } => {
+            let s = match vm.get_str(idx) {
+                .Some(s) => s
+                .None => ""
+            }
+            let i_byte: u64 = 0
+            let i_char: u64 = 0
+            while i_byte < s.len() {
+                let d = std.text.decode_char(s, i_byte)
+                let part = s[i_byte..(i_byte + d.len)]
+                let key = object_index_key(i_char)
+                let key_idx = match vm.intern_str(key) {
+                    .Ok(k) => k
+                    .Err(kind) => {
+                        rollback_object_enum(mut vm, old_ae, old_as, old_sb, old_ss)
+                        return .Err(OpFail.Limit { kind })
+                    }
+                }
+                let val_idx = match vm.intern_str(part) {
+                    .Ok(char_idx) => char_idx
+                    .Err(kind) => {
+                        rollback_object_enum(mut vm, old_ae, old_as, old_sb, old_ss)
+                        return .Err(OpFail.Limit { kind })
+                    }
+                }
+                let pair = match vm.array_alloc(2u32) {
+                    .Ok(p) => p
+                    .Err(kind) => {
+                        rollback_object_enum(mut vm, old_ae, old_as, old_sb, old_ss)
+                        return .Err(OpFail.Limit { kind })
+                    }
+                }
+                vm.array_set_inbounds(pair, 0u32, Value.Str { idx: key_idx })
+                vm.array_set_inbounds(pair, 1u32, Value.Str { idx: val_idx })
+                vm.array_set_inbounds(dst, i_char.to_u32(), Value.Array { idx: pair })
+                i_byte += d.len
+                i_char += 1
+            }
+        }
+        _ => {}
+    }
+    .Ok(Value.Array { idx: dst })
+}
+
 priv fn eval_str_len(vm: Vm, v: Value) -> Result<Value, OpFail> {
     let idx = match v {
         .Str { idx } => idx
@@ -6885,6 +7068,32 @@ priv fn run(mut vm: Vm) -> VmStatus {
                 let obj_v = read_reg(vm, base, inst.b)
                 let key_v = read_reg(vm, base, inst.c)
                 match eval_obj_has(vm, obj_v, key_v) {
+                    .Ok(result) => {
+                        write_reg(mut vm, base, inst.a, result)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target),
+                        .Stop { status } => return status,
+                    }
+                }
+            }
+            .ObjKeys => {
+                let obj_v = read_reg(vm, base, inst.b)
+                match eval_object_keys(mut vm, obj_v) {
+                    .Ok(result) => {
+                        write_reg(mut vm, base, inst.a, result)
+                        continue(pc + 1)
+                    }
+                    .Err(failure) => match route_failure_outcome(mut vm, failure, pc) {
+                        .Continue { target } => continue(target),
+                        .Stop { status } => return status,
+                    }
+                }
+            }
+            .ObjEntries => {
+                let obj_v = read_reg(vm, base, inst.b)
+                match eval_object_entries(mut vm, obj_v) {
                     .Ok(result) => {
                         write_reg(mut vm, base, inst.a, result)
                         continue(pc + 1)

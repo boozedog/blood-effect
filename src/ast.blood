@@ -101,6 +101,8 @@ pub enum ExprKind {
     StrIncludes { base: u32, needle: u32 }
     StrTrim { base: u32 }
     StrSplit { base: u32, sep: u32 }
+    ObjectKeys { base: u32 }
+    ObjectEntries { base: u32 }
     ScheduleRecurs { times: u32 }
     ScheduleSpaced { ms: u32 }
     /// `cap == std.u32.MAX` means uncapped.

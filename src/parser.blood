@@ -357,7 +357,7 @@ priv fn Parser.banned_global(p: Parser, name: str, span: Span) -> Option<Diagnos
     } else if name == "Reflect" || name == "Proxy" {
         .Some(diag(.UnsupportedApi, "unsupported: ${name}", "metaprogramming is not available", span))
     } else if name == "Object" {
-        .Some(diag(.UnsupportedApi, "unsupported: Object", "Object.* helpers are not supported; use object literals", span))
+        .Some(diag(.UnsupportedApi, "unsupported: Object", "only Object.keys and Object.entries are supported; use object literals", span))
     } else if name == "Array" {
         .Some(diag(.UnsupportedApi, "unsupported: Array", "array literals are available in M2", span))
     } else if name == "console" {
@@ -1380,6 +1380,59 @@ priv fn schema_runtime_value_diag(span: Span) -> Diagnostic {
     )
 }
 
+priv fn Parser.parse_object_expr(mut p: Parser, base: Token) -> Result<u32, Diagnostic> {
+    let dot = p.at(1)
+    let member_tok = p.at(2)
+    if dot.kind == TokenKind.Dot && member_tok.kind == TokenKind.Ident {
+        let member = p.text_of(member_tok)
+        if member == "keys" || member == "entries" {
+            let lp = p.at(3)
+            if lp.kind != TokenKind.LParen {
+                return .Err(diag(
+                    .Syntax,
+                    "expected '(' after Object.${member}",
+                    "call Object.${member}(obj)",
+                    lp.span,
+                ))
+            }
+            p.advance()
+            p.advance()
+            p.advance()
+            p.advance()
+            if p.at(0).kind == TokenKind.RParen {
+                return .Err(diag(
+                    .Syntax,
+                    "Object.${member} requires one argument",
+                    "pass one object expression",
+                    p.at(0).span,
+                ))
+            }
+            let arg = parse_expr(mut p)?
+            if p.at(0).kind == TokenKind.Comma {
+                return .Err(diag(
+                    .Syntax,
+                    "Object.${member} takes exactly one argument",
+                    "pass one object expression",
+                    p.at(0).span,
+                ))
+            }
+            let close = p.expect_kind(TokenKind.RParen, "')' closing Object.${member}(...)")?
+            let kind: ExprKind = if member == "keys" {
+                ExprKind.ObjectKeys { base: arg }
+            } else {
+                ExprKind.ObjectEntries { base: arg }
+            }
+            return .Ok(p.push_expr(kind, base.span.merge(close.span)))
+        }
+    }
+    .Err(diag(
+        .UnsupportedApi,
+        "unsupported: Object",
+        "only Object.keys and Object.entries are supported; use object literals",
+        base.span,
+    ))
+}
+
 priv fn Parser.parse_schema_expr(mut p: Parser, base: Token) -> Result<u32, Diagnostic> {
     if !p.imported_schema {
         return .Err(diag(
@@ -1473,6 +1526,9 @@ priv fn Parser.parse_primary(mut p: Parser) -> Result<u32, Diagnostic> {
         }
         if name == "Schema" {
             return p.parse_schema_expr(t)
+        }
+        if name == "Object" {
+            return p.parse_object_expr(t)
         }
         if name == "Effect" || name == "Console" || name == "Clock" || name == "Ref" || name == "Fiber" {
             return .Err(p.namespace_misuse(t, name))
@@ -1835,10 +1891,16 @@ priv fn Parser.parse_method_call(
         let close = p.advance()
         return .Ok(p.push_expr(ExprKind.StrTrim { base }, span.merge(close.span)))
     }
+    let hint = "allowed methods: length, map, filter, find, slice, includes, trim, split"
+    if name == "reduce" {
+        hint = "use for..of to accumulate state"
+    } else if name == "startsWith" {
+        hint = "use includes(...) or split(...)"
+    }
     .Err(diag(
         .UnsupportedApi,
         "unsupported method: ${name}",
-        "allowed methods: length, map, filter, find, slice, includes, trim, split",
+        hint,
         span,
     ))
 }
@@ -5662,13 +5724,31 @@ Effect.gen(function* () { const x = Math.abs(1) })"#
         .Ok(_) => assert false
     }
     let object_src = r#"import { Effect } from "effect"
-Effect.gen(function* () { const x = Object.entries({ a: 1 }) })"#
+Effect.gen(function* () { const x = Object.values({ a: 1 }) })"#
     match check_m1(object_src, [], []) {
         .Err(d) => {
             assert d.code == DiagCode.UnsupportedApi
             assert d.message == "unsupported: Object"
             assert d.hint.contains("object literals")
             assert !d.hint.contains("available in M2")
+        }
+        .Ok(_) => assert false
+    }
+    let object_keys_src = r#"import { Effect } from "effect"
+Effect.gen(function* () {
+    const o = { a: 1 }
+    return [Object.keys(o), Object.entries(o)]
+})"#
+    match check_m1(object_keys_src, [], []) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let object_bad_arity = r#"import { Effect } from "effect"
+Effect.gen(function* () { const x = Object.keys() })"#
+    match check_m1(object_bad_arity, [], []) {
+        .Err(d) => {
+            assert d.code == DiagCode.Syntax
+            assert d.message.contains("requires one argument")
         }
         .Ok(_) => assert false
     }
