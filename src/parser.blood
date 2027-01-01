@@ -640,7 +640,7 @@ priv fn EffectExpr.blank(kind: EffectKind, span: Span) -> EffectExpr {
         name_idx: 0
         tool_idx: std.u32.MAX
         first_effect: 0
-        second_kind: .None
+        second_kind: .Absent
         second_idx: 0
         concurrency_expr: 0
         has_concurrency: false
@@ -2670,7 +2670,7 @@ priv fn Parser.parse_combinator_effect_rest(
     effect_body: bool,
     first_effect: u32,
 ) -> Result<u32, Diagnostic> {
-    let second_kind: SecondKind = .None
+    let second_kind: SecondKind = .Absent
     let second_idx: u32 = 0
     let min_params: u32 = if member == "orElse" || member == "andThen" { 0 } else { 1 }
     let max_params: u32 = if member == "orElse" { 0 } else { 1 }
@@ -3083,12 +3083,19 @@ priv fn Parser.parse_two_expr_call(
     .Ok((first, second, close.span))
 }
 
+@derive(Copy)
+priv struct PipeStageFlags {
+    prev_is_effect: bool
+    allow_tools: bool
+}
+
 priv fn Parser.parse_pipe_effect_stage(
     mut p: Parser,
     prev: u32,
-    prev_is_effect: bool,
-    allow_tools: bool,
+    flags: PipeStageFlags,
 ) -> Result<(u32, bool), Diagnostic> {
+    let prev_is_effect = flags.prev_is_effect
+    let allow_tools = flags.allow_tools
     let stage = p.at(0)
     if stage.kind != TokenKind.Ident {
         return .Err(diag(
@@ -3340,7 +3347,10 @@ priv fn Parser.parse_pipe_effect(
                         p.at(0).span,
                     ))
                 }
-                let staged = p.parse_pipe_effect_stage(mut_current, mut_prev_is_effect, allow_tools)?
+                let staged = p.parse_pipe_effect_stage(
+                    mut_current,
+                    PipeStageFlags { prev_is_effect: mut_prev_is_effect, allow_tools },
+                )?
                 mut_stage_count += 1
                 mut_current = staged.0
                 mut_prev_is_effect = staged.1

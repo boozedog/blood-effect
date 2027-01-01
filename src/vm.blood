@@ -108,7 +108,7 @@ struct JobSpec {
 @repr(u8)
 @derive(Copy, Eq)
 priv enum WaitKind {
-    None
+    Idle
     Join
     Race
     Timeout
@@ -1421,7 +1421,7 @@ priv fn check_log_budget(vm: Vm, mem_extra: u64, out_extra: u64) -> Result<(), L
 
 /// Allocates a new dense array of `len` Unit slots, charging the element and
 /// span vector capacity growth before mutating either arena.
-pub fn Vm.array_alloc(mut vm: Vm, len: u32) -> Result<u32, LimitKind> {
+pub fn Vm.array_alloc(mut vm: Vm, len: u32 = 0) -> Result<u32, LimitKind> {
     let off = vm.arrays.elems.len()
     let end = memory_add_cost(off, len.to_u64())?
     if end > std.u32.MAX.to_u64() || vm.arrays.spans.len() >= std.u32.MAX.to_u64() {
@@ -1466,10 +1466,6 @@ pub fn Vm.array_alloc(mut vm: Vm, len: u32) -> Result<u32, LimitKind> {
     }
     vm.arrays.spans.push(SpanRange { off: off.to_u32(), len })
     .Ok(idx)
-}
-
-pub fn Vm.array_new(mut vm: Vm) -> Result<u32, LimitKind> {
-    vm.array_alloc(0)
 }
 
 pub fn Vm.array_len(vm: Vm, idx: u32) -> Option<u32> {
@@ -3751,7 +3747,7 @@ priv fn push_spawned_fiber(
         interrupted: false
         resume_failure: .None
         wake_at: 0
-        wait_kind: .None
+        wait_kind: .Idle
         waiting_on: std.u32.MAX
         waiting_dst: 0
         race_gid: std.u32.MAX
@@ -4210,7 +4206,7 @@ priv fn in_sync_callback(vm: Vm) -> bool {
 priv fn clear_fiber_wait(mut vm: Vm, fi: u64) {
     if fi < vm.fibers.len() {
         let fview = std.Vec.view_of_mut(mut vm.fibers)
-        fview[fi].wait_kind = .None
+        fview[fi].wait_kind = .Idle
         fview[fi].waiting_on = std.u32.MAX
         fview[fi].waiting_dst = 0
         fview[fi].race_gid = std.u32.MAX
@@ -5343,7 +5339,7 @@ priv fn eval_str_split(mut vm: Vm, str_v: Value, sep_v: Value) -> Result<Value, 
         .Some(s) => s
         .None => ""
     }
-    let arr_idx = match vm.array_new() {
+    let arr_idx = match vm.array_alloc() {
         .Ok(i) => i
         .Err(kind) => return .Err(OpFail.Limit { kind })
     }
@@ -6205,6 +6201,13 @@ priv struct HotSlice {
     fuel: u64
 }
 
+@derive(Copy)
+priv struct HotCursor {
+    base: u32
+    pc: u32
+    fuel: u64
+}
+
 priv fn hot_truthy(v: Value) -> Option<bool> {
     match v {
         .Unit => .Some(false)
@@ -6229,12 +6232,11 @@ priv fn run_hot_slice(
     frames: [Frame],
     mut array_ops: [ArrayOpState],
     handlers_len: u64,
-    base: u32,
-    pc_in: u32,
-    fuel_in: u64,
+    start: HotCursor,
 ) -> HotSlice {
-    let pc = pc_in
-    let fuel = fuel_in
+    let base = start.base
+    let pc = start.pc
+    let fuel = start.fuel
     loop {
         if fuel == 0 {
             return HotSlice { pc, fuel }
@@ -6993,9 +6995,11 @@ priv fn run(mut vm: Vm) -> VmStatus {
                     frames_view,
                     mut ops_view,
                     handlers_len,
-                    vm.frame_base,
-                    pc,
-                    vm.fuel_remaining,
+                    HotCursor {
+                        base: vm.frame_base,
+                        pc,
+                        fuel: vm.fuel_remaining,
+                    },
                 )
             }
             vm.pc = hot.pc
@@ -7650,7 +7654,7 @@ priv fn exec_handlers(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcom
 priv fn exec_alloc_ops(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> RouteOutcome {
     match inst.op {
         .ArrNew => {
-            match vm.array_new() {
+            match vm.array_alloc() {
                 .Ok(idx) => {
                     write_reg(mut vm, base, inst.a, Value.Array { idx })
                     .Continue { target: pc + 1 }
@@ -8158,7 +8162,7 @@ priv fn exec_array_callbacks(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> Rout
             }
         }
     } else {
-        match vm.array_new() {
+        match vm.array_alloc() {
             .Ok(i) => i
             .Err(kind) => {
                 return stop_limit(mut vm, kind, pc)
@@ -8742,7 +8746,7 @@ priv fn exec_sleep_schema_halt(mut vm: Vm, inst: Inst, base: u32, pc: u32) -> Ro
                 let fview = std.Vec.view_of_mut(mut vm.fibers)
                 fview[af].state = FiberState.WaitingTimer
                 fview[af].wake_at = wake
-                fview[af].wait_kind = .None
+                fview[af].wait_kind = .Idle
                 fview[af].race_gid = std.u32.MAX
                 fview[af].timeout_has_deadline = false
             }
@@ -9575,7 +9579,7 @@ pub fn Vm.step(mut vm: Vm, limits: Limits) -> VmStatus {
         interrupted: false
         resume_failure: .None
         wake_at: 0
-        wait_kind: .None
+        wait_kind: .Idle
         waiting_on: std.u32.MAX
         waiting_dst: 0
         race_gid: std.u32.MAX

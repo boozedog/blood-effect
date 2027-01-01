@@ -193,7 +193,7 @@ pub enum EffectKind {
 @repr(u8)
 @derive(Copy, Eq)
 pub enum SecondKind {
-    None
+    Absent
     Effect
     Callback
     Value

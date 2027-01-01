@@ -19,6 +19,14 @@ priv struct LoopMark {
     continue_mark: u32
 }
 
+@derive(Copy, Eq)
+priv enum LiftKind {
+    Plain
+    Effect
+    RefUpdate
+    ArrayCallback
+}
+
 priv struct LiftTask {
     fn_id: u32
     callback_idx: u32
@@ -1033,7 +1041,7 @@ priv fn scan_effect_refs(
                 .Effect => scan_effect_refs(ast, e.second_idx, mut used, mut declared, depth + 1)?
                 .Callback => scan_callback_refs(ast, e.second_idx, mut used, mut declared, depth + 1)?
                 .Value => scan_expr_refs(ast, e.second_idx, mut used, mut declared, depth + 1)?
-                .None => {}
+                .Absent => {}
             }
         }
         .All => {
@@ -1671,10 +1679,11 @@ priv fn push_lift_task(
     effect_idx: u32,
     captures: Vec<CaptureSpec>,
     param_count: u16,
-    is_effect: bool,
-    is_ref_update: bool,
-    is_array_callback: bool,
+    kind: LiftKind,
 ) {
+    let is_effect = kind == LiftKind.Effect
+    let is_ref_update = kind == LiftKind.RefUpdate
+    let is_array_callback = kind == LiftKind.ArrayCallback
     c.lift_tasks.push(LiftTask {
         fn_id
         callback_idx
@@ -1735,7 +1744,7 @@ priv fn compile_array_callback(
     check_array_callback_captures(ast, callback, caps)?
     let fn_id = push_function(mut c, 3)
     let env_reg = build_capture_env(mut c, ast, caps)?
-    push_lift_task(mut c, fn_id, callback, 0, caps, 3, false, false, true)
+    push_lift_task(mut c, fn_id, callback, 0, caps, 3, LiftKind.ArrayCallback)
     let dst = c.alloc_reg()?
     c.emit_abc_imm(opcode, dst, base_reg, env_reg, fn_id)
     .Ok(dst)
@@ -1803,7 +1812,7 @@ priv fn compile_all_effect(
         c.emit_abc(.ArrPush, job_reg, env_reg, 0)
         let idx_reg = c.load_const(Value.Int { value: i.to_i64() })?
         c.emit_abc(.ArrSet, jobs_reg, idx_reg, job_reg)
-        push_lift_task(mut c, fn_id, 0, element_idx, caps, 1, true, false, false)
+        push_lift_task(mut c, fn_id, 0, element_idx, caps, 1, LiftKind.Effect)
         i += 1
     }
     compile_jobs_await(mut c, ast, e, jobs_reg)
@@ -1844,7 +1853,7 @@ priv fn compile_for_each_effect(
     check_for_each_callback_captures(ast, cb_idx, caps)?
     let fn_id = push_function(mut c, 3)
     let env_reg = build_capture_env(mut c, ast, caps)?
-    push_lift_task(mut c, fn_id, cb_idx, 0, caps, 3, false, false, false)
+    push_lift_task(mut c, fn_id, cb_idx, 0, caps, 3, LiftKind.Plain)
     if e.has_concurrency && expr_is_literal_one(ast, e.concurrency_expr) {
         let dst = c.alloc_reg()?
         c.emit_abc_imm(.ForEach, dst, array_reg, env_reg, fn_id)
@@ -1993,7 +2002,7 @@ priv fn lift_effect_fn(
 ) -> Result<(u32, u16), Diagnostic> {
     let fn_id = push_function(mut c, 1)
     let env_reg = build_capture_env(mut c, ast, caps)?
-    push_lift_task(mut c, fn_id, 0, effect_idx, caps, 1, true, false, false)
+    push_lift_task(mut c, fn_id, 0, effect_idx, caps, 1, LiftKind.Effect)
     .Ok((fn_id, env_reg))
 }
 
@@ -2167,7 +2176,7 @@ priv fn compile_effect_node(
                 .Effect => compile_effect(mut c, ast, e.second_idx),
                 .Callback => compile_callback(mut c, ast, e.second_idx, .Some(base)),
                 .Value => compile_expr(mut c, ast, e.second_idx),
-                .None => .Err(diag(
+                .Absent => .Err(diag(
                     .InvalidProgram,
                     "Effect.andThen is missing its second operand",
                     "second operand is missing",
@@ -2220,7 +2229,7 @@ priv fn compile_effect_node(
             )?
             let fn_id = push_function(mut c, 2)
             let env_reg = build_capture_env(mut c, ast, caps)?
-            push_lift_task(mut c, fn_id, cb_idx, 0, caps, 2, false, true, false)
+            push_lift_task(mut c, fn_id, cb_idx, 0, caps, 2, LiftKind.RefUpdate)
             let dst = c.alloc_reg()?
             c.emit_abc_imm(.RefUpdate, dst, ref_reg, env_reg, fn_id)
             .Ok(dst)
@@ -3476,7 +3485,7 @@ test "compile_m1 rejects an unbound local identifier with E_SYNTAX" {
         name_idx: 0
         tool_idx: std.u32.MAX
         first_effect: 0
-        second_kind: .None
+        second_kind: .Absent
         second_idx: 0
         concurrency_expr: 0
         has_concurrency: false
@@ -3494,7 +3503,7 @@ test "compile_m1 rejects an unbound local identifier with E_SYNTAX" {
             name_idx: 0
             tool_idx: std.u32.MAX
             first_effect: 0
-            second_kind: .None
+            second_kind: .Absent
             second_idx: 0
             concurrency_expr: 0
             has_concurrency: false
@@ -3579,7 +3588,7 @@ test "compile_m1 rejects programs exceeding maximum register count" {
         name_idx: 0
         tool_idx: std.u32.MAX
         first_effect: 0
-        second_kind: .None
+        second_kind: .Absent
         second_idx: 0
         concurrency_expr: 0
         has_concurrency: false
